@@ -61,6 +61,24 @@ Fixes
   after a keyword argument. The 0.1 pipeline could not have run as committed.
 - ``setup.cfg`` declared the MIT licence against a GPLv3 ``LICENSE.txt``.
 
+Documentation
+-------------
+
+- ``docs/conf.py`` imported ``pkg_resources``, which setuptools has removed, so
+  the Sphinx build failed outright. Version and release are now read with
+  ``importlib.metadata``, and the hand-rolled ``sphinx-apidoc`` invocation is
+  replaced by the built-in ``sphinx.ext.apidoc`` extension (Sphinx >= 8.2).
+- ``master_doc`` renamed to ``root_doc``; ``setup.py docs`` references removed.
+- Replaced the 200-line PyScaffold makefile, which hard-coded every builder and
+  duplicated the apidoc step, with the standard ``sphinx-build -M`` makefile.
+- Trimmed ``intersphinx_mapping`` to the projects the package actually uses and
+  corrected the URLs; several of the old ones no longer serve an inventory.
+- ``LICENSE.txt`` is now included with ``literalinclude`` rather than parsed as
+  reStructuredText.
+- Replaced the PyScaffold placeholder text in ``docs/index.rst`` with a
+  description of the pipeline, the graph schema and configuration.
+- Added a ``docs`` extra. ``make html SPHINXOPTS="-W -n"`` is clean.
+
 Testing and tooling
 -------------------
 

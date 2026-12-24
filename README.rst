@@ -150,6 +150,19 @@ tests skip unless ``MMPKG_NEO4J_URI`` points at a reachable server; they use
 negative identifiers that mmpdb never produces and remove their own data
 afterwards.
 
+Documentation
+=============
+
+.. code-block:: console
+
+    pip install -e '.[docs]'
+    cd docs && make html      # output in build/sphinx/html
+
+The API reference is generated at build time by ``sphinx.ext.apidoc``, so there
+is no separate ``sphinx-apidoc`` step and Read the Docs needs no pre-build
+command. ``make html SPHINXOPTS="-W -n"`` builds in strict, nitpicky mode, which
+is how the docs are kept clean.
+
 Licence
 =======
 
