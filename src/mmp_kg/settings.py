@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -82,9 +82,23 @@ class Settings(BaseSettings):
         ),
     )
 
+    @field_validator("chembl_sqlite_db", "temp_dir", mode="after")
+    @classmethod
+    def _expand_user(cls, value: Path) -> Path:
+        """Expand a leading '~' once, here, rather than at each use site.
+
+        A quoted '~/work' reaches us verbatim, because the shell only expands
+        an unquoted tilde. Left alone it is a literal directory name, so the
+        directory would be created in the working directory while anything
+        that does expand the path looks under the real home.
+        """
+        return value.expanduser()
+
     def ensure_temp_dir(self) -> Path:
-        self.temp_dir.mkdir(parents=True, exist_ok=True)
-        return self.temp_dir
+        """Create the working directory and return the path actually used."""
+        resolved = self.temp_dir.expanduser().resolve()
+        resolved.mkdir(parents=True, exist_ok=True)
+        return resolved
 
 
 _settings: Settings | None = None

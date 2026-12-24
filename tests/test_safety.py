@@ -800,3 +800,108 @@ def test_home_relative_output_builds_then_reuses(tmp_path, chembl_db, monkeypatc
                 if line.strip().startswith("get_")]
 
     assert counts(reuse.output) == counts(build.output)
+
+
+# ========================================================= sixth-review cases
+
+def test_parent_symlink_before_dotdot_agrees_with_identity(tmp_path, chembl_db):
+    """abspath collapses '..' lexically; resolve follows the link first.
+
+    The two then name different directories, so a check against one does not
+    protect a write to the other.
+    """
+    (tmp_path / "external" / "folder").mkdir(parents=True)
+    (tmp_path / "external" / "work").mkdir()
+    (tmp_path / "project" / "work").mkdir(parents=True)
+    (tmp_path / "project" / "link").symlink_to(tmp_path / "external" / "folder")
+
+    source = tmp_path / "chembl.db"
+    shutil.copy(chembl_db, source)
+    digest = _sha(source)
+    (tmp_path / "project" / "work" / "smiles.smi").symlink_to(source)
+
+    awkward = tmp_path / "project" / "link" / ".." / "work"
+    written = mmpdb_utils.write_path(awkward / mmpdb_utils.SMILES_FILENAME)
+    identity = mmpdb_utils.path_identity(awkward / mmpdb_utils.SMILES_FILENAME)
+
+    # Both must land in external/work, the directory the link's target holds.
+    assert written.parent == (tmp_path / "external" / "work").resolve()
+    assert identity == ("path", written)
+
+    # And the real run must leave the ChEMBL source alone.
+    settings = Settings(chembl_sqlite_db=source, temp_dir=awkward)
+    frame = pd.DataFrame([{
+        "molregno": "M1", "canonical_smiles": "CCO", "standard_value": 1.0,
+        "standard_relation": "=", "assay_concat": "a",
+    }])
+    mmpdb_utils.write_smiles_file(frame, settings)
+    assert _sha(source) == digest, "the ChEMBL source was overwritten"
+
+
+@pytest.mark.parametrize(
+    "writer",
+    ["smiles", "properties", "csv"],
+)
+def test_text_writers_do_not_follow_a_final_symlink(
+    tmp_path, sample_smiles, writer
+):
+    """to_csv opens the path and follows the link, whatever path we hand it."""
+    external = tmp_path / "external" / "keepme"
+    external.parent.mkdir()
+    external.write_text("important external content")
+    digest = _sha(external)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    settings = Settings(temp_dir=work, cpu_cores=1)
+    frame = pd.DataFrame([{
+        "molregno": name, "canonical_smiles": smiles,
+        "standard_value": float(i), "standard_relation": "=",
+        "assay_concat": "1 logD none none",
+    } for i, (smiles, name) in enumerate(sample_smiles, start=1)])
+
+    if writer == "smiles":
+        entry = work / mmpdb_utils.SMILES_FILENAME
+        entry.symlink_to(external)
+        produced = mmpdb_utils.write_smiles_file(frame, settings)
+    elif writer == "properties":
+        entry = work / mmpdb_utils.PROPERTIES_FILENAME
+        entry.symlink_to(external)
+        produced = mmpdb_utils.write_properties_file(frame, settings)
+    else:
+        entry = work / "get_compound_nodes.csv"
+        entry.symlink_to(external)
+        fragdb = mmpdb_utils.run_smiles_fragment(frame, settings)
+        built = mmpdb_utils.run_mmpdb_index(frame, settings, fragdb_file=fragdb)
+        mmpdb_utils.export_graph_elements(built, settings, write_csv=True)
+        produced = entry
+
+    assert _sha(external) == digest, "the external target was overwritten"
+    assert not entry.is_symlink(), "the entry should have been replaced"
+    assert produced.exists()
+
+
+def test_quoted_home_relative_temp_dir(tmp_path, monkeypatch):
+    """A quoted '~/work' reaches us verbatim; the shell expands only unquoted."""
+    home = tmp_path / "home"
+    home.mkdir()
+    working = tmp_path / "cwd"
+    working.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+    monkeypatch.chdir(working)
+
+    settings = Settings(temp_dir=pathlib.Path("~/new-work"), cpu_cores=1)
+    created = settings.ensure_temp_dir()
+
+    assert created == (home / "new-work").resolve()
+    assert not (working / "~").exists(), "a literal '~' directory was created"
+
+    frame = pd.DataFrame([{
+        "molregno": "M1", "canonical_smiles": "CCO", "standard_value": 1.0,
+        "standard_relation": "=", "assay_concat": "a",
+    }])
+    out = mmpdb_utils.write_smiles_file(frame, settings)
+    assert out == home / "new-work" / mmpdb_utils.SMILES_FILENAME
+    assert out.exists()
+    assert not (working / "~").exists()

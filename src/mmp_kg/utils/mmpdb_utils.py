@@ -19,7 +19,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pandas as pd
@@ -94,7 +94,7 @@ def write_smiles_file(assay_data: pd.DataFrame, settings: Settings | None = None
         .drop_duplicates(subset=["molregno"])
     )
     # mmpdb reads "<smiles><delimiter><id>"; no header.
-    smiles.to_csv(out, header=False, index=False)
+    atomic_write(out, lambda target: smiles.to_csv(target, header=False, index=False))
     _logger.info("Wrote %d structures to %s", len(smiles), out)
     return out
 
@@ -194,7 +194,7 @@ def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = 
     pivot = pivot.reset_index().rename(columns={"molregno": "ID"})
     # Format as text so NaN can become mmpdb's '*' sentinel.
     body = pivot.astype(object).where(pivot.notna(), "*")
-    body.to_csv(out, sep="\t", index=False)
+    atomic_write(out, lambda target: body.to_csv(target, sep="\t", index=False))
     _logger.info(
         "Wrote properties for %d compounds across %d assays to %s",
         len(pivot), len(pivot.columns) - 1, out,
@@ -213,16 +213,43 @@ def _resolve(path: Path | str) -> Path:
 
 
 def write_path(path: Path | str) -> Path:
-    """The directory entry to write, expanded and absolute but not resolved.
+    """The directory entry to write: parent resolved, final component kept.
 
-    This is deliberately not ``_resolve``. Resolving follows the final
-    symlink, so acting on the result acts on the symlink's *target*: unlinking
-    or replacing it would destroy an unrelated file elsewhere and leave a
-    dangling link. Writes therefore go to the entry, while
-    :func:`path_identity` resolves for collision detection. ``..`` is
-    normalised lexically, so the entry is the one the caller named.
+    Two different wrong answers are avoided here.
+
+    Fully resolving follows the final symlink, so acting on the result acts on
+    the symlink's *target*: unlinking or replacing it destroys an unrelated
+    file and leaves a dangling link.
+
+    Normalising lexically, as ``os.path.abspath`` does, collapses ``..``
+    before any symlink is followed, so ``link/../work`` becomes a sibling of
+    ``link`` while resolving reaches the parent of ``link``'s target. The
+    writer and ``path_identity`` would then disagree about the *directory*,
+    and a check against one directory would not protect a write to the other.
+
+    Resolving the parent and appending the final component gives the entry the
+    caller named inside the directory the identity check resolves to.
     """
-    return Path(os.path.abspath(Path(path).expanduser()))
+    entry = Path(path).expanduser()
+    return entry.parent.resolve() / entry.name
+
+
+def atomic_write(destination: Path, write: Callable[[Path], None]) -> Path:
+    """Write via a temporary file beside *destination*, then replace the entry.
+
+    Returning the entry from :func:`write_path` is not enough on its own:
+    anything that opens that path for writing, ``DataFrame.to_csv`` included,
+    follows a symlink standing there and truncates its target. Writing to a
+    staged file and calling :func:`os.replace` on the intended entry replaces
+    the link itself, and leaves the previous file untouched if the write
+    fails.
+    """
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".mmpkg-") as staging:
+        staged = Path(staging) / destination.name
+        write(staged)
+        os.replace(staged, destination)
+    return destination
 
 
 def path_identity(path: Path | str) -> tuple:
@@ -644,6 +671,6 @@ def export_graph_elements(
                 settings.ensure_temp_dir() / f"{query}.csv", settings,
                 extra=(mmpdb_file,),
             )
-            df.to_csv(target, index=False)
+            atomic_write(target, lambda path, frame=df: frame.to_csv(path, index=False))
             _logger.info("  wrote %s (%d rows)", target, len(df))
     return frames
