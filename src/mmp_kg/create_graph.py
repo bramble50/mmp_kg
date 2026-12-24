@@ -127,8 +127,11 @@ def build_graph(
 ) -> dict:
     """Run the pipeline end to end and return a summary."""
     # Validate every path we will write before writing anything, so a
-    # misconfiguration stops the run while the inputs are still intact.
-    mmpdb_utils.validate_paths(settings, mmpdb_file, write_csv)
+    # misconfiguration stops the run while the inputs are still intact. The
+    # validated mapping is then used for the paths themselves, so a build and a
+    # later --skip-mmpdb reuse agree on what "~/out.mmpdb" means.
+    validated = mmpdb_utils.validate_paths(settings, mmpdb_file, write_csv)
+    mmpdb_file = validated["the mmpdb database"]
 
     temp_dir = settings.ensure_temp_dir()
     chembl = get_dbase("chembl", db_path=settings.chembl_sqlite_db)

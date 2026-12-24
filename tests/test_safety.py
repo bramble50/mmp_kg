@@ -636,3 +636,167 @@ def test_staged_database_missing_a_queried_table_is_rejected(
     with pytest.raises(RuntimeError, match="rule_environment_statistics"):
         mmpdb_utils.run_mmpdb_index(frame, settings, mmpdb_file=destination)
     assert _sha(destination) == digest, "the previous database was replaced"
+
+
+# ========================================================= fifth-review cases
+
+def test_failed_fragment_run_keeps_a_symlinked_targets_file(tmp_path, monkeypatch):
+    """A regression: the guard's resolved path was unlinked, deleting the target.
+
+    Writes must act on the directory entry, not on what a symlink there points
+    at, or a failed rebuild destroys an unrelated file and leaves a dangling
+    link.
+    """
+    external = tmp_path / "external" / "real.fragdb"
+    external.parent.mkdir()
+    external.write_bytes(b"an important external fragment database")
+    digest = _sha(external)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / mmpdb_utils.FRAGDB_FILENAME).symlink_to(external)
+
+    settings = Settings(chembl_sqlite_db=tmp_path / "absent.db", temp_dir=work)
+    settings.ensure_temp_dir()
+    frame = pd.DataFrame([{
+        "molregno": "M1", "canonical_smiles": "CCO", "standard_value": 1.0,
+        "standard_relation": "=", "assay_concat": "a",
+    }])
+
+    monkeypatch.setattr(mmpdb_utils, "run_and_log_process", lambda command: 1)
+    with pytest.raises(RuntimeError, match="unchanged"):
+        mmpdb_utils.run_smiles_fragment(frame, settings)
+
+    assert external.exists(), "the symlink target was deleted"
+    assert _sha(external) == digest, "the symlink target was modified"
+
+
+def test_successful_fragment_run_replaces_the_entry_not_the_target(
+    tmp_path, monkeypatch
+):
+    """On success the symlink entry is replaced; the target keeps its content."""
+    external = tmp_path / "external" / "real.fragdb"
+    external.parent.mkdir()
+    external.write_bytes(b"external content")
+    digest = _sha(external)
+
+    work = tmp_path / "work"
+    work.mkdir()
+    entry = work / mmpdb_utils.FRAGDB_FILENAME
+    entry.symlink_to(external)
+
+    settings = Settings(chembl_sqlite_db=tmp_path / "absent.db", temp_dir=work)
+    settings.ensure_temp_dir()
+    frame = pd.DataFrame([{
+        "molregno": "M1", "canonical_smiles": "CCO", "standard_value": 1.0,
+        "standard_relation": "=", "assay_concat": "a",
+    }])
+
+    def fake_run(command):
+        pathlib.Path(command[command.index("-o") + 1]).write_bytes(b"new fragdb")
+        return 0
+
+    monkeypatch.setattr(mmpdb_utils, "run_and_log_process", fake_run)
+    mmpdb_utils.run_smiles_fragment(frame, settings)
+
+    assert _sha(external) == digest, "the symlink target was overwritten"
+    assert not entry.is_symlink(), "the entry should now be a real file"
+    assert entry.read_bytes() == b"new fragdb"
+
+
+def test_write_path_does_not_follow_the_final_symlink(tmp_path):
+    target = tmp_path / "target"
+    target.write_text("x")
+    link = tmp_path / "link"
+    link.symlink_to(target)
+
+    assert mmpdb_utils.write_path(link) == link           # the entry
+    assert mmpdb_utils._resolve(link) == target.resolve()  # the target
+    # Identity still sees through the link, so collisions are still caught.
+    assert mmpdb_utils.path_identity(link) == mmpdb_utils.path_identity(target)
+
+
+# ------------------------------------------- CSV exports vs the source mmpdb
+def test_csv_export_cannot_overwrite_the_database_it_reads(
+    tmp_path, sample_smiles, monkeypatch
+):
+    """An up-front check cannot catch this while neither file exists yet."""
+    work = tmp_path / "work"
+    work.mkdir()
+    settings = Settings(temp_dir=work, cpu_cores=1)
+    frame = pd.DataFrame([{
+        "molregno": name, "canonical_smiles": smiles,
+        "standard_value": float(i), "standard_relation": "=",
+        "assay_concat": "1 logD none none",
+    } for i, (smiles, name) in enumerate(sample_smiles, start=1)])
+    fragdb = mmpdb_utils.run_smiles_fragment(frame, settings)
+    built = mmpdb_utils.run_mmpdb_index(frame, settings, fragdb_file=fragdb)
+
+    # A CSV target that is another name for the database being read.
+    alias = work / "get_compound_nodes.csv"
+    os.link(built, alias)
+    digest = _sha(built)
+
+    with pytest.raises(ValueError):
+        mmpdb_utils.export_graph_elements(built, settings, write_csv=True)
+    assert _sha(built) == digest, "the database was overwritten by a CSV write"
+    mmpdb_utils.validate_mmpdb_file(built)      # still readable
+    assert alias.exists()
+
+
+def test_csv_export_case_only_alias(tmp_path, sample_smiles):
+    """The macOS spelling: work/get_compound_nodes.CSV as the database."""
+    work = tmp_path / "work"
+    work.mkdir()
+    if not _case_insensitive(work):
+        pytest.skip("filesystem is case-sensitive; the two names are two files")
+
+    settings = Settings(temp_dir=work, cpu_cores=1)
+    frame = pd.DataFrame([{
+        "molregno": name, "canonical_smiles": smiles,
+        "standard_value": float(i), "standard_relation": "=",
+        "assay_concat": "1 logD none none",
+    } for i, (smiles, name) in enumerate(sample_smiles, start=1)])
+    fragdb = mmpdb_utils.run_smiles_fragment(frame, settings)
+    built = mmpdb_utils.run_mmpdb_index(
+        frame, settings, fragdb_file=fragdb,
+        mmpdb_file=work / "get_compound_nodes.CSV",
+    )
+    digest = _sha(built)
+
+    with pytest.raises(ValueError):
+        mmpdb_utils.export_graph_elements(built, settings, write_csv=True)
+    assert _sha(built) == digest
+    mmpdb_utils.validate_mmpdb_file(built)
+
+
+# ------------------------------------- a home-relative path builds and reuses
+def test_home_relative_output_builds_then_reuses(tmp_path, chembl_db, monkeypatch):
+    """Building with '~/out.mmpdb' then reusing it must agree on the path."""
+    from click.testing import CliRunner
+
+    from mmp_kg.create_graph import cli
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+
+    common = [
+        "--doc-id", "1", "--chembl-db", str(chembl_db),
+        "--mmpdb-file", "~/out.mmpdb",
+        "--temp-dir", str(home / "work"), "--no-load",
+    ]
+    runner = CliRunner()
+    build = runner.invoke(cli, common)
+    assert build.exit_code == 0, build.output
+    assert (home / "out.mmpdb").exists()
+
+    reuse = runner.invoke(cli, [*common, "--skip-mmpdb"])
+    assert reuse.exit_code == 0, reuse.output
+
+    def counts(output):
+        return [line.split()[-1] for line in output.splitlines()
+                if line.strip().startswith("get_")]
+
+    assert counts(reuse.output) == counts(build.output)

@@ -212,6 +212,19 @@ def _resolve(path: Path | str) -> Path:
     return Path(path).expanduser().resolve()
 
 
+def write_path(path: Path | str) -> Path:
+    """The directory entry to write, expanded and absolute but not resolved.
+
+    This is deliberately not :func:`_resolve`. Resolving follows the final
+    symlink, so acting on the result acts on the symlink's *target*: unlinking
+    or replacing it would destroy an unrelated file elsewhere and leave a
+    dangling link. Writes therefore go to the entry, while
+    :func:`path_identity` resolves for collision detection. ``..`` is
+    normalised lexically, so the entry is the one the caller named.
+    """
+    return Path(os.path.abspath(Path(path).expanduser()))
+
+
 def path_identity(path: Path | str) -> tuple:
     """A value that is equal for any two names of the same file.
 
@@ -303,8 +316,9 @@ def validate_paths(
             "or an input. " + "; ".join(problems)
             + ". Choose a different --temp-dir or --mmpdb-file."
         )
-    # Resolved, so a caller writes to exactly the path that was checked.
-    return {role: _resolve(path) for role, path in planned.items()}
+    # Entries to write, matching what guard_output_path returns; identity
+    # comparison above used the resolved paths.
+    return {role: write_path(path) for role, path in planned.items()}
 
 
 def guard_output_path(output: Path, settings: Settings | None = None,
@@ -323,7 +337,8 @@ def guard_output_path(output: Path, settings: Settings | None = None,
             f"Refusing to write to {output}: that path is {protected[identity]}. "
             f"Choose a different path."
         )
-    return _resolve(output)
+    # The entry, not its target: see write_path.
+    return write_path(output)
 
 
 #: Bumped when the meaning of a recorded field changes, so that a database
@@ -513,22 +528,34 @@ def run_smiles_fragment(
     """Run ``mmpdb fragment`` and return the path to the fragdb."""
     settings = settings or get_settings()
     smiles_file = write_smiles_file(assay_data, settings)
-    fragdb_file = guard_output_path(
+    destination = guard_output_path(
         Path(fragdb_file or settings.ensure_temp_dir() / FRAGDB_FILENAME), settings
     )
-    if fragdb_file.exists():
-        fragdb_file.unlink()
+    destination.parent.mkdir(parents=True, exist_ok=True)
 
-    command = [
-        *_require_mmpdb(), "fragment", str(smiles_file),
-        "-o", str(fragdb_file),
-        "--delimiter", "comma",
-        "-j", str(settings.cpu_cores),
-    ]
-    rc = run_and_log_process(command)
-    if rc != 0:
-        raise RuntimeError(f"'mmpdb fragment' failed with exit code {rc}")
-    return fragdb_file
+    # Staged and moved into place, as the index step is: a failed run then
+    # leaves whatever was there untouched, and replacing the directory entry
+    # cannot delete the target of a symlink standing at that entry.
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".mmpkg-") as staging:
+        staged = Path(staging) / destination.name
+        command = [
+            *_require_mmpdb(), "fragment", str(smiles_file),
+            "-o", str(staged),
+            "--delimiter", "comma",
+            "-j", str(settings.cpu_cores),
+        ]
+        rc = run_and_log_process(command)
+        if rc != 0:
+            raise RuntimeError(
+                f"'mmpdb fragment' failed with exit code {rc}; "
+                f"{destination} is unchanged."
+            )
+        if not staged.exists():
+            raise RuntimeError(
+                f"'mmpdb fragment' reported success but wrote no {staged}."
+            )
+        os.replace(staged, destination)
+    return destination
 
 
 def run_mmpdb_index(
@@ -582,6 +609,8 @@ def run_mmpdb_index(
         validate_mmpdb_file(staged)
         # os.replace is atomic within a filesystem, so the destination is
         # either the old database or the complete new one, never a partial.
+        # It replaces the directory entry, so a symlink there is replaced
+        # rather than its target being overwritten.
         os.replace(staged, destination)
     return destination
 
@@ -607,8 +636,13 @@ def export_graph_elements(
         df = mmpdb.make_query(query)
         frames[query] = df
         if write_csv:
+            # The database being read is passed as a protected input: by now
+            # it exists, so filesystem identity catches a CSV path that names
+            # it under another spelling, which an up-front check cannot do
+            # while neither file exists yet.
             target = guard_output_path(
-                settings.ensure_temp_dir() / f"{query}.csv", settings
+                settings.ensure_temp_dir() / f"{query}.csv", settings,
+                extra=(mmpdb_file,),
             )
             df.to_csv(target, index=False)
             _logger.info("  wrote %s (%d rows)", target, len(df))
