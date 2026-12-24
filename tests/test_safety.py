@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import sqlite3
 
 import pandas as pd
+import pathlib
 import pytest
 
 from mmp_kg.settings import Settings
@@ -43,15 +45,15 @@ def test_output_path_may_not_alias_through_a_symlink(tmp_path, chembl_db):
         mmpdb_utils.guard_output_path(link, settings)
 
 
-def test_output_path_may_not_alias_the_intermediates(tmp_path):
-    settings = Settings(temp_dir=tmp_path / "work")
-    for name, label in (
-        (mmpdb_utils.FRAGDB_FILENAME, "the fragment database"),
-        (mmpdb_utils.PROPERTIES_FILENAME, "the properties file"),
-        (mmpdb_utils.SMILES_FILENAME, "the SMILES file"),
-    ):
-        with pytest.raises(ValueError, match=label):
-            mmpdb_utils.guard_output_path(settings.temp_dir / name, settings)
+@pytest.mark.parametrize("name", [
+    mmpdb_utils.FRAGDB_FILENAME,
+    mmpdb_utils.PROPERTIES_FILENAME,
+    mmpdb_utils.SMILES_FILENAME,
+])
+def test_mmpdb_output_may_not_alias_an_intermediate(tmp_path, chembl_db, name):
+    settings = Settings(chembl_sqlite_db=chembl_db, temp_dir=tmp_path / "work")
+    with pytest.raises(ValueError, match="same file"):
+        mmpdb_utils.validate_paths(settings, mmpdb_file=settings.temp_dir / name)
 
 
 def test_a_distinct_output_path_is_allowed(tmp_path, chembl_db):
@@ -136,13 +138,185 @@ def test_real_fixture_has_censored_rows_that_are_now_excluded(chembl_db, tmp_pat
 
 
 # --------------------------------------------------------- reuse provenance
-def test_title_round_trip():
-    title = mmpdb_utils.build_title([2, 1], ["P", "A"])
-    assert mmpdb_utils.parse_title(title) == {
-        "docs": ["2", "1"], "assay_types": ["A", "P"]
-    }
+def test_title_round_trip(tmp_path, chembl_db):
+    settings = Settings(chembl_sqlite_db=chembl_db, temp_dir=tmp_path)
+    title = mmpdb_utils.build_title(["CHEMBL2", "CHEMBL1"], settings)
+    parsed = mmpdb_utils.parse_title(title)
+    assert parsed["docs"] == "CHEMBL1,CHEMBL2"      # canonical order
+    assert parsed["assay_types"] == "A,P"
+    assert parsed["digest"] == mmpdb_utils.provenance_digest(
+        mmpdb_utils.provenance_record(["CHEMBL1", "CHEMBL2"], settings))
 
 
-def test_title_fits_mmpdb_column():
-    title = mmpdb_utils.build_title(list(range(500)), ["A", "P"])
+# ============================================================ re-review cases
+
+def _sha(path) -> str:
+    return hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+
+
+def test_intermediate_may_not_alias_the_input(tmp_path, chembl_db):
+    """An allowance for a working file must not waive protection of a source.
+
+    Setting the ChEMBL path to the fragdb path previously waived the input
+    protection for that path, and the fragment step then unlinked the source.
+    """
+    work = tmp_path / "work"
+    work.mkdir()
+    victim = work / mmpdb_utils.FRAGDB_FILENAME
+    shutil.copy(chembl_db, victim)
+    digest = _sha(victim)
+    settings = Settings(chembl_sqlite_db=victim, temp_dir=work)
+
+    with pytest.raises(ValueError):
+        mmpdb_utils.validate_paths(settings)
+    with pytest.raises(ValueError):
+        mmpdb_utils.guard_output_path(victim, settings)
+    assert victim.exists()
+    assert _sha(victim) == digest, "the source was modified"
+
+
+@pytest.mark.parametrize("filename", [
+    "smiles.smi", "properties.tsv", "fragments.fragdb", "mmp.mmpdb",
+])
+def test_working_file_symlinked_to_the_input_is_refused(tmp_path, chembl_db, filename):
+    """Writing through a symlink writes to its target and truncated the source."""
+    work = tmp_path / "work"
+    work.mkdir()
+    source = tmp_path / "source.db"
+    shutil.copy(chembl_db, source)
+    digest = _sha(source)
+    (work / filename).symlink_to(source)
+    settings = Settings(chembl_sqlite_db=source, temp_dir=work)
+
+    with pytest.raises(ValueError):
+        mmpdb_utils.validate_paths(settings)
+    assert _sha(source) == digest, "the source was modified"
+
+
+def test_csv_exports_are_validated_too(tmp_path, chembl_db):
+    work = tmp_path / "work"
+    work.mkdir()
+    source = tmp_path / "source.db"
+    shutil.copy(chembl_db, source)
+    digest = _sha(source)
+    (work / "get_compound_nodes.csv").symlink_to(source)
+    settings = Settings(chembl_sqlite_db=source, temp_dir=work)
+
+    # Only a problem when CSVs are actually requested.
+    mmpdb_utils.validate_paths(settings, write_csv=False)
+    with pytest.raises(ValueError, match="CSV"):
+        mmpdb_utils.validate_paths(settings, write_csv=True)
+    assert _sha(source) == digest
+
+
+def test_two_outputs_may_not_be_the_same_file(tmp_path, chembl_db):
+    settings = Settings(chembl_sqlite_db=chembl_db, temp_dir=tmp_path / "work")
+    with pytest.raises(ValueError, match="same file"):
+        mmpdb_utils.validate_paths(
+            settings, mmpdb_file=settings.temp_dir / mmpdb_utils.FRAGDB_FILENAME
+        )
+
+
+def test_end_to_end_run_leaves_the_source_byte_for_byte_intact(tmp_path, chembl_db):
+    """The reported data loss, end to end through the CLI."""
+    from click.testing import CliRunner
+
+    from mmp_kg.create_graph import cli
+
+    source = tmp_path / "source.db"
+    shutil.copy(chembl_db, source)
+    digest = _sha(source)
+
+    result = CliRunner().invoke(cli, [
+        "--doc-id", "1", "--chembl-db", str(source), "--mmpdb-file", str(source),
+        "--temp-dir", str(tmp_path / "work"), "--no-load",
+    ])
+    assert result.exit_code != 0
+    assert _sha(source) == digest, "the ChEMBL source was modified"
+    tables = {r[0] for r in sqlite3.connect(source).execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "activities" in tables
+
+
+# -------------------------------------------------------- strict relations
+def _mixed_relations() -> pd.DataFrame:
+    return pd.DataFrame([
+        {"molregno": "EQ", "standard_value": 1.0, "standard_relation": "=",
+         "assay_concat": "a"},
+        {"molregno": "APPROX", "standard_value": 2.0, "standard_relation": "~",
+         "assay_concat": "a"},
+        {"molregno": "NEQ", "standard_value": 3.0, "standard_relation": "!=",
+         "assay_concat": "a"},
+        {"molregno": "BOUND", "standard_value": 4.0, "standard_relation": ">",
+         "assay_concat": "a"},
+        {"molregno": "NULL", "standard_value": 5.0, "standard_relation": None,
+         "assay_concat": "a"},
+    ])
+
+
+def test_strict_mode_keeps_only_equality(tmp_path):
+    """'~' and '!=' are not exact values and were previously retained."""
+    settings = Settings(temp_dir=tmp_path, require_exact_relation=True)
+    kept = mmpdb_utils.drop_censored_measurements(_mixed_relations(), settings)
+    assert sorted(kept["molregno"]) == ["EQ"]
+
+
+def test_default_mode_keeps_equality_and_nulls_only(tmp_path):
+    settings = Settings(temp_dir=tmp_path)
+    kept = mmpdb_utils.drop_censored_measurements(_mixed_relations(), settings)
+    assert sorted(kept["molregno"]) == ["EQ", "NULL"]
+
+
+def test_strict_mode_rejects_a_missing_relation_column(tmp_path):
+    settings = Settings(temp_dir=tmp_path, require_exact_relation=True)
+    with pytest.raises(ValueError, match="no .*standard_relation"):
+        mmpdb_utils.drop_censored_measurements(
+            _mixed_relations().drop(columns=["standard_relation"]), settings
+        )
+
+
+def test_default_mode_tolerates_a_missing_relation_column(tmp_path):
+    settings = Settings(temp_dir=tmp_path)
+    frame = _mixed_relations().drop(columns=["standard_relation"])
+    assert len(mmpdb_utils.drop_censored_measurements(frame, settings)) == len(frame)
+
+
+# ------------------------------------------------------------- provenance
+def test_digest_covers_the_exact_relation_setting(tmp_path, chembl_db):
+    """Reuse across a changed measurement policy was previously accepted."""
+    lax = Settings(chembl_sqlite_db=chembl_db, temp_dir=tmp_path,
+                   require_exact_relation=False)
+    strict = Settings(chembl_sqlite_db=chembl_db, temp_dir=tmp_path,
+                      require_exact_relation=True)
+    a = mmpdb_utils.provenance_digest(mmpdb_utils.provenance_record(["CHEMBL1"], lax))
+    b = mmpdb_utils.provenance_digest(mmpdb_utils.provenance_record(["CHEMBL1"], strict))
+    assert a != b
+
+
+def test_digest_uses_canonical_document_ids(tmp_path, chembl_db):
+    """Two sources both numbering a document doc_id=1 must not match."""
+    settings = Settings(chembl_sqlite_db=chembl_db, temp_dir=tmp_path)
+    a = mmpdb_utils.provenance_digest(
+        mmpdb_utils.provenance_record(["CHEMBL3301361"], settings))
+    b = mmpdb_utils.provenance_digest(
+        mmpdb_utils.provenance_record(["CHEMBL1134459"], settings))
+    assert a != b
+
+
+def test_digest_survives_title_truncation(tmp_path, chembl_db):
+    """A long document list must not push the digest out of the title."""
+    settings = Settings(chembl_sqlite_db=chembl_db, temp_dir=tmp_path)
+    documents = [f"CHEMBL{i}" for i in range(400)]
+    title = mmpdb_utils.build_title(documents, settings)
     assert len(title) <= 255
+    parsed = mmpdb_utils.parse_title(title)
+    expected = mmpdb_utils.provenance_digest(
+        mmpdb_utils.provenance_record(documents, settings))
+    assert parsed["digest"] == expected
+
+
+def test_canonical_document_ids_from_the_fixture(chembl_db):
+    from mmp_kg.connectors import get_dbase
+
+    db = get_dbase("chembl", db_path=chembl_db)
+    assert db.canonical_document_ids([1]) == ["CHEMBL3301361"]

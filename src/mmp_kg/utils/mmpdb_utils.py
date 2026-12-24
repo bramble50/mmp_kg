@@ -10,7 +10,9 @@ SQLite-backed ``.fragdb``; this module targets the 3.x pipeline:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import logging
 import os
 import re
@@ -85,7 +87,7 @@ def sanitise_property_name(name: str) -> str:
 def write_smiles_file(assay_data: pd.DataFrame, settings: Settings | None = None) -> Path:
     """Write the deduplicated SMILES file mmpdb fragments from."""
     settings = settings or get_settings()
-    out = settings.ensure_temp_dir() / SMILES_FILENAME
+    out = guard_output_path(settings.ensure_temp_dir() / SMILES_FILENAME, settings)
     smiles = (
         assay_data[["canonical_smiles", "molregno"]]
         .dropna()
@@ -101,11 +103,17 @@ def write_smiles_file(assay_data: pd.DataFrame, settings: Settings | None = None
 #: i.e. a detection-limit threshold rather than an exact value.
 CENSORED_RELATIONS = frozenset({"<", ">", "<=", ">=", "<<", ">>"})
 
+#: Relations that denote an exact measurement. Anything else -- ``~``
+#: (approximately), ``!=``, or any value ChEMBL adds later -- is not exact and
+#: is excluded, so an unrecognised relation fails closed rather than being
+#: averaged in as though it were a measurement.
+EXACT_RELATIONS = frozenset({"="})
+
 
 def drop_censored_measurements(
     frame: pd.DataFrame, settings: Settings | None = None
 ) -> pd.DataFrame:
-    """Remove censored measurements before they enter exact-value statistics.
+    """Remove measurements that are not exact values.
 
     ChEMBL records detection-limit results as a threshold in
     ``standard_value`` with the direction in ``standard_relation``, so a result
@@ -113,31 +121,48 @@ def drop_censored_measurements(
     mmpdb, silently asserts an exact value that was never measured, and the
     error propagates into every rule statistic derived from it.
 
-    Rows whose relation is missing are kept by default: in ChEMBL a null
-    relation usually means an exact value, and in the AstraZeneca DMPK set it
-    accounts for the great majority of measurements. Set
-    ``MMPKG_REQUIRE_EXACT_RELATION`` to keep only rows explicitly marked "=".
+    Two policies:
+
+    * **Default.** Censored relations (:data:`CENSORED_RELATIONS`) are
+      excluded. Rows with no relation are kept, because in ChEMBL a null
+      relation normally means an exact value and accounts for the great
+      majority of measurements. Any other relation, such as ``~`` or ``!=``,
+      is also excluded: it is not an exact value either.
+    * **Strict** (``MMPKG_REQUIRE_EXACT_RELATION``). Only rows whose relation
+      is exactly ``=`` are kept, as documented. Nothing is inferred.
+
+    Strict mode needs the relation to be present to mean anything, so a frame
+    with no ``standard_relation`` column is rejected rather than silently
+    passed through.
     """
     settings = settings or get_settings()
+    strict = settings.require_exact_relation
+
     if "standard_relation" not in frame.columns:
+        if strict:
+            raise ValueError(
+                "MMPKG_REQUIRE_EXACT_RELATION is set but the data has no "
+                "standard_relation column, so exact values cannot be "
+                "identified. Unset it, or supply the column."
+            )
         return frame
 
     relation = frame["standard_relation"].astype("string").str.strip()
-    censored = relation.isin(CENSORED_RELATIONS)
-    unknown = relation.isna() | (relation == "")
+    if strict:
+        keep = relation.eq("=").fillna(False)
+    else:
+        keep = relation.isin(EXACT_RELATIONS) | relation.isna() | relation.eq("")
 
-    drop = censored | (unknown if settings.require_exact_relation else False)
-    if drop.any():
-        by_relation = (
-            relation[censored].value_counts().to_dict() if censored.any() else {}
-        )
+    dropped = int((~keep).sum())
+    if dropped:
+        counts = relation[~keep].fillna("(none)").replace("", "(none)").value_counts()
         _logger.warning(
-            "Excluding %d of %d measurements as censored (%s)%s",
-            int(drop.sum()), len(frame),
-            ", ".join(f"{k}: {v}" for k, v in sorted(by_relation.items())) or "none",
-            "; unknown relations also excluded" if settings.require_exact_relation else "",
+            "Excluding %d of %d measurements as not exact values (%s)%s",
+            dropped, len(frame),
+            ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())),
+            "; strict mode keeps only '='" if strict else "",
         )
-    return frame.loc[~drop]
+    return frame.loc[keep]
 
 
 def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = None) -> Path:
@@ -147,7 +172,7 @@ def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = 
     Censored measurements are excluded; see :func:`drop_censored_measurements`.
     """
     settings = settings or get_settings()
-    out = settings.ensure_temp_dir() / PROPERTIES_FILENAME
+    out = guard_output_path(settings.ensure_temp_dir() / PROPERTIES_FILENAME, settings)
 
     frame = drop_censored_measurements(assay_data.copy(), settings)
     frame = frame.copy()
@@ -178,69 +203,175 @@ def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = 
 
 
 def _resolve(path: Path | str) -> Path:
-    """Absolute, symlink-free path, for comparing two paths for identity."""
+    """Absolute, symlink-free path, for comparing two paths for identity.
+
+    Symlinks are followed because writing through a symlink writes to its
+    target: a working file that is a symlink to the ChEMBL database would
+    truncate the database itself.
+    """
     return Path(path).expanduser().resolve()
 
 
+def input_paths(settings: Settings | None = None) -> dict[Path, str]:
+    """Paths the pipeline reads and must never write to, whatever its role.
+
+    Protection of an input is unconditional. An earlier version let the
+    fragment step waive it for its own target, which meant that pointing the
+    ChEMBL path at the fragdb path waived protection of the source and then
+    unlinked it.
+    """
+    settings = settings or get_settings()
+    return {_resolve(settings.chembl_sqlite_db): "the ChEMBL database"}
+
+
+def planned_output_paths(
+    settings: Settings | None = None,
+    mmpdb_file: Path | None = None,
+    write_csv: bool = False,
+    spec: tuple[dict, ...] = (),
+) -> dict[str, Path]:
+    """Every path the pipeline will write, by role, before anything is written."""
+    settings = settings or get_settings()
+    temp_dir = settings.temp_dir
+    planned = {
+        "the SMILES file": temp_dir / SMILES_FILENAME,
+        "the properties file": temp_dir / PROPERTIES_FILENAME,
+        "the fragment database": temp_dir / FRAGDB_FILENAME,
+        "the mmpdb database": Path(mmpdb_file) if mmpdb_file else temp_dir / MMPDB_FILENAME,
+    }
+    if write_csv:
+        for item in spec or NODE_EDGE_SPEC:
+            planned[f"the {item['query']} CSV"] = temp_dir / f"{item['query']}.csv"
+    return planned
+
+
+def validate_paths(
+    settings: Settings | None = None,
+    mmpdb_file: Path | None = None,
+    write_csv: bool = False,
+    spec: tuple[dict, ...] = (),
+) -> dict[str, Path]:
+    """Check every planned output against the inputs and each other.
+
+    Called before the first write, so a conflict stops the run while the
+    source files are still intact.
+    """
+    settings = settings or get_settings()
+    inputs = input_paths(settings)
+    planned = planned_output_paths(settings, mmpdb_file, write_csv, spec)
+
+    problems: list[str] = []
+    for role, path in planned.items():
+        resolved = _resolve(path)
+        if resolved in inputs:
+            problems.append(
+                f"{role} ({path}) is {inputs[resolved]}"
+            )
+
+    by_resolved: dict[Path, list[str]] = {}
+    for role, path in planned.items():
+        by_resolved.setdefault(_resolve(path), []).append(role)
+    for resolved, roles in by_resolved.items():
+        if len(roles) > 1:
+            problems.append(
+                f"{' and '.join(sorted(roles))} are the same file ({resolved})"
+            )
+
+    if problems:
+        raise ValueError(
+            "Refusing to run: the configured paths would overwrite each other "
+            "or an input. " + "; ".join(problems)
+            + ". Choose a different --temp-dir or --mmpdb-file."
+        )
+    return {role: _resolve(path) for role, path in planned.items()}
+
+
 def guard_output_path(output: Path, settings: Settings | None = None,
-                      extra: tuple[Path, ...] = (),
-                      allow: tuple[Path, ...] = ()) -> Path:
-    """Refuse an output path that would overwrite one of our inputs.
+                      extra: tuple[Path, ...] = ()) -> Path:
+    """Refuse to write ``output`` if it is one of the pipeline's inputs.
 
-    ``mmpdb index -o`` replaces whatever is at the destination. Pointing it at
-    the ChEMBL dump destroys it: the ChEMBL tables are simply replaced by
-    mmpdb's. Symlinks and ``..`` are resolved first so an aliased path is still
-    caught.
-
-    ``allow`` names paths this particular step is entitled to write, so the
-    fragment step can write the fragdb that the index step must not clobber.
+    A per-write backstop; :func:`validate_paths` is the up-front check that
+    also catches two outputs colliding with each other.
     """
     settings = settings or get_settings()
     target = _resolve(output)
-    permitted = {_resolve(a) for a in allow}
-    protected = {
-        _resolve(settings.chembl_sqlite_db): "the ChEMBL database",
-        _resolve(settings.temp_dir / SMILES_FILENAME): "the SMILES file",
-        _resolve(settings.temp_dir / PROPERTIES_FILENAME): "the properties file",
-        _resolve(settings.temp_dir / FRAGDB_FILENAME): "the fragment database",
-        **{_resolve(e): "an input file" for e in extra},
-    }
-    for path in permitted:
-        protected.pop(path, None)
+    protected = dict(input_paths(settings))
+    protected.update({_resolve(e): "an input file" for e in extra})
     if target in protected:
         raise ValueError(
-            f"Refusing to write the mmpdb database to {output}: that path is "
-            f"{protected[target]}. Choose a different --mmpdb-file."
+            f"Refusing to write to {output}: that path is {protected[target]}. "
+            f"Choose a different path."
         )
     return target
 
 
-def build_title(doc_ids: Sequence[int | str] | None = None,
-                assay_types: Sequence[str] | None = None) -> str:
+#: Bumped when the meaning of a recorded field changes, so that a database
+#: built by an older version is treated as unverifiable rather than compared
+#: against fields that meant something different.
+PROVENANCE_VERSION = 2
+
+
+def provenance_record(
+    document_ids: Sequence[str],
+    settings: Settings | None = None,
+) -> dict:
+    """The inputs that determine a build's contents.
+
+    ``document_ids`` are canonical CHEMBL document ids, not a dump's local
+    integer keys: the local keys are reused between dumps, so two different
+    documents can both be ``doc_id=1``.
+    """
+    settings = settings or get_settings()
+    return {
+        "version": PROVENANCE_VERSION,
+        "documents": sorted(str(d) for d in document_ids),
+        "assay_types": sorted(settings.assay_types),
+        "require_exact_relation": bool(settings.require_exact_relation),
+    }
+
+
+def provenance_digest(record: dict) -> str:
+    """A short, fixed-length digest of a provenance record.
+
+    Fixed length matters: mmpdb's title column is capped, and a title that
+    listed the fields in full could be truncated, which previously dropped the
+    assay types and made that part of the check pass vacuously.
+    """
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:32]
+
+
+def build_title(
+    document_ids: Sequence[str] | None = None,
+    settings: Settings | None = None,
+) -> str:
     """Encode provenance into the mmpdb dataset title.
 
     mmpdb stores the title inside the database, so provenance travels with the
-    file and cannot be separated from it, unlike a sidecar record.
+    file. The digest comes first so that it survives truncation; the readable
+    fields that follow are for humans and may be cut.
     """
-    parts = ["mmp_kg"]
-    if doc_ids:
-        parts.append("docs=" + ",".join(str(d) for d in doc_ids))
-    if assay_types:
-        parts.append("assay_types=" + ",".join(sorted(assay_types)))
+    record = provenance_record(document_ids or [], settings)
+    parts = [f"mmp_kg v{PROVENANCE_VERSION}", f"digest={provenance_digest(record)}"]
+    if record["documents"]:
+        parts.append("docs=" + ",".join(record["documents"]))
+    parts.append("assay_types=" + ",".join(record["assay_types"]))
+    if record["require_exact_relation"]:
+        parts.append("exact_only=1")
     return " ".join(parts)[:255]
 
 
-def parse_title(title: str) -> dict[str, list[str]]:
+def parse_title(title: str) -> dict[str, str]:
     """Read back what :func:`build_title` wrote."""
-    out: dict[str, list[str]] = {}
+    out: dict[str, str] = {}
     for token in str(title or "").split():
         if "=" in token:
             key, _, value = token.partition("=")
-            out[key] = [v for v in value.split(",") if v]
+            out[key] = value
     return out
 
 
-def read_provenance(mmpdb_file: Path) -> dict[str, list[str]]:
+def read_provenance(mmpdb_file: Path) -> dict[str, str]:
     """Provenance recorded in an existing mmpdb database's title."""
     from mmp_kg.connectors import get_dbase
 
@@ -259,7 +390,7 @@ def run_smiles_fragment(
     settings = settings or get_settings()
     smiles_file = write_smiles_file(assay_data, settings)
     fragdb_file = Path(fragdb_file or settings.ensure_temp_dir() / FRAGDB_FILENAME)
-    guard_output_path(fragdb_file, settings, allow=(fragdb_file,))
+    guard_output_path(fragdb_file, settings)
     if fragdb_file.exists():
         fragdb_file.unlink()
 
@@ -280,7 +411,7 @@ def run_mmpdb_index(
     settings: Settings | None = None,
     fragdb_file: Path | None = None,
     mmpdb_file: Path | None = None,
-    doc_ids: Sequence[int | str] | None = None,
+    document_ids: Sequence[str] | None = None,
 ) -> Path:
     """Run ``mmpdb index`` over the fragdb and return the mmpdb path.
 
@@ -307,7 +438,7 @@ def run_mmpdb_index(
             *_require_mmpdb(), "index", str(fragdb_file),
             "--properties", str(properties_file),
             "-o", str(staged),
-            "--title", build_title(doc_ids, settings.assay_types),
+            "--title", build_title(document_ids, settings),
         ]
         rc = run_and_log_process(command)
         if rc != 0:
@@ -344,7 +475,9 @@ def export_graph_elements(
         df = mmpdb.make_query(query)
         frames[query] = df
         if write_csv:
-            target = settings.ensure_temp_dir() / f"{query}.csv"
+            target = guard_output_path(
+                settings.ensure_temp_dir() / f"{query}.csv", settings
+            )
             df.to_csv(target, index=False)
             _logger.info("  wrote %s (%d rows)", target, len(df))
     return frames

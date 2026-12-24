@@ -76,10 +76,10 @@ class Settings(BaseSettings):
     require_exact_relation: bool = Field(
         default=False,
         description=(
-            "Keep only measurements explicitly marked '='. By default rows with "
-            "no standard_relation are kept (in ChEMBL a null relation normally "
-            "means an exact value), while censored results ('<', '>', ...) are "
-            "always excluded."
+            "Keep only measurements whose standard_relation is exactly '='. By "
+            "default, rows with no relation are kept (in ChEMBL a null relation "
+            "normally means an exact value) while censored results ('<', '>', "
+            "...) and other inexact relations ('~', '!=') are excluded."
         ),
     )
 

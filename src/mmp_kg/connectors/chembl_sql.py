@@ -61,6 +61,13 @@ QUERIES: dict[str, str] = {
         FROM docs
         WHERE document_chembl_id IN :chembl_ids
     """,
+    # The reverse: a dump's integer doc_id is local to that dump, so the
+    # canonical CHEMBL id is what identifies a document between dumps.
+    "chembl_id_for_doc_id": """
+        SELECT doc_id, document_chembl_id
+        FROM docs
+        WHERE doc_id IN :doc_ids
+    """,
 }
 
 # Parameters that must be expanded into an SQL ``IN`` list.
@@ -121,6 +128,24 @@ class ChemSqlDb(ChemDb):
     @staticmethod
     def get_available_query_templates() -> list[str]:
         return sorted(QUERIES)
+
+    def canonical_document_ids(self, doc_ids: Sequence[int]) -> list[str]:
+        """Canonical CHEMBL document ids for this dump's local integer keys.
+
+        A dump's ``doc_id`` is local to that dump: two different sources
+        routinely map different documents to the same integer, so the local key
+        cannot identify a document between sources.
+        """
+        if not doc_ids:
+            return []
+        found = self.make_query("chembl_id_for_doc_id", doc_ids=list(doc_ids))
+        mapping = dict(zip(found["doc_id"], found["document_chembl_id"]))
+        missing = [d for d in doc_ids if d not in mapping]
+        if missing:
+            raise ValueError(
+                f"No document with doc_id {missing} in {self.db_path}."
+            )
+        return [str(mapping[d]) for d in doc_ids]
 
     def resolve_doc_ids(self, doc_ids: Sequence[int | str]) -> list[int]:
         """Accept integer doc_ids and/or CHEMBL document ids, return integers."""

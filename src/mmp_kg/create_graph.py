@@ -53,43 +53,51 @@ def fetch_assay_data(doc_ids: list[int | str], settings: Settings) -> pd.DataFra
 
 def check_reuse_provenance(
     mmpdb_path: Path,
-    requested_doc_ids: list[int],
+    document_ids: list[str],
     settings: Settings,
     force: bool = False,
 ) -> None:
     """Refuse to reuse an mmpdb database built from different inputs.
 
-    Without this, ``--skip-mmpdb`` happily exports another document's pairs
-    while the summary names the document that was asked for.
+    Compares a digest of everything that determines the build's contents --
+    canonical CHEMBL document ids, assay types and the exact-relation setting
+    -- rather than comparing fields individually. A single digest cannot be
+    weakened by a truncated title, and it cannot quietly skip a field that is
+    absent.
     """
-    provenance = mmpdb_utils.read_provenance(mmpdb_path)
-    recorded_docs = provenance.get("docs")
-    recorded_types = provenance.get("assay_types")
+    recorded = mmpdb_utils.read_provenance(mmpdb_path)
+    expected_record = mmpdb_utils.provenance_record(document_ids, settings)
+    expected = mmpdb_utils.provenance_digest(expected_record)
 
-    problems = []
-    if recorded_docs is None:
-        problems.append(
-            "it records no document ids (built by an older version of mmp_kg, "
-            "or not by mmp_kg at all)"
-        )
-    elif sorted(recorded_docs) != sorted(str(d) for d in requested_doc_ids):
-        problems.append(
-            f"it was built from document(s) {','.join(recorded_docs)}, "
-            f"not {','.join(str(d) for d in requested_doc_ids)}"
-        )
-    if recorded_types is not None and sorted(recorded_types) != sorted(settings.assay_types):
-        problems.append(
-            f"it was built with assay types {','.join(recorded_types)}, "
-            f"not {','.join(sorted(settings.assay_types))}"
-        )
-
-    if not problems:
+    if recorded.get("digest") == expected:
         return
+
+    if "digest" not in recorded:
+        detail = (
+            "it records no provenance digest, so it cannot be verified "
+            "(built by an older version of mmp_kg, or not by mmp_kg at all)"
+        )
+    else:
+        # Report the differing fields where the title still carries them; the
+        # digest is what decides, the readable fields only explain.
+        wanted = {
+            "docs": ",".join(expected_record["documents"]),
+            "assay_types": ",".join(expected_record["assay_types"]),
+            "exact_only": "1" if expected_record["require_exact_relation"] else None,
+        }
+        differences = [
+            f"{key} is {recorded.get(key, '(absent)')}, not {value or '(unset)'}"
+            for key, value in wanted.items()
+            if recorded.get(key) != value and not (value is None and key not in recorded)
+        ]
+        detail = "it was built with different inputs"
+        if differences:
+            detail += " (" + "; ".join(differences) + ")"
+
     message = (
         f"The mmpdb database at {mmpdb_path} does not match this request: "
-        + "; ".join(problems)
-        + ". Rebuild it without --skip-mmpdb, or pass --force-reuse to export "
-          "it anyway."
+        f"{detail}. Rebuild it without --skip-mmpdb, or pass --force-reuse to "
+        f"export it anyway."
     )
     if force:
         _logger.warning("%s", message)
@@ -107,9 +115,14 @@ def build_graph(
     force_reuse: bool = False,
 ) -> dict:
     """Run the pipeline end to end and return a summary."""
+    # Validate every path we will write before writing anything, so a
+    # misconfiguration stops the run while the inputs are still intact.
+    mmpdb_utils.validate_paths(settings, mmpdb_file, write_csv)
+
     temp_dir = settings.ensure_temp_dir()
     chembl = get_dbase("chembl", db_path=settings.chembl_sqlite_db)
     resolved = chembl.resolve_doc_ids(doc_ids)
+    documents = chembl.canonical_document_ids(resolved)
     assay_data = fetch_assay_data(doc_ids, settings)
 
     if skip_mmpdb:
@@ -118,7 +131,7 @@ def build_graph(
             raise click.ClickException(
                 f"--skip-mmpdb was given but no mmpdb database exists at {mmpdb_path}."
             )
-        check_reuse_provenance(mmpdb_path, resolved, settings, force=force_reuse)
+        check_reuse_provenance(mmpdb_path, documents, settings, force=force_reuse)
         _logger.info("Reusing existing mmpdb database at %s", mmpdb_path)
     else:
         _logger.info("Fragmenting structures ...")
@@ -126,7 +139,7 @@ def build_graph(
         _logger.info("Indexing matched molecular pairs ...")
         mmpdb_path = mmpdb_utils.run_mmpdb_index(
             assay_data, settings, fragdb_file=fragdb, mmpdb_file=mmpdb_file,
-            doc_ids=resolved,
+            document_ids=documents,
         )
 
     _logger.info("Exporting graph elements from %s", mmpdb_path)
@@ -134,7 +147,7 @@ def build_graph(
         mmpdb_path, settings, write_csv=write_csv
     )
     summary = {
-        "documents": resolved,
+        "documents": documents,
         "mmpdb_file": str(mmpdb_path),
         "exported": {name: len(df) for name, df in frames.items()},
     }
