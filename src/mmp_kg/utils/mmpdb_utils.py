@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -203,13 +204,31 @@ def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = 
 
 
 def _resolve(path: Path | str) -> Path:
-    """Absolute, symlink-free path, for comparing two paths for identity.
+    """Absolute, symlink-free path, for comparing paths that do not exist yet.
 
     Symlinks are followed because writing through a symlink writes to its
     target: a working file that is a symlink to the ChEMBL database would
     truncate the database itself.
     """
     return Path(path).expanduser().resolve()
+
+
+def path_identity(path: Path | str) -> tuple:
+    """A value that is equal for any two names of the same file.
+
+    Resolving a path is not enough to decide whether two names are the same
+    file. Hard links share an inode but resolve to different paths, and on a
+    case-insensitive volume ``SMILES.SMI`` and ``smiles.smi`` are one file with
+    two spellings. For a file that exists, identity is therefore the
+    filesystem's own: device and inode. For a path that does not exist yet
+    there is nothing to stat, so the resolved path is the best available
+    answer.
+    """
+    try:
+        info = os.stat(path)          # follows symlinks
+    except (OSError, ValueError):
+        return ("path", _resolve(path))
+    return ("file", info.st_dev, info.st_ino)
 
 
 def input_paths(settings: Settings | None = None) -> dict[Path, str]:
@@ -221,7 +240,7 @@ def input_paths(settings: Settings | None = None) -> dict[Path, str]:
     unlinked it.
     """
     settings = settings or get_settings()
-    return {_resolve(settings.chembl_sqlite_db): "the ChEMBL database"}
+    return {path_identity(settings.chembl_sqlite_db): "the ChEMBL database"}
 
 
 def planned_output_paths(
@@ -262,20 +281,16 @@ def validate_paths(
 
     problems: list[str] = []
     for role, path in planned.items():
-        resolved = _resolve(path)
-        if resolved in inputs:
-            problems.append(
-                f"{role} ({path}) is {inputs[resolved]}"
-            )
+        identity = path_identity(path)
+        if identity in inputs:
+            problems.append(f"{role} ({path}) is {inputs[identity]}")
 
-    by_resolved: dict[Path, list[str]] = {}
+    by_identity: dict[tuple, list[str]] = {}
     for role, path in planned.items():
-        by_resolved.setdefault(_resolve(path), []).append(role)
-    for resolved, roles in by_resolved.items():
+        by_identity.setdefault(path_identity(path), []).append(role)
+    for roles in by_identity.values():
         if len(roles) > 1:
-            problems.append(
-                f"{' and '.join(sorted(roles))} are the same file ({resolved})"
-            )
+            problems.append(f"{' and '.join(sorted(roles))} are the same file")
 
     if problems:
         raise ValueError(
@@ -294,26 +309,74 @@ def guard_output_path(output: Path, settings: Settings | None = None,
     also catches two outputs colliding with each other.
     """
     settings = settings or get_settings()
-    target = _resolve(output)
+    identity = path_identity(output)
     protected = dict(input_paths(settings))
-    protected.update({_resolve(e): "an input file" for e in extra})
-    if target in protected:
+    protected.update({path_identity(e): "an input file" for e in extra})
+    if identity in protected:
         raise ValueError(
-            f"Refusing to write to {output}: that path is {protected[target]}. "
+            f"Refusing to write to {output}: that path is {protected[identity]}. "
             f"Choose a different path."
         )
-    return target
+    return _resolve(output)
 
 
 #: Bumped when the meaning of a recorded field changes, so that a database
 #: built by an older version is treated as unverifiable rather than compared
 #: against fields that meant something different.
-PROVENANCE_VERSION = 2
+PROVENANCE_VERSION = 3
+
+
+#: Columns of the selected assay rows that determine what a build contains.
+DATA_DIGEST_COLUMNS = (
+    "molregno", "canonical_smiles", "assay_concat", "standard_relation",
+    "standard_value",
+)
+
+
+def data_digest(assay_data: pd.DataFrame | None) -> str | None:
+    """Digest of the selected measurements themselves.
+
+    Document and assay identifiers do not pin a build's contents: a dataset can
+    be revised in place, leaving the ids alone while every value changes. This
+    digest covers the rows the build is actually made from, so a revision
+    invalidates a database built from the previous values.
+
+    Only the selected rows are read -- the ones already fetched for the build
+    -- not the whole dump. Rows are sorted first, so the digest does not depend
+    on the order the database returned them in.
+    """
+    if assay_data is None:
+        return None
+    columns = [c for c in DATA_DIGEST_COLUMNS if c in assay_data.columns]
+    if not columns:
+        return None
+
+    frame = assay_data[columns]
+    rows = []
+    for row in frame.itertuples(index=False, name=None):
+        rendered = []
+        for value in row:
+            if value is None or (isinstance(value, float) and pd.isna(value)):
+                rendered.append("\x00")
+            elif isinstance(value, float):
+                # repr round-trips a float exactly, so equal values digest
+                # equally and a changed value cannot collide.
+                rendered.append(repr(float(value)))
+            else:
+                rendered.append(str(value))
+        rows.append("\x1f".join(rendered))
+
+    digest = hashlib.sha256()
+    for rendered in sorted(rows):
+        digest.update(rendered.encode())
+        digest.update(b"\x1e")
+    return digest.hexdigest()[:32]
 
 
 def provenance_record(
     document_ids: Sequence[str],
     settings: Settings | None = None,
+    assay_data: pd.DataFrame | None = None,
 ) -> dict:
     """The inputs that determine a build's contents.
 
@@ -327,6 +390,7 @@ def provenance_record(
         "documents": sorted(str(d) for d in document_ids),
         "assay_types": sorted(settings.assay_types),
         "require_exact_relation": bool(settings.require_exact_relation),
+        "data": data_digest(assay_data),
     }
 
 
@@ -344,6 +408,7 @@ def provenance_digest(record: dict) -> str:
 def build_title(
     document_ids: Sequence[str] | None = None,
     settings: Settings | None = None,
+    assay_data: pd.DataFrame | None = None,
 ) -> str:
     """Encode provenance into the mmpdb dataset title.
 
@@ -351,7 +416,7 @@ def build_title(
     file. The digest comes first so that it survives truncation; the readable
     fields that follow are for humans and may be cut.
     """
-    record = provenance_record(document_ids or [], settings)
+    record = provenance_record(document_ids or [], settings, assay_data)
     parts = [f"mmp_kg v{PROVENANCE_VERSION}", f"digest={provenance_digest(record)}"]
     if record["documents"]:
         parts.append("docs=" + ",".join(record["documents"]))
@@ -379,6 +444,47 @@ def read_provenance(mmpdb_file: Path) -> dict[str, str]:
     if info.empty:
         return {}
     return parse_title(info.iloc[0]["title"])
+
+
+#: Tables mmpdb 3.x creates in an indexed database. Checked before a staged
+#: build replaces a previous one.
+MMPDB_TABLES = frozenset({
+    "dataset", "compound", "rule", "rule_smiles", "rule_environment",
+    "environment_fingerprint", "property_name", "pair",
+})
+
+
+def validate_mmpdb_file(path: Path) -> None:
+    """Raise unless ``path`` is an mmpdb database with a dataset record.
+
+    ``mmpdb index`` chooses its output format from the destination's suffix
+    unless told otherwise, so it can exit successfully having written CSV or
+    an mmpa text file. Checking only that the subprocess succeeded and left a
+    file behind is not enough to know a database was produced.
+    """
+    path = Path(path)
+    with path.open("rb") as handle:
+        if handle.read(16) != b"SQLite format 3\x00":
+            raise RuntimeError(
+                f"'mmpdb index' wrote {path}, but it is not a SQLite database "
+                f"(mmpdb may have chosen a text output format)."
+            )
+
+    uri = f"file:{path}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as connection:
+        tables = {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        missing = MMPDB_TABLES - tables
+        if missing:
+            raise RuntimeError(
+                f"{path} is a SQLite database but not an mmpdb one; missing "
+                f"tables: {', '.join(sorted(missing))}."
+            )
+        if not connection.execute("SELECT 1 FROM dataset LIMIT 1").fetchone():
+            raise RuntimeError(f"{path} has no dataset record.")
 
 
 def run_smiles_fragment(
@@ -438,7 +544,10 @@ def run_mmpdb_index(
             *_require_mmpdb(), "index", str(fragdb_file),
             "--properties", str(properties_file),
             "-o", str(staged),
-            "--title", build_title(document_ids, settings),
+            # Without this mmpdb guesses the format from the suffix, so a
+            # destination named e.g. previous.csv yields text, not a database.
+            "--out", "mmpdb",
+            "--title", build_title(document_ids, settings, assay_data),
         ]
         rc = run_and_log_process(command)
         if rc != 0:
@@ -448,6 +557,10 @@ def run_mmpdb_index(
             )
         if not staged.exists():
             raise RuntimeError(f"'mmpdb index' reported success but wrote no {staged}.")
+        # Check the staged file really is an mmpdb database before it replaces
+        # a previous one, so a successful subprocess that produced the wrong
+        # thing cannot destroy a valid destination.
+        validate_mmpdb_file(staged)
         # os.replace is atomic within a filesystem, so the destination is
         # either the old database or the complete new one, never a partial.
         os.replace(staged, destination)

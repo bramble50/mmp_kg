@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import sqlite3
 
@@ -320,3 +321,186 @@ def test_canonical_document_ids_from_the_fixture(chembl_db):
 
     db = get_dbase("chembl", db_path=chembl_db)
     assert db.canonical_document_ids([1]) == ["CHEMBL3301361"]
+
+
+# ======================================================== third-review cases
+
+def _case_insensitive(directory: pathlib.Path) -> bool:
+    probe = directory / "CaseProbe.tmp"
+    probe.write_text("x")
+    try:
+        return (directory / "caseprobe.tmp").exists()
+    finally:
+        probe.unlink()
+
+
+@pytest.mark.parametrize("filename", [
+    "smiles.smi", "properties.tsv", "fragments.fragdb", "mmp.mmpdb",
+])
+def test_working_file_hardlinked_to_the_input_is_refused(
+    tmp_path, chembl_db, filename
+):
+    """Resolving a path does not detect a hard link: same inode, different name."""
+    work = tmp_path / "work"
+    work.mkdir()
+    source = tmp_path / "source.db"
+    shutil.copy(chembl_db, source)
+    digest = _sha(source)
+    os.link(source, work / filename)
+    settings = Settings(chembl_sqlite_db=source, temp_dir=work)
+
+    # The precondition that makes this case distinct from the symlink one.
+    assert (work / filename).samefile(source)
+    assert mmpdb_utils._resolve(work / filename) != mmpdb_utils._resolve(source)
+
+    with pytest.raises(ValueError):
+        mmpdb_utils.validate_paths(settings)
+    with pytest.raises(ValueError):
+        mmpdb_utils.guard_output_path(work / filename, settings)
+    assert _sha(source) == digest, "the source was modified"
+
+
+def test_path_identity_detects_a_hard_link(tmp_path):
+    a = tmp_path / "a"
+    a.write_text("x")
+    b = tmp_path / "b"
+    os.link(a, b)
+    assert mmpdb_utils.path_identity(a) == mmpdb_utils.path_identity(b)
+    assert mmpdb_utils.path_identity(a) != mmpdb_utils.path_identity(tmp_path / "c")
+
+
+def test_case_differing_name_of_the_input_is_refused(tmp_path, chembl_db):
+    """On a case-insensitive volume, SMILES.SMI and smiles.smi are one file."""
+    work = tmp_path / "work"
+    work.mkdir()
+    if not _case_insensitive(work):
+        pytest.skip("filesystem is case-sensitive; the two names are two files")
+
+    source = work / "SMILES.SMI"
+    shutil.copy(chembl_db, source)
+    digest = _sha(source)
+    settings = Settings(chembl_sqlite_db=source, temp_dir=work)
+
+    with pytest.raises(ValueError):
+        mmpdb_utils.validate_paths(settings)
+    assert _sha(source) == digest, "the source was modified"
+
+
+# -------------------------------------------- staged output must be an mmpdb
+def test_staged_non_database_does_not_replace_the_destination(
+    tmp_path, chembl_db, monkeypatch
+):
+    """A successful subprocess that wrote text must not destroy a good database.
+
+    mmpdb picks its output format from the suffix unless told otherwise, so a
+    destination named `.csv` previously yielded text that replaced a valid
+    database.
+    """
+    work = tmp_path / "work"
+    work.mkdir()
+    destination = tmp_path / "previous.csv"
+    destination.write_bytes(b"a-valid-previous-database")
+    digest = _sha(destination)
+
+    settings = Settings(chembl_sqlite_db=chembl_db, temp_dir=work)
+    settings.ensure_temp_dir()
+    (work / mmpdb_utils.FRAGDB_FILENAME).write_bytes(b"fragdb")
+
+    frame = pd.DataFrame([{
+        "molregno": "M1", "canonical_smiles": "CCO", "standard_value": 1.0,
+        "standard_relation": "=", "assay_concat": "a",
+    }])
+
+    def fake_run(command):
+        # Succeed, writing a text file where a database was expected.
+        pathlib.Path(command[command.index("-o") + 1]).write_text("smiles\tid\n")
+        return 0
+
+    monkeypatch.setattr(mmpdb_utils, "run_and_log_process", fake_run)
+    with pytest.raises(RuntimeError, match="not a SQLite database"):
+        mmpdb_utils.run_mmpdb_index(frame, settings, mmpdb_file=destination)
+    assert _sha(destination) == digest, "the previous database was replaced"
+
+
+def test_index_requests_the_mmpdb_output_format(tmp_path, chembl_db, monkeypatch):
+    """The format must be explicit, not guessed from the destination suffix."""
+    work = tmp_path / "work"
+    work.mkdir()
+    settings = Settings(chembl_sqlite_db=chembl_db, temp_dir=work)
+    settings.ensure_temp_dir()
+    (work / mmpdb_utils.FRAGDB_FILENAME).write_bytes(b"fragdb")
+    seen = {}
+
+    def fake_run(command):
+        seen["command"] = command
+        return 1          # fail before any replacement
+
+    monkeypatch.setattr(mmpdb_utils, "run_and_log_process", fake_run)
+    frame = pd.DataFrame([{
+        "molregno": "M1", "canonical_smiles": "CCO", "standard_value": 1.0,
+        "standard_relation": "=", "assay_concat": "a",
+    }])
+    with pytest.raises(RuntimeError):
+        mmpdb_utils.run_mmpdb_index(frame, settings, mmpdb_file=tmp_path / "out.csv")
+    command = seen["command"]
+    assert command[command.index("--out") + 1] == "mmpdb"
+
+
+def test_validate_mmpdb_file_accepts_a_real_database(tmp_path, sample_smiles):
+    settings = Settings(temp_dir=tmp_path / "work", cpu_cores=1)
+    frame = pd.DataFrame([{
+        "molregno": name, "canonical_smiles": smiles,
+        "standard_value": float(i), "standard_relation": "=",
+        "assay_concat": "1 logD none none",
+    } for i, (smiles, name) in enumerate(sample_smiles, start=1)])
+    fragdb = mmpdb_utils.run_smiles_fragment(frame, settings)
+    built = mmpdb_utils.run_mmpdb_index(frame, settings, fragdb_file=fragdb)
+    mmpdb_utils.validate_mmpdb_file(built)      # must not raise
+
+
+def test_validate_mmpdb_file_rejects_a_foreign_database(tmp_path, chembl_db):
+    with pytest.raises(RuntimeError, match="not an mmpdb one"):
+        mmpdb_utils.validate_mmpdb_file(chembl_db)
+
+
+# ------------------------------------------------- data digest for reuse
+def _rows(values) -> pd.DataFrame:
+    return pd.DataFrame([{
+        "molregno": f"M{i}", "canonical_smiles": "CCO", "assay_concat": "a",
+        "standard_relation": "=", "standard_value": v,
+    } for i, v in enumerate(values, start=1)])
+
+
+def test_data_digest_changes_when_a_measurement_changes():
+    """Ids alone do not pin a build: a dataset can be revised in place."""
+    assert mmpdb_utils.data_digest(_rows([1.0, 2.0, 2.8])) != \
+        mmpdb_utils.data_digest(_rows([7.0, 7.0, 7.0]))
+
+
+def test_data_digest_ignores_row_order():
+    frame = _rows([1.0, 2.0, 2.8])
+    shuffled = frame.iloc[::-1].reset_index(drop=True)
+    assert mmpdb_utils.data_digest(frame) == mmpdb_utils.data_digest(shuffled)
+
+
+def test_data_digest_distinguishes_relations():
+    a = _rows([1.0])
+    b = a.copy()
+    b.loc[0, "standard_relation"] = ">"
+    assert mmpdb_utils.data_digest(a) != mmpdb_utils.data_digest(b)
+
+
+def test_data_digest_distinguishes_structures():
+    a = _rows([1.0])
+    b = a.copy()
+    b.loc[0, "canonical_smiles"] = "CCC"
+    assert mmpdb_utils.data_digest(a) != mmpdb_utils.data_digest(b)
+
+
+def test_provenance_digest_covers_the_measurements(tmp_path, chembl_db):
+    settings = Settings(chembl_sqlite_db=chembl_db, temp_dir=tmp_path)
+    a = mmpdb_utils.provenance_digest(mmpdb_utils.provenance_record(
+        ["CHEMBL1"], settings, _rows([1.0, 2.0])))
+    b = mmpdb_utils.provenance_digest(mmpdb_utils.provenance_record(
+        ["CHEMBL1"], settings, _rows([7.0, 7.0])))
+    assert a != b

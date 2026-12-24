@@ -55,6 +55,7 @@ def check_reuse_provenance(
     mmpdb_path: Path,
     document_ids: list[str],
     settings: Settings,
+    assay_data=None,
     force: bool = False,
 ) -> None:
     """Refuse to reuse an mmpdb database built from different inputs.
@@ -66,7 +67,9 @@ def check_reuse_provenance(
     absent.
     """
     recorded = mmpdb_utils.read_provenance(mmpdb_path)
-    expected_record = mmpdb_utils.provenance_record(document_ids, settings)
+    expected_record = mmpdb_utils.provenance_record(
+        document_ids, settings, assay_data
+    )
     expected = mmpdb_utils.provenance_digest(expected_record)
 
     if recorded.get("digest") == expected:
@@ -85,14 +88,23 @@ def check_reuse_provenance(
             "assay_types": ",".join(expected_record["assay_types"]),
             "exact_only": "1" if expected_record["require_exact_relation"] else None,
         }
+        if recorded.get("docs") == ",".join(expected_record["documents"]):
+            # Same documents, so the difference is in the data or the settings.
+            wanted.pop("docs", None)
         differences = [
             f"{key} is {recorded.get(key, '(absent)')}, not {value or '(unset)'}"
             for key, value in wanted.items()
             if recorded.get(key) != value and not (value is None and key not in recorded)
         ]
-        detail = "it was built with different inputs"
         if differences:
-            detail += " (" + "; ".join(differences) + ")"
+            detail = "it was built with different inputs (" + "; ".join(differences) + ")"
+        else:
+            # Everything the title records matches, so what changed is the data
+            # itself: the same documents and assays, revised in place.
+            detail = (
+                "the documents and settings match, but the measurements in the "
+                "source have changed since it was built"
+            )
 
     message = (
         f"The mmpdb database at {mmpdb_path} does not match this request: "
@@ -131,7 +143,9 @@ def build_graph(
             raise click.ClickException(
                 f"--skip-mmpdb was given but no mmpdb database exists at {mmpdb_path}."
             )
-        check_reuse_provenance(mmpdb_path, documents, settings, force=force_reuse)
+        check_reuse_provenance(
+            mmpdb_path, documents, settings, assay_data, force=force_reuse
+        )
         _logger.info("Reusing existing mmpdb database at %s", mmpdb_path)
     else:
         _logger.info("Fragmenting structures ...")
