@@ -1,11 +1,16 @@
 # -*- coding: utf-8 -*-
-from pkg_resources import get_distribution, DistributionNotFound
+"""mmp_kg: build a matched molecular pair knowledge graph in Neo4j."""
+
+from __future__ import annotations
+
+try:  # Python 3.8+
+    from importlib.metadata import PackageNotFoundError, version
+except ImportError:  # pragma: no cover
+    from importlib_metadata import PackageNotFoundError, version  # type: ignore
 
 try:
-    # Change here if project is renamed and does not equal the package name
-    dist_name = 'MMP_KG'
-    __version__ = get_distribution(dist_name).version
-except DistributionNotFound:
-    __version__ = 'unknown'
-finally:
-    del get_distribution, DistributionNotFound
+    __version__ = version("mmp_kg")
+except PackageNotFoundError:  # pragma: no cover - running from a source tree
+    __version__ = "unknown"
+
+__all__ = ["__version__"]

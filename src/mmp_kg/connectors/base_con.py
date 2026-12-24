@@ -1,26 +1,30 @@
 # -*- coding: utf-8 -*-
-"""
+"""Abstract base class for the chemical databases mmp_kg reads from."""
 
-"""
-import logging
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
+
+import pandas as pd
 
 
 class ChemDb(ABC):
-    logging.basicConfig(format='%(levelname)s : %(message)s', level=logging.INFO)
+    """A queryable chemical data source addressed through named SQL templates."""
+
+    @staticmethod
+    @abstractmethod
+    def source_name() -> str:
+        """Short name of the data source, e.g. ``chembl``."""
 
     @abstractmethod
-    def source_name(self):
-        """ name of data source"""
+    def get_connection(self, *args, **kwargs):
+        """Return a SQLAlchemy engine for this database."""
 
     @abstractmethod
-    def get_connection(self):
-        """ Return a database python database interface for this database"""
+    def make_query(self, template: str, **kwargs) -> pd.DataFrame:
+        """Run a predefined query template with bound parameters."""
 
+    @staticmethod
     @abstractmethod
-    def make_query(self, template, **kwargs):
-        """ query the database using a predefined template and keyword args"""
-
-    @abstractmethod
-    def get_available_query_templates():
-        """ Return available templates instantiated in query_template_dict"""
+    def get_available_query_templates() -> list[str]:
+        """Names of the templates this source understands."""

@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mmp_kg"
+version = "0.2.0"
+description = "Create and analyse a matched molecular pair (MMP) knowledge graph in Neo4j"
+readme = "README.rst"
+requires-python = ">=3.11"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE.txt"]
+authors = [{ name = "Matthew Sellwood" }]
+keywords = ["cheminformatics", "matched molecular pairs", "neo4j", "chembl", "mmpdb"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Chemistry",
+]
+dependencies = [
+    "mmpdb>=3.1.6",
+    "rdkit>=2024.3",
+    "neo4j>=5.26",
+    "pandas>=2.2",
+    "SQLAlchemy>=2.0",
+    "pydantic-settings>=2.2",
+    "click>=8.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-cov>=5"]
+notebook = ["jupyterlab>=4", "graphdatascience>=1.10", "bokeh>=3.4", "scikit-learn>=1.5"]
+
+[project.scripts]
+create_graph = "mmp_kg.create_graph:cli"
+
+[project.urls]
+Homepage = "https://github.com/bramble50/mmp_kg"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mmp_kg"]
+
+[tool.pytest.ini_options]
+addopts = "--verbose"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
