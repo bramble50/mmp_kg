@@ -1,0 +1,186 @@
+"""Load mmpdb-derived nodes and edges into Neo4j via the official driver.
+
+This replaces mmp_kg 0.1's use of the ``neo4j-import`` tool, which no longer
+exists (Neo4j 5+ ships ``neo4j-admin database import full``, which must be run
+offline against a stopped server, and on Community Edition can only target the
+single permitted standard database).
+
+Writing through the driver instead means:
+  * the server stays online, so the pipeline can be re-run incrementally;
+  * everything is MERGEd, so re-running a document is idempotent;
+  * one graph accumulates data from however many ChEMBL documents are loaded.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterator
+
+import pandas as pd
+from neo4j import Driver, GraphDatabase
+
+from mmp_kg.settings import Settings, get_settings
+from mmp_kg.utils.mmpdb_utils import NODE_EDGE_SPEC
+
+_logger = logging.getLogger(__name__)
+
+# Uniqueness constraints double as the index MERGE needs to stay fast.
+#
+# The keys are globally stable values, not mmpdb's per-database integer row
+# ids: those are reused across independently built mmpdb files, so keying on
+# them would merge unrelated compounds, fragments and environments together.
+# See mmp_kg.connectors.mmpdb_sql for the full explanation.
+CONSTRAINTS = (
+    ("compound_public_id_unique", "Compound", "public_id"),
+    ("fragment_smiles_unique", "Fragment", "smiles"),
+    ("environment_smarts_unique", "Environment", "smarts"),
+)
+
+_KEY_PROPERTY = {
+    "Compound": "public_id",
+    "Fragment": "smiles",
+    "Environment": "smarts",
+}
+
+
+def connect(settings: Settings | None = None) -> Driver:
+    settings = settings or get_settings()
+    driver = GraphDatabase.driver(
+        settings.neo4j_uri,
+        auth=(settings.neo4j_user, settings.neo4j_password.get_secret_value()),
+    )
+    driver.verify_connectivity()
+    return driver
+
+
+def _batches(frame: pd.DataFrame, size: int) -> Iterator[list[dict]]:
+    records = frame.to_dict("records")
+    for start in range(0, len(records), size):
+        yield [
+            {k: (None if pd.isna(v) else v) for k, v in row.items()}
+            for row in records[start : start + size]
+        ]
+
+
+def node_query(label: str, key: str, properties: list[str]) -> str:
+    """Cypher to upsert a batch of nodes of one label."""
+    sets = "\n".join(f"    SET n.{p} = row.{p}" for p in properties if p != key)
+    return (
+        "UNWIND $rows AS row\n"
+        f"MERGE (n:{label} {{{key}: row.{key}}})\n"
+        f"{sets}"
+    ).rstrip()
+
+
+def edge_query(rel_type: str, start_label: str, end_label: str,
+               properties: list[str], merge_key: str | None) -> str:
+    """Cypher to upsert a batch of relationships of one type.
+
+    When ``merge_key`` is given the relationship is keyed on it, so several
+    parallel relationships (one per property/environment statistic) can coexist
+    between the same pair of nodes, as they did under the bulk importer.
+    """
+    start_key = _KEY_PROPERTY[start_label]
+    end_key = _KEY_PROPERTY[end_label]
+    rel_pattern = (
+        f"[r:{rel_type} {{{merge_key}: row.{merge_key}}}]" if merge_key else f"[r:{rel_type}]"
+    )
+    sets = "\n".join(
+        f"    SET r.{p} = row.{p}"
+        for p in properties
+        if p not in {"start_id", "end_id", merge_key}
+    )
+    return (
+        "UNWIND $rows AS row\n"
+        f"MATCH (a:{start_label} {{{start_key}: row.start_id}})\n"
+        f"MATCH (b:{end_label} {{{end_key}: row.end_id}})\n"
+        f"MERGE (a)-{rel_pattern}->(b)\n"
+        f"{sets}"
+    ).rstrip()
+
+
+def create_constraints(driver: Driver, settings: Settings | None = None) -> None:
+    settings = settings or get_settings()
+    with driver.session(database=settings.neo4j_database) as session:
+        for name, label, prop in CONSTRAINTS:
+            # consume() forces the write to be acknowledged; without it a
+            # failure can be swallowed when the session closes.
+            session.run(
+                f"CREATE CONSTRAINT {name} IF NOT EXISTS "
+                f"FOR (n:{label}) REQUIRE n.{prop} IS UNIQUE"
+            ).consume()
+        # MMP_RULE_ENVIRONMENT carries one relationship per statistic.
+        session.run(
+            "CREATE INDEX mmp_rule_key IF NOT EXISTS "
+            "FOR ()-[r:MMP_RULE_ENVIRONMENT]-() ON (r.rule_key)"
+        ).consume()
+    _logger.info("Constraints and indexes are in place")
+
+
+def load_frames(
+    frames: dict[str, pd.DataFrame],
+    settings: Settings | None = None,
+    driver: Driver | None = None,
+    spec: tuple[dict, ...] = NODE_EDGE_SPEC,
+) -> dict[str, int]:
+    """Write every exported DataFrame into Neo4j. Returns rows written per element."""
+    settings = settings or get_settings()
+    own_driver = driver is None
+    driver = driver or connect(settings)
+    written: dict[str, int] = {}
+
+    try:
+        create_constraints(driver, settings)
+        for item in spec:
+            frame = frames.get(item["query"])
+            if frame is None or frame.empty:
+                _logger.warning("Nothing to load for %s", item["query"])
+                written[item["query"]] = 0
+                continue
+
+            properties = list(frame.columns)
+            if item["kind"] == "nodes":
+                label = item["label"]
+                query = node_query(label, item["key"], properties)
+                name = label
+            else:
+                merge_key = "rule_key" if "rule_key" in properties else None
+                query = edge_query(
+                    item["type"], item["start"], item["end"], properties, merge_key
+                )
+                name = item["type"]
+
+            count = 0
+            with driver.session(database=settings.neo4j_database) as session:
+                for batch in _batches(frame, settings.batch_size):
+                    # consume() before counting: session.run() can return
+                    # before the implicit transaction has committed, and a
+                    # failure on an unprocessed result is suppressed when the
+                    # session closes, which would report a successful load
+                    # that never happened.
+                    session.run(query, rows=batch).consume()
+                    count += len(batch)
+                    _logger.info("  %s: %d/%d", name, count, len(frame))
+            written[item["query"]] = count
+            _logger.info("Loaded %d %s", count, name)
+    finally:
+        if own_driver:
+            driver.close()
+
+    return written
+
+
+def graph_summary(driver: Driver, settings: Settings | None = None) -> dict[str, int]:
+    """Node and relationship counts, for reporting after a load."""
+    settings = settings or get_settings()
+    out: dict[str, int] = {}
+    with driver.session(database=settings.neo4j_database) as session:
+        for label in _KEY_PROPERTY:
+            out[label] = session.run(
+                f"MATCH (n:{label}) RETURN count(n) AS c"
+            ).single()["c"]
+        for rel in ("IS_MMP_OF", "IS_FRAGMENT_OF", "IS_IN_ENVIRONMENT", "MMP_RULE_ENVIRONMENT"):
+            out[rel] = session.run(
+                f"MATCH ()-[r:{rel}]->() RETURN count(r) AS c"
+            ).single()["c"]
+    return out

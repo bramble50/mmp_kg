@@ -2,26 +2,79 @@
 MMP_KG
 ======
 
-This is the documentation of **MMP_KG**.
+Create and analyse a matched molecular pair (MMP) knowledge graph in Neo4j.
 
-.. note::
+MMP_KG builds a Neo4j graph of chemical matched molecular pair data from
+ChEMBL, using `mmpdb <https://github.com/rdkit/mmpdb>`_ to find the pairs.
+MMP data is naturally a graph — compounds linked through the scaffolds they
+share and the fragments that are interchangeable between them — and putting it
+in Neo4j makes it possible to run graph algorithms over medicinal-chemistry
+transformation rules.
 
-    This is the main page of your project's `Sphinx`_ documentation.
-    It is formatted in `reStructuredText`_. Add additional pages
-    by creating rst-files in ``docs`` and adding them to the `toctree`_ below.
-    Use then `references`_ in order to link them from this page, e.g.
-    :ref:`authors` and :ref:`changes`.
+The pipeline
+============
 
-    It is also possible to refer to the documentation of other Python packages
-    with the `Python domain syntax`_. By default you can reference the
-    documentation of `Sphinx`_, `Python`_, `NumPy`_, `SciPy`_, `matplotlib`_,
-    `Pandas`_, `Scikit-Learn`_. You can add more by extending the
-    ``intersphinx_mapping`` in your Sphinx's ``conf.py``.
+.. code-block:: console
 
-    The pretty useful extension `autodoc`_ is activated by default and lets
-    you include documentation from docstrings. Docstrings can be written in
-    `Google style`_ (recommended!), `NumPy style`_ and `classical style`_.
+    create_graph --doc-id CHEMBL3301361 -v
 
+1. Query ChEMBL for every assay on the given document(s) and every compound
+   measured in them (:mod:`mmp_kg.connectors.chembl_sql`).
+2. Write a SMILES file and a properties file, one column per assay
+   (:mod:`mmp_kg.utils.mmpdb_utils`).
+3. Run ``mmpdb fragment`` to produce a ``.fragdb``, then
+   ``mmpdb index --properties`` to build an mmpdb database.
+4. Reshape that database into nodes and edges
+   (:mod:`mmp_kg.connectors.mmpdb_sql`).
+5. Load them into Neo4j in batches through the official driver
+   (:mod:`mmp_kg.utils.neo4j_loader`).
+
+Everything is written into a single graph, and every write is a ``MERGE``, so
+loading more documents adds to the graph and re-running a document changes
+nothing.
+
+The graph
+=========
+
+==================== ================== ===================================================
+Element              Type               Notes
+==================== ================== ===================================================
+Compound             node               ``public_id`` (key), ``smiles``
+Fragment             node               ``smiles`` (key), ``num_heavies``
+Environment          node               ``smarts`` (key), ``pseudosmiles``
+IS_MMP_OF            Compound->Compound the pair relationship
+IS_FRAGMENT_OF       Compound->Fragment
+IS_IN_ENVIRONMENT    Fragment->Env
+MMP_RULE_ENVIRONMENT Fragment->Fragment one per rule statistic: ``avg``, ``median``,
+                                        ``std``, ``count``, ``p_value``, ``paired_t``,
+                                        ``radius``, ``property_name`` ...
+==================== ================== ===================================================
+
+Element identity
+----------------
+
+Nodes are keyed on globally stable values -- a compound's ``public_id`` (its
+ChEMBL ``molregno``), a fragment's ``smiles``, an environment's ``smarts`` --
+rather than on mmpdb's integer primary keys. Those keys are assigned per
+database, so two independently built mmpdb files reuse ``1, 2, 3 ...`` for
+different compounds, fragments and environments; keying the graph on them
+would silently conflate unrelated entities when a second document is loaded.
+Keying on stable values also means a compound or fragment that genuinely
+appears in two documents is merged rather than duplicated.
+
+Configuration
+=============
+
+Settings come from the environment, or from a ``.env`` file in the working
+directory. Every setting takes an ``MMPKG_`` prefix; see
+:mod:`mmp_kg.settings` and ``.env.example`` in the repository root.
+
+.. code-block:: ini
+
+    MMPKG_CHEMBL_SQLITE_DB=/data/chembl/chembl_37.db
+    MMPKG_NEO4J_URI=bolt://localhost:7687
+    MMPKG_NEO4J_USER=neo4j
+    MMPKG_NEO4J_PASSWORD=change-me
 
 Contents
 ========
@@ -29,11 +82,10 @@ Contents
 .. toctree::
    :maxdepth: 2
 
+   Module Reference <api/modules>
    License <license>
    Authors <authors>
    Changelog <changelog>
-   Module Reference <api/modules>
-
 
 Indices and tables
 ==================
@@ -41,19 +93,3 @@ Indices and tables
 * :ref:`genindex`
 * :ref:`modindex`
 * :ref:`search`
-
-.. _toctree: http://www.sphinx-doc.org/en/master/usage/restructuredtext/directives.html
-.. _reStructuredText: http://www.sphinx-doc.org/en/master/usage/restructuredtext/basics.html
-.. _references: http://www.sphinx-doc.org/en/stable/markup/inline.html
-.. _Python domain syntax: http://sphinx-doc.org/domains.html#the-python-domain
-.. _Sphinx: http://www.sphinx-doc.org/
-.. _Python: http://docs.python.org/
-.. _Numpy: http://docs.scipy.org/doc/numpy
-.. _SciPy: http://docs.scipy.org/doc/scipy/reference/
-.. _matplotlib: https://matplotlib.org/contents.html#
-.. _Pandas: http://pandas.pydata.org/pandas-docs/stable
-.. _Scikit-Learn: http://scikit-learn.org/stable
-.. _autodoc: http://www.sphinx-doc.org/en/stable/ext/autodoc.html
-.. _Google style: https://github.com/google/styleguide/blob/gh-pages/pyguide.md#38-comments-and-docstrings
-.. _NumPy style: https://numpydoc.readthedocs.io/en/latest/format.html
-.. _classical style: http://www.sphinx-doc.org/en/stable/domains.html#info-field-lists

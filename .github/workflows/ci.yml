@@ -1,0 +1,204 @@
+name: CI
+
+on:
+  push:
+    # Branches are covered by pull_request; listing them here as well runs
+    # every push with an open PR twice.
+    branches: ["master"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # One run per ref; a new push cancels the previous run.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fixture:
+    # Built once and shared. The matrix legs run in parallel, so caching alone
+    # does not stop them: they all miss the cache together and each fetch the
+    # whole dataset from the EBI API.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Cache the ChEMBL test fixture
+        id: cache
+        uses: actions/cache@v6
+        with:
+          path: tests/data/chembl_fixture.db
+          # Rebuilt when the builder changes, since the schema it writes may.
+          key: chembl-fixture-CHEMBL3301361-${{ hashFiles('tools/build_test_fixture.py') }}
+
+      - name: Build the ChEMBL test fixture
+        if: steps.cache.outputs.cache-hit != 'true'
+        # The fixture is derived from ChEMBL (CC BY-SA 3.0) and so is not
+        # committed; it is rebuilt from the REST API, which takes a few minutes.
+        run: |
+          # The EBI API is occasionally slow or briefly unavailable; a transient
+          # failure there should not read as a failure of this codebase.
+          for attempt in 1 2 3; do
+            if python tools/build_test_fixture.py \
+                 --document CHEMBL3301361 --doc-id 1 \
+                 -o tests/data/chembl_fixture.db; then
+              exit 0
+            fi
+            echo "Fixture build attempt $attempt failed; retrying in $((attempt * 20))s" >&2
+            sleep $((attempt * 20))
+          done
+          echo "Could not build the ChEMBL fixture after 3 attempts." >&2
+          exit 1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chembl-fixture
+          path: tests/data/chembl_fixture.db
+          retention-days: 1
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install ruff
+        # Matches the constraint in pyproject.toml's dev extra.
+        run: pip install "ruff>=0.8"
+
+      - name: Lint
+        run: ruff check --output-format=github .
+
+  test:
+    needs: fixture
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The floor declared in pyproject.toml, and the newest supported.
+        python-version: ["3.11", "3.13"]
+
+    services:
+      neo4j:
+        # Community edition, matching the version the pipeline is verified
+        # against. GDS is not installed: the test suite does not use it, only
+        # the analysis notebook does.
+        image: neo4j:5.26-community
+        env:
+          NEO4J_AUTH: neo4j/testpassword
+          NEO4J_server_memory_heap_max__size: 512M
+        ports:
+          - 7687:7687
+          - 7474:7474
+        options: >-
+          --health-cmd "wget -qO- http://localhost:7474 || exit 1"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 30s
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Fetch the ChEMBL test fixture
+        uses: actions/download-artifact@v8
+        with:
+          name: chembl-fixture
+          path: tests/data
+
+      - name: Wait for Neo4j
+        env:
+          MMPKG_NEO4J_URI: bolt://localhost:7687
+          MMPKG_NEO4J_USER: neo4j
+          MMPKG_NEO4J_PASSWORD: testpassword
+        run: python tools/wait_for_neo4j.py --timeout 180
+
+      - name: Test
+        env:
+          MMPKG_CHEMBL_SQLITE_DB: tests/data/chembl_fixture.db
+          MMPKG_NEO4J_URI: bolt://localhost:7687
+          MMPKG_NEO4J_USER: neo4j
+          MMPKG_NEO4J_PASSWORD: testpassword
+          # Turn the integration tests' graceful skip into a failure, so a
+          # broken Neo4j service cannot let the run pass silently.
+          MMPKG_REQUIRE_NEO4J: "1"
+        run: pytest --strict-markers
+
+      - name: Collect under both entry points
+        env:
+          MMPKG_CHEMBL_SQLITE_DB: tests/data/chembl_fixture.db
+        # `pytest` and `python -m pytest` put different things on sys.path, and
+        # a test importing from tests/ passes under one and fails under the other.
+        run: |
+          pytest --collect-only -q > /dev/null
+          python -m pytest --collect-only -q > /dev/null
+
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[docs]"
+
+      - name: Build the documentation
+        # Warnings as errors, plus nitpicky mode, so a broken cross-reference
+        # or an undocumented symbol fails the build.
+        run: make -C docs html SPHINXOPTS="-W --keep-going -n"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: html-docs
+          path: build/sphinx/html
+          retention-days: 7
+
+  ci:
+    # A single stable check for branch protection to require.
+    #
+    # The matrix expands into checks named "test (3.11)", "test (3.13)" and so
+    # on, so there is no check called "test" to require, and naming the
+    # expanded ones means a version added later is silently not required.
+    #
+    # `if: always()` matters: without it this job is skipped when a dependency
+    # fails, and a skipped check can satisfy a required check rather than block
+    # it. Running always and failing explicitly avoids that.
+    if: always()
+    needs: [fixture, lint, test, docs]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that every job succeeded
+        run: |
+          results="${{ join(needs.*.result, ' ') }}"
+          echo "Upstream job results: $results"
+          for result in $results; do
+            if [ "$result" != "success" ]; then
+              echo "A required job did not succeed." >&2
+              exit 1
+            fi
+          done
+          echo "All required jobs succeeded."
