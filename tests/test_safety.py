@@ -1,15 +1,14 @@
-# -*- coding: utf-8 -*-
 """Regression tests for the data-integrity problems found in review."""
 
 from __future__ import annotations
 
 import hashlib
 import os
+import pathlib
 import shutil
 import sqlite3
 
 import pandas as pd
-import pathlib
 import pytest
 
 from mmp_kg.settings import Settings

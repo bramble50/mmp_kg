@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """mmp_kg: build a matched molecular pair knowledge graph in Neo4j."""
 
 from __future__ import annotations

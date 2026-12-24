@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """ChEMBL queries.
 
 The column names used here are stable across ChEMBL releases and were verified
@@ -34,7 +33,7 @@ _ASSAY_CONCAT = (
 
 QUERIES: dict[str, str] = {
     # Assays belonging to one or more documents, restricted by assay_type.
-    "assays_for_docid": f"""
+    "assays_for_docid": """
         SELECT a.assay_id, a.doc_id, a.description, a.assay_type,
                a.assay_organism, a.assay_strain, a.assay_cell_type
         FROM assays a

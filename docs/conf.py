@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Sphinx configuration for the MMP_KG documentation.
 
 Build with ``make html`` from this directory, after ``pip install -e '.[docs]'``.
@@ -12,7 +11,8 @@ shelled out to ``sphinx-apidoc`` and used ``pkg_resources`` to compare versions;
 from __future__ import annotations
 
 import sys
-from importlib.metadata import PackageNotFoundError, version as _version
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _version
 from pathlib import Path
 
 _HERE = Path(__file__).parent.resolve()

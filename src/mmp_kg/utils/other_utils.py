@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Small process helpers."""
 
 from __future__ import annotations

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Data source connectors."""
 
 from __future__ import annotations
@@ -29,4 +28,4 @@ def get_available_dbases() -> list[str]:
     return sorted(_SOURCES)
 
 
-__all__ = ["ChemDb", "ChemSqlDb", "MmpSqlDb", "get_dbase", "get_available_dbases"]
+__all__ = ["ChemDb", "ChemSqlDb", "MmpSqlDb", "get_available_dbases", "get_dbase"]

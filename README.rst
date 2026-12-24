@@ -2,6 +2,10 @@
 MMP_KG
 ======
 
+.. image:: https://github.com/bramble50/mmp_kg/actions/workflows/ci.yml/badge.svg
+   :target: https://github.com/bramble50/mmp_kg/actions/workflows/ci.yml
+   :alt: CI status
+
 Create and analyse a matched molecular pair (MMP) knowledge graph in Neo4j.
 
 MMP_KG builds a Neo4j graph of chemical matched molecular pair data from ChEMBL,

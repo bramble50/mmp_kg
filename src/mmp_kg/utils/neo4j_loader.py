@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Load mmpdb-derived nodes and edges into Neo4j via the official driver.
 
 This replaces mmp_kg 0.1's use of the ``neo4j-import`` tool, which no longer

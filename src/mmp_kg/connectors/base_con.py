@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Abstract base class for the chemical databases mmp_kg reads from."""
 
 from __future__ import annotations

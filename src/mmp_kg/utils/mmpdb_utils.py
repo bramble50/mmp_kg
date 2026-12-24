@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Drive the mmpdb command line tools and export graph elements.
 
 mmpdb 3.0 replaced the old whitespace-delimited ``.fragment`` file with a

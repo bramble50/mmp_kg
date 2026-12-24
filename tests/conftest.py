@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Shared fixtures.
 
 ``chembl_fixture.db`` is a small, schema-faithful slice of real ChEMBL data

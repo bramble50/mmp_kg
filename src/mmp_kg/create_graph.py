@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Command line entry point: ChEMBL -> mmpdb -> Neo4j.
 
     create_graph --doc-id CHEMBL3301361

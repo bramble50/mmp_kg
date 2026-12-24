@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """The ChEMBL SQL layer, exercised against real ChEMBL rows."""
 
 from __future__ import annotations

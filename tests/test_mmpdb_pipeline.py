@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """The mmpdb fragment/index pipeline and the graph export queries."""
 
 from __future__ import annotations

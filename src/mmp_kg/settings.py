@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Runtime configuration for mmp_kg.
 
 Settings come from the environment (or a ``.env`` file in the working

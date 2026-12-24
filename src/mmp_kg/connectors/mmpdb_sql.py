@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """Queries that reshape an mmpdb database into graph nodes and edges.
 
 Verified against the mmpdb 3.1.6 schema:

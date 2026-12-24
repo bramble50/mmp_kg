@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """The Neo4j loader: generated Cypher, and a round trip against a live server.
 
 The integration tests use identifiers prefixed with ``mmpkg-test-``, which
@@ -8,6 +7,8 @@ at a server, otherwise they skip.
 """
 
 from __future__ import annotations
+
+import os
 
 import pandas as pd
 import pytest
@@ -75,7 +76,13 @@ def driver():
     try:
         drv = neo4j_loader.connect(settings)
     except Exception as exc:  # noqa: BLE001 - any connectivity failure means skip
-        pytest.skip(f"No Neo4j available ({type(exc).__name__}); set MMPKG_NEO4J_*.")
+        # Skipping keeps the suite usable without a server, but it would also
+        # let a broken server pass CI silently, so CI sets MMPKG_REQUIRE_NEO4J
+        # to turn the skip into a failure.
+        message = f"No Neo4j available ({type(exc).__name__}: {exc})."
+        if os.environ.get("MMPKG_REQUIRE_NEO4J"):
+            pytest.fail(f"{message} MMPKG_REQUIRE_NEO4J is set, so this is a failure.")
+        pytest.skip(f"{message} Set MMPKG_NEO4J_* to run it.")
     yield drv, settings
     with drv.session(database=settings.neo4j_database) as s:
         s.run(
