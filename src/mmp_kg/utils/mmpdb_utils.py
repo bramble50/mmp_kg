@@ -215,7 +215,7 @@ def _resolve(path: Path | str) -> Path:
 def write_path(path: Path | str) -> Path:
     """The directory entry to write, expanded and absolute but not resolved.
 
-    This is deliberately not :func:`_resolve`. Resolving follows the final
+    This is deliberately not ``_resolve``. Resolving follows the final
     symlink, so acting on the result acts on the symlink's *target*: unlinking
     or replacing it would destroy an unrelated file elsewhere and leave a
     dangling link. Writes therefore go to the entry, while
