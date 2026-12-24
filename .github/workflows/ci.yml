@@ -176,3 +176,29 @@ jobs:
           name: html-docs
           path: build/sphinx/html
           retention-days: 7
+
+  ci:
+    # A single stable check for branch protection to require.
+    #
+    # The matrix expands into checks named "test (3.11)", "test (3.13)" and so
+    # on, so there is no check called "test" to require, and naming the
+    # expanded ones means a version added later is silently not required.
+    #
+    # `if: always()` matters: without it this job is skipped when a dependency
+    # fails, and a skipped check can satisfy a required check rather than block
+    # it. Running always and failing explicitly avoids that.
+    if: always()
+    needs: [fixture, lint, test, docs]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check that every job succeeded
+        run: |
+          results="${{ join(needs.*.result, ' ') }}"
+          echo "Upstream job results: $results"
+          for result in $results; do
+            if [ "$result" != "success" ]; then
+              echo "A required job did not succeed." >&2
+              exit 1
+            fi
+          done
+          echo "All required jobs succeeded."
