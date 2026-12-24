@@ -503,3 +503,136 @@ def test_provenance_digest_covers_the_measurements(tmp_path, chembl_db):
     b = mmpdb_utils.provenance_digest(mmpdb_utils.provenance_record(
         ["CHEMBL1"], settings, _rows([7.0, 7.0])))
     assert a != b
+
+
+# ======================================================== fourth-review cases
+
+@pytest.mark.parametrize("spelling", ["tilde", "missing-intermediate"])
+def test_unexpanded_output_spelling_cannot_alias_the_input(
+    tmp_path, chembl_db, monkeypatch, spelling
+):
+    """os.stat() does not expand '~', and fails on a missing intermediate.
+
+    Statting the path as written therefore produced a path key while the file
+    it actually names produced a device/inode key, and the two compared
+    unequal even though they were one file.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+
+    source = home / "source.db"
+    shutil.copy(chembl_db, source)
+    digest = _sha(source)
+    settings = Settings(chembl_sqlite_db=source, temp_dir=home / "work")
+
+    output = (
+        pathlib.Path("~/source.db") if spelling == "tilde"
+        else home / "missing" / ".." / "source.db"
+    )
+
+    with pytest.raises(ValueError):
+        mmpdb_utils.guard_output_path(output, settings)
+    with pytest.raises(ValueError):
+        mmpdb_utils.validate_paths(settings, mmpdb_file=output)
+    assert _sha(source) == digest, "the source was modified"
+
+
+def test_path_identity_expands_and_resolves(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+    target = home / "f.db"
+    target.write_text("x")
+
+    assert mmpdb_utils.path_identity("~/f.db") == mmpdb_utils.path_identity(target)
+    assert mmpdb_utils.path_identity(home / "missing" / ".." / "f.db") == \
+        mmpdb_utils.path_identity(target)
+    # An existing file is keyed by the filesystem, not by its spelling.
+    assert mmpdb_utils.path_identity(target)[0] == "file"
+
+
+def test_end_to_end_home_relative_output_leaves_the_input_intact(
+    tmp_path, chembl_db, monkeypatch
+):
+    from click.testing import CliRunner
+
+    from mmp_kg.create_graph import cli
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    source = home / "source.db"
+    shutil.copy(chembl_db, source)
+    digest = _sha(source)
+
+    result = CliRunner().invoke(cli, [
+        "--doc-id", "1", "--chembl-db", str(source),
+        "--mmpdb-file", "~/source.db",
+        "--temp-dir", str(home / "work"), "--no-load",
+    ])
+    assert result.exit_code != 0
+    assert _sha(source) == digest, "the ChEMBL source was modified"
+    tables = {r[0] for r in sqlite3.connect(source).execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    assert "activities" in tables
+
+
+# ------------------------------------------- staged validation completeness
+def test_required_tables_cover_every_table_the_export_reads():
+    """The hand-written list omitted rule_environment_statistics."""
+    import re
+
+    from mmp_kg.connectors.mmpdb_sql import QUERIES
+
+    referenced = set()
+    for query in QUERIES.values():
+        referenced.update(re.findall(r"(?:FROM|JOIN)\s+([a-z_]+)", query))
+    assert referenced <= mmpdb_utils.MMPDB_TABLES
+    assert "rule_environment_statistics" in mmpdb_utils.MMPDB_TABLES
+
+
+def test_staged_database_missing_a_queried_table_is_rejected(
+    tmp_path, chembl_db, sample_smiles, monkeypatch
+):
+    """A database missing only rule_environment_statistics validated, then
+    replaced a good destination and failed at export."""
+    work = tmp_path / "work"
+    work.mkdir()
+    build_settings = Settings(temp_dir=work, cpu_cores=1)
+    frame = pd.DataFrame([{
+        "molregno": name, "canonical_smiles": smiles,
+        "standard_value": float(i), "standard_relation": "=",
+        "assay_concat": "1 logD none none",
+    } for i, (smiles, name) in enumerate(sample_smiles, start=1)])
+    fragdb = mmpdb_utils.run_smiles_fragment(frame, build_settings)
+    good = mmpdb_utils.run_mmpdb_index(frame, build_settings, fragdb_file=fragdb)
+
+    crippled = tmp_path / "crippled.mmpdb"
+    shutil.copy(good, crippled)
+    with sqlite3.connect(crippled) as connection:
+        connection.execute("DROP TABLE rule_environment_statistics")
+
+    with pytest.raises(RuntimeError, match="rule_environment_statistics"):
+        mmpdb_utils.validate_mmpdb_file(crippled)
+
+    # And it must not replace a valid destination.
+    destination = tmp_path / "previous.mmpdb"
+    shutil.copy(good, destination)
+    digest = _sha(destination)
+    second = tmp_path / "work2"
+    second.mkdir()
+    settings = Settings(chembl_sqlite_db=chembl_db, temp_dir=second)
+    settings.ensure_temp_dir()
+    (second / mmpdb_utils.FRAGDB_FILENAME).write_bytes(b"fragdb")
+
+    def fake_run(command):
+        shutil.copy(crippled, command[command.index("-o") + 1])
+        return 0
+
+    monkeypatch.setattr(mmpdb_utils, "run_and_log_process", fake_run)
+    with pytest.raises(RuntimeError, match="rule_environment_statistics"):
+        mmpdb_utils.run_mmpdb_index(frame, settings, mmpdb_file=destination)
+    assert _sha(destination) == digest, "the previous database was replaced"

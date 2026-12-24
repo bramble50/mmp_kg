@@ -223,10 +223,16 @@ def path_identity(path: Path | str) -> tuple:
     there is nothing to stat, so the resolved path is the best available
     answer.
     """
+    # Expand and resolve first. os.stat() does not expand "~", and it fails
+    # outright on a path with a missing intermediate directory such as
+    # "missing/../source.db", so statting the path as written would fall back
+    # to a path key while the file it actually names gets a device/inode key.
+    # The two would then compare unequal even though they are one file.
+    resolved = _resolve(path)
     try:
-        info = os.stat(path)          # follows symlinks
+        info = os.stat(resolved)      # follows symlinks
     except (OSError, ValueError):
-        return ("path", _resolve(path))
+        return ("path", resolved)
     return ("file", info.st_dev, info.st_ino)
 
 
@@ -297,6 +303,7 @@ def validate_paths(
             "or an input. " + "; ".join(problems)
             + ". Choose a different --temp-dir or --mmpdb-file."
         )
+    # Resolved, so a caller writes to exactly the path that was checked.
     return {role: _resolve(path) for role, path in planned.items()}
 
 
@@ -445,12 +452,24 @@ def read_provenance(mmpdb_file: Path) -> dict[str, str]:
     return parse_title(info.iloc[0]["title"])
 
 
-#: Tables mmpdb 3.x creates in an indexed database. Checked before a staged
-#: build replaces a previous one.
-MMPDB_TABLES = frozenset({
-    "dataset", "compound", "rule", "rule_smiles", "rule_environment",
-    "environment_fingerprint", "property_name", "pair",
-})
+def _required_tables() -> frozenset[str]:
+    """Tables the export queries read, taken from the queries themselves.
+
+    Derived rather than hand-listed: an earlier hand-written list omitted
+    ``rule_environment_statistics``, which every rule statistic comes from, so
+    a database missing it validated and then failed at export.
+    """
+    from mmp_kg.connectors.mmpdb_sql import QUERIES
+
+    tables: set[str] = set()
+    for query in QUERIES.values():
+        tables.update(re.findall(r"(?:FROM|JOIN)\s+([a-z_]+)", query))
+    return frozenset(tables)
+
+
+#: Tables an indexed mmpdb database must have for the export to work. Checked
+#: before a staged build replaces a previous one.
+MMPDB_TABLES = _required_tables()
 
 
 def validate_mmpdb_file(path: Path) -> None:
@@ -494,8 +513,9 @@ def run_smiles_fragment(
     """Run ``mmpdb fragment`` and return the path to the fragdb."""
     settings = settings or get_settings()
     smiles_file = write_smiles_file(assay_data, settings)
-    fragdb_file = Path(fragdb_file or settings.ensure_temp_dir() / FRAGDB_FILENAME)
-    guard_output_path(fragdb_file, settings)
+    fragdb_file = guard_output_path(
+        Path(fragdb_file or settings.ensure_temp_dir() / FRAGDB_FILENAME), settings
+    )
     if fragdb_file.exists():
         fragdb_file.unlink()
 
@@ -526,7 +546,7 @@ def run_mmpdb_index(
     """
     settings = settings or get_settings()
     temp_dir = settings.ensure_temp_dir()
-    fragdb_file = Path(fragdb_file or temp_dir / FRAGDB_FILENAME)
+    fragdb_file = _resolve(fragdb_file or temp_dir / FRAGDB_FILENAME)
     destination = guard_output_path(
         Path(mmpdb_file or temp_dir / MMPDB_FILENAME), settings, extra=(fragdb_file,)
     )
