@@ -26,16 +26,21 @@ from mmp_kg.utils.mmpdb_utils import NODE_EDGE_SPEC
 _logger = logging.getLogger(__name__)
 
 # Uniqueness constraints double as the index MERGE needs to stay fast.
+#
+# The keys are globally stable values, not mmpdb's per-database integer row
+# ids: those are reused across independently built mmpdb files, so keying on
+# them would merge unrelated compounds, fragments and environments together.
+# See mmp_kg.connectors.mmpdb_sql for the full explanation.
 CONSTRAINTS = (
-    ("compound_id_unique", "Compound", "compound_id"),
-    ("fragment_id_unique", "Fragment", "fragment_id"),
-    ("environment_id_unique", "Environment", "environment_id"),
+    ("compound_public_id_unique", "Compound", "public_id"),
+    ("fragment_smiles_unique", "Fragment", "smiles"),
+    ("environment_smarts_unique", "Environment", "smarts"),
 )
 
 _KEY_PROPERTY = {
-    "Compound": "compound_id",
-    "Fragment": "fragment_id",
-    "Environment": "environment_id",
+    "Compound": "public_id",
+    "Fragment": "smiles",
+    "Environment": "smarts",
 }
 
 
@@ -99,15 +104,17 @@ def create_constraints(driver: Driver, settings: Settings | None = None) -> None
     settings = settings or get_settings()
     with driver.session(database=settings.neo4j_database) as session:
         for name, label, prop in CONSTRAINTS:
+            # consume() forces the write to be acknowledged; without it a
+            # failure can be swallowed when the session closes.
             session.run(
                 f"CREATE CONSTRAINT {name} IF NOT EXISTS "
                 f"FOR (n:{label}) REQUIRE n.{prop} IS UNIQUE"
-            )
-        # MMP_RULE_ENVIRONMENT carries one relationship per statistic row.
+            ).consume()
+        # MMP_RULE_ENVIRONMENT carries one relationship per statistic.
         session.run(
-            "CREATE INDEX mmp_rule_stat_id IF NOT EXISTS "
-            "FOR ()-[r:MMP_RULE_ENVIRONMENT]-() ON (r.stat_id)"
-        )
+            "CREATE INDEX mmp_rule_key IF NOT EXISTS "
+            "FOR ()-[r:MMP_RULE_ENVIRONMENT]-() ON (r.rule_key)"
+        ).consume()
     _logger.info("Constraints and indexes are in place")
 
 
@@ -138,7 +145,7 @@ def load_frames(
                 query = node_query(label, item["key"], properties)
                 name = label
             else:
-                merge_key = "stat_id" if "stat_id" in properties else None
+                merge_key = "rule_key" if "rule_key" in properties else None
                 query = edge_query(
                     item["type"], item["start"], item["end"], properties, merge_key
                 )
@@ -147,7 +154,12 @@ def load_frames(
             count = 0
             with driver.session(database=settings.neo4j_database) as session:
                 for batch in _batches(frame, settings.batch_size):
-                    session.run(query, rows=batch)
+                    # consume() before counting: session.run() can return
+                    # before the implicit transaction has committed, and a
+                    # failure on an unprocessed result is suppressed when the
+                    # session closes, which would report a successful load
+                    # that never happened.
+                    session.run(query, rows=batch).consume()
                     count += len(batch)
                     _logger.info("  %s: %d/%d", name, count, len(frame))
             written[item["query"]] = count

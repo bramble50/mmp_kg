@@ -9,19 +9,19 @@ import pytest
 from mmp_kg.connectors import get_dbase
 from mmp_kg.connectors.mmpdb_sql import MmpSqlDb
 from mmp_kg.utils import mmpdb_utils
-from tests.conftest import SAMPLE_SMILES
 
 
 @pytest.fixture(scope="session")
-def small_assay_data() -> pd.DataFrame:
+def small_assay_data(sample_smiles) -> pd.DataFrame:
     """A tiny ChEMBL-shaped frame with two properties."""
     rows = []
-    for i, (smiles, name) in enumerate(SAMPLE_SMILES, start=1):
+    for i, (smiles, name) in enumerate(sample_smiles, start=1):
         for assay_id, prop, value in ((1, "logD", 2.0 + i * 0.3), (2, "SOL", 100.0 - i * 5)):
             rows.append({
-                "molregno": i,
+                "molregno": name,
                 "canonical_smiles": smiles,
                 "standard_value": value,
+                "standard_relation": "=",
                 "standard_units": "none",
                 "standard_type": prop,
                 "assay_id": assay_id,
@@ -62,13 +62,13 @@ def test_properties_file_marks_missing_with_star(tmp_path, small_assay_data):
     assert "*" in text                  # missing values use mmpdb's sentinel
 
 
-def test_smiles_file_is_deduplicated(tmp_path, small_assay_data):
+def test_smiles_file_is_deduplicated(tmp_path, small_assay_data, sample_smiles):
     from mmp_kg.settings import Settings
 
     settings = Settings(temp_dir=tmp_path)
     path = mmpdb_utils.write_smiles_file(small_assay_data, settings)
     lines = path.read_text().strip().splitlines()
-    assert len(lines) == len(SAMPLE_SMILES)   # two assays per compound, one row each
+    assert len(lines) == len(sample_smiles)   # two assays per compound, one row each
 
 
 def test_mmpdb_templates_cover_the_graph():
@@ -94,6 +94,16 @@ def test_export_produces_every_element(built_mmpdb):
     assert not frames["get_compound_compound_edges"].empty
 
 
+def test_export_carries_no_mmpdb_row_ids(built_mmpdb):
+    """mmpdb's integer keys are build-local and must not reach the graph."""
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    forbidden = {"compound_id", "fragment_id", "environment_id", "stat_id"}
+    for name, frame in frames.items():
+        if name == "get_dataset":
+            continue
+        assert not forbidden & set(frame.columns), f"{name} exports a build-local id"
+
+
 def test_exported_columns_match_loader_expectations(built_mmpdb):
     frames = mmpdb_utils.export_graph_elements(built_mmpdb)
     for item in mmpdb_utils.NODE_EDGE_SPEC:
@@ -108,7 +118,7 @@ def test_rule_statistics_are_present(built_mmpdb):
     frames = mmpdb_utils.export_graph_elements(built_mmpdb)
     edges = frames["get_fragment_fragment_edges"]
     assert not edges.empty
-    for column in ("avg", "median", "count", "property_name", "radius", "stat_id"):
+    for column in ("avg", "median", "count", "property_name", "radius", "rule_key"):
         assert column in edges.columns
     assert set(edges["property_name"]) <= {"1_logD_none_none", "2_SOL_none_none"}
 

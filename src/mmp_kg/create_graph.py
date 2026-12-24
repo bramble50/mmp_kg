@@ -51,6 +51,52 @@ def fetch_assay_data(doc_ids: list[int | str], settings: Settings) -> pd.DataFra
     return assay_data
 
 
+def check_reuse_provenance(
+    mmpdb_path: Path,
+    requested_doc_ids: list[int],
+    settings: Settings,
+    force: bool = False,
+) -> None:
+    """Refuse to reuse an mmpdb database built from different inputs.
+
+    Without this, ``--skip-mmpdb`` happily exports another document's pairs
+    while the summary names the document that was asked for.
+    """
+    provenance = mmpdb_utils.read_provenance(mmpdb_path)
+    recorded_docs = provenance.get("docs")
+    recorded_types = provenance.get("assay_types")
+
+    problems = []
+    if recorded_docs is None:
+        problems.append(
+            "it records no document ids (built by an older version of mmp_kg, "
+            "or not by mmp_kg at all)"
+        )
+    elif sorted(recorded_docs) != sorted(str(d) for d in requested_doc_ids):
+        problems.append(
+            f"it was built from document(s) {','.join(recorded_docs)}, "
+            f"not {','.join(str(d) for d in requested_doc_ids)}"
+        )
+    if recorded_types is not None and sorted(recorded_types) != sorted(settings.assay_types):
+        problems.append(
+            f"it was built with assay types {','.join(recorded_types)}, "
+            f"not {','.join(sorted(settings.assay_types))}"
+        )
+
+    if not problems:
+        return
+    message = (
+        f"The mmpdb database at {mmpdb_path} does not match this request: "
+        + "; ".join(problems)
+        + ". Rebuild it without --skip-mmpdb, or pass --force-reuse to export "
+          "it anyway."
+    )
+    if force:
+        _logger.warning("%s", message)
+        return
+    raise click.ClickException(message)
+
+
 def build_graph(
     doc_ids: list[int | str],
     settings: Settings,
@@ -58,9 +104,12 @@ def build_graph(
     skip_mmpdb: bool = False,
     write_csv: bool = False,
     load: bool = True,
+    force_reuse: bool = False,
 ) -> dict:
     """Run the pipeline end to end and return a summary."""
     temp_dir = settings.ensure_temp_dir()
+    chembl = get_dbase("chembl", db_path=settings.chembl_sqlite_db)
+    resolved = chembl.resolve_doc_ids(doc_ids)
     assay_data = fetch_assay_data(doc_ids, settings)
 
     if skip_mmpdb:
@@ -69,13 +118,15 @@ def build_graph(
             raise click.ClickException(
                 f"--skip-mmpdb was given but no mmpdb database exists at {mmpdb_path}."
             )
+        check_reuse_provenance(mmpdb_path, resolved, settings, force=force_reuse)
         _logger.info("Reusing existing mmpdb database at %s", mmpdb_path)
     else:
         _logger.info("Fragmenting structures ...")
         fragdb = mmpdb_utils.run_smiles_fragment(assay_data, settings)
         _logger.info("Indexing matched molecular pairs ...")
         mmpdb_path = mmpdb_utils.run_mmpdb_index(
-            assay_data, settings, fragdb_file=fragdb, mmpdb_file=mmpdb_file
+            assay_data, settings, fragdb_file=fragdb, mmpdb_file=mmpdb_file,
+            doc_ids=resolved,
         )
 
     _logger.info("Exporting graph elements from %s", mmpdb_path)
@@ -83,7 +134,7 @@ def build_graph(
         mmpdb_path, settings, write_csv=write_csv
     )
     summary = {
-        "documents": list(doc_ids),
+        "documents": resolved,
         "mmpdb_file": str(mmpdb_path),
         "exported": {name: len(df) for name, df in frames.items()},
     }
@@ -125,11 +176,15 @@ def build_graph(
     "--assay-type", "assay_types", multiple=True,
     help="ChEMBL assay_type codes to include; default A (ADME) and P (physchem).",
 )
+@click.option(
+    "--force-reuse", is_flag=True,
+    help="With --skip-mmpdb, reuse the file even if its provenance does not match.",
+)
 @click.option("--write-csv", is_flag=True, help="Also write the exported elements as CSVs.")
 @click.option("--no-load", is_flag=True, help="Build and export, but do not write to Neo4j.")
 @click.option("-v", "--verbose", count=True, help="-v for INFO, -vv for DEBUG.")
 def cli(doc_ids, mmpdb_file, skip_mmpdb, chembl_db, temp_dir, assay_types,
-        write_csv, no_load, verbose):
+        force_reuse, write_csv, no_load, verbose):
     """Create a matched molecular pair knowledge graph from ChEMBL documents."""
     level = {0: logging.WARNING, 1: logging.INFO}.get(verbose, logging.DEBUG)
     logging.basicConfig(
@@ -148,11 +203,15 @@ def cli(doc_ids, mmpdb_file, skip_mmpdb, chembl_db, temp_dir, assay_types,
     settings = Settings(**overrides) if overrides else get_settings()
     set_settings(settings)
 
-    summary = build_graph(
-        list(doc_ids), settings,
-        mmpdb_file=mmpdb_file, skip_mmpdb=skip_mmpdb,
-        write_csv=write_csv, load=not no_load,
-    )
+    try:
+        summary = build_graph(
+            list(doc_ids), settings,
+            mmpdb_file=mmpdb_file, skip_mmpdb=skip_mmpdb,
+            write_csv=write_csv, load=not no_load, force_reuse=force_reuse,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        # Report bad input as a CLI error rather than a traceback.
+        raise click.ClickException(str(exc)) from exc
 
     click.echo("")
     click.echo(f"mmpdb database: {summary['mmpdb_file']}")

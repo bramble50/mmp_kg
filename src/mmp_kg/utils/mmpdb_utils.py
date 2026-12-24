@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import importlib.util
 import logging
+import os
 import re
 import shutil
 import sys
+import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 import pandas as pd
@@ -32,10 +35,12 @@ MMPDB_FILENAME = "mmp.mmpdb"
 
 # Graph elements exported from the mmpdb database, in load order.
 # ``query`` names a template in mmp_kg.connectors.mmpdb_sql.QUERIES.
+# ``key`` is the globally stable identity for the element; see
+# mmp_kg.connectors.mmpdb_sql for why mmpdb's integer row ids are not used.
 NODE_EDGE_SPEC: tuple[dict, ...] = (
-    {"kind": "nodes", "label": "Compound", "query": "get_compound_nodes", "key": "compound_id"},
-    {"kind": "nodes", "label": "Fragment", "query": "get_fragment_nodes", "key": "fragment_id"},
-    {"kind": "nodes", "label": "Environment", "query": "get_environment_nodes", "key": "environment_id"},
+    {"kind": "nodes", "label": "Compound", "query": "get_compound_nodes", "key": "public_id"},
+    {"kind": "nodes", "label": "Fragment", "query": "get_fragment_nodes", "key": "smiles"},
+    {"kind": "nodes", "label": "Environment", "query": "get_environment_nodes", "key": "smarts"},
     {"kind": "edges", "type": "IS_MMP_OF", "query": "get_compound_compound_edges",
      "start": "Compound", "end": "Compound"},
     {"kind": "edges", "type": "IS_FRAGMENT_OF", "query": "get_compound_fragment_edges",
@@ -92,17 +97,68 @@ def write_smiles_file(assay_data: pd.DataFrame, settings: Settings | None = None
     return out
 
 
+#: ChEMBL ``standard_relation`` values that mark a measurement as censored,
+#: i.e. a detection-limit threshold rather than an exact value.
+CENSORED_RELATIONS = frozenset({"<", ">", "<=", ">=", "<<", ">>"})
+
+
+def drop_censored_measurements(
+    frame: pd.DataFrame, settings: Settings | None = None
+) -> pd.DataFrame:
+    """Remove censored measurements before they enter exact-value statistics.
+
+    ChEMBL records detection-limit results as a threshold in
+    ``standard_value`` with the direction in ``standard_relation``, so a result
+    reported as ">11" is stored as 11. Averaging such a row, or feeding it to
+    mmpdb, silently asserts an exact value that was never measured, and the
+    error propagates into every rule statistic derived from it.
+
+    Rows whose relation is missing are kept by default: in ChEMBL a null
+    relation usually means an exact value, and in the AstraZeneca DMPK set it
+    accounts for the great majority of measurements. Set
+    ``MMPKG_REQUIRE_EXACT_RELATION`` to keep only rows explicitly marked "=".
+    """
+    settings = settings or get_settings()
+    if "standard_relation" not in frame.columns:
+        return frame
+
+    relation = frame["standard_relation"].astype("string").str.strip()
+    censored = relation.isin(CENSORED_RELATIONS)
+    unknown = relation.isna() | (relation == "")
+
+    drop = censored | (unknown if settings.require_exact_relation else False)
+    if drop.any():
+        by_relation = (
+            relation[censored].value_counts().to_dict() if censored.any() else {}
+        )
+        _logger.warning(
+            "Excluding %d of %d measurements as censored (%s)%s",
+            int(drop.sum()), len(frame),
+            ", ".join(f"{k}: {v}" for k, v in sorted(by_relation.items())) or "none",
+            "; unknown relations also excluded" if settings.require_exact_relation else "",
+        )
+    return frame.loc[~drop]
+
+
 def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = None) -> Path:
     """Pivot one column per assay into an mmpdb properties file.
 
     Missing measurements are written as ``*``, which mmpdb reads as "no value".
+    Censored measurements are excluded; see :func:`drop_censored_measurements`.
     """
     settings = settings or get_settings()
     out = settings.ensure_temp_dir() / PROPERTIES_FILENAME
 
-    frame = assay_data.copy()
+    frame = drop_censored_measurements(assay_data.copy(), settings)
+    frame = frame.copy()
     frame["assay_concat"] = frame["assay_concat"].map(sanitise_property_name)
     frame["standard_value"] = pd.to_numeric(frame["standard_value"], errors="coerce")
+
+    if frame.empty:
+        raise ValueError(
+            "No exact measurements remain after excluding censored values; "
+            "nothing to index."
+        )
 
     pivot = frame.pivot_table(
         index="molregno",
@@ -121,6 +177,79 @@ def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = 
     return out
 
 
+def _resolve(path: Path | str) -> Path:
+    """Absolute, symlink-free path, for comparing two paths for identity."""
+    return Path(path).expanduser().resolve()
+
+
+def guard_output_path(output: Path, settings: Settings | None = None,
+                      extra: tuple[Path, ...] = (),
+                      allow: tuple[Path, ...] = ()) -> Path:
+    """Refuse an output path that would overwrite one of our inputs.
+
+    ``mmpdb index -o`` replaces whatever is at the destination. Pointing it at
+    the ChEMBL dump destroys it: the ChEMBL tables are simply replaced by
+    mmpdb's. Symlinks and ``..`` are resolved first so an aliased path is still
+    caught.
+
+    ``allow`` names paths this particular step is entitled to write, so the
+    fragment step can write the fragdb that the index step must not clobber.
+    """
+    settings = settings or get_settings()
+    target = _resolve(output)
+    permitted = {_resolve(a) for a in allow}
+    protected = {
+        _resolve(settings.chembl_sqlite_db): "the ChEMBL database",
+        _resolve(settings.temp_dir / SMILES_FILENAME): "the SMILES file",
+        _resolve(settings.temp_dir / PROPERTIES_FILENAME): "the properties file",
+        _resolve(settings.temp_dir / FRAGDB_FILENAME): "the fragment database",
+        **{_resolve(e): "an input file" for e in extra},
+    }
+    for path in permitted:
+        protected.pop(path, None)
+    if target in protected:
+        raise ValueError(
+            f"Refusing to write the mmpdb database to {output}: that path is "
+            f"{protected[target]}. Choose a different --mmpdb-file."
+        )
+    return target
+
+
+def build_title(doc_ids: Sequence[int | str] | None = None,
+                assay_types: Sequence[str] | None = None) -> str:
+    """Encode provenance into the mmpdb dataset title.
+
+    mmpdb stores the title inside the database, so provenance travels with the
+    file and cannot be separated from it, unlike a sidecar record.
+    """
+    parts = ["mmp_kg"]
+    if doc_ids:
+        parts.append("docs=" + ",".join(str(d) for d in doc_ids))
+    if assay_types:
+        parts.append("assay_types=" + ",".join(sorted(assay_types)))
+    return " ".join(parts)[:255]
+
+
+def parse_title(title: str) -> dict[str, list[str]]:
+    """Read back what :func:`build_title` wrote."""
+    out: dict[str, list[str]] = {}
+    for token in str(title or "").split():
+        if "=" in token:
+            key, _, value = token.partition("=")
+            out[key] = [v for v in value.split(",") if v]
+    return out
+
+
+def read_provenance(mmpdb_file: Path) -> dict[str, list[str]]:
+    """Provenance recorded in an existing mmpdb database's title."""
+    from mmp_kg.connectors import get_dbase
+
+    info = get_dbase("mmpdb", db_path=mmpdb_file).make_query("get_dataset")
+    if info.empty:
+        return {}
+    return parse_title(info.iloc[0]["title"])
+
+
 def run_smiles_fragment(
     assay_data: pd.DataFrame,
     settings: Settings | None = None,
@@ -129,7 +258,8 @@ def run_smiles_fragment(
     """Run ``mmpdb fragment`` and return the path to the fragdb."""
     settings = settings or get_settings()
     smiles_file = write_smiles_file(assay_data, settings)
-    fragdb_file = fragdb_file or settings.ensure_temp_dir() / FRAGDB_FILENAME
+    fragdb_file = Path(fragdb_file or settings.ensure_temp_dir() / FRAGDB_FILENAME)
+    guard_output_path(fragdb_file, settings, allow=(fragdb_file,))
     if fragdb_file.exists():
         fragdb_file.unlink()
 
@@ -150,30 +280,47 @@ def run_mmpdb_index(
     settings: Settings | None = None,
     fragdb_file: Path | None = None,
     mmpdb_file: Path | None = None,
+    doc_ids: Sequence[int | str] | None = None,
 ) -> Path:
-    """Run ``mmpdb index`` over the fragdb and return the mmpdb path."""
+    """Run ``mmpdb index`` over the fragdb and return the mmpdb path.
+
+    The database is built into a temporary file beside the destination and
+    moved into place only once indexing has succeeded, so a failed rebuild
+    cannot destroy a previously valid output.
+    """
     settings = settings or get_settings()
     temp_dir = settings.ensure_temp_dir()
-    fragdb_file = fragdb_file or temp_dir / FRAGDB_FILENAME
-    mmpdb_file = mmpdb_file or temp_dir / MMPDB_FILENAME
-    if not Path(fragdb_file).exists():
+    fragdb_file = Path(fragdb_file or temp_dir / FRAGDB_FILENAME)
+    destination = guard_output_path(
+        Path(mmpdb_file or temp_dir / MMPDB_FILENAME), settings, extra=(fragdb_file,)
+    )
+    if not fragdb_file.exists():
         raise FileNotFoundError(
             f"No fragment database at {fragdb_file}; run run_smiles_fragment first."
         )
-    if Path(mmpdb_file).exists():
-        Path(mmpdb_file).unlink()
 
     properties_file = write_properties_file(assay_data, settings)
-    command = [
-        *_require_mmpdb(), "index", str(fragdb_file),
-        "--properties", str(properties_file),
-        "-o", str(mmpdb_file),
-        "--title", "mmp_kg",
-    ]
-    rc = run_and_log_process(command)
-    if rc != 0:
-        raise RuntimeError(f"'mmpdb index' failed with exit code {rc}")
-    return Path(mmpdb_file)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".mmpkg-") as staging:
+        staged = Path(staging) / destination.name
+        command = [
+            *_require_mmpdb(), "index", str(fragdb_file),
+            "--properties", str(properties_file),
+            "-o", str(staged),
+            "--title", build_title(doc_ids, settings.assay_types),
+        ]
+        rc = run_and_log_process(command)
+        if rc != 0:
+            raise RuntimeError(
+                f"'mmpdb index' failed with exit code {rc}; "
+                f"{destination} is unchanged."
+            )
+        if not staged.exists():
+            raise RuntimeError(f"'mmpdb index' reported success but wrote no {staged}.")
+        # os.replace is atomic within a filesystem, so the destination is
+        # either the old database or the complete new one, never a partial.
+        os.replace(staged, destination)
+    return destination
 
 
 def export_graph_elements(

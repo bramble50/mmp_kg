@@ -116,9 +116,9 @@ The graph
 ==================== ================== ===================================================
 Element              Type               Notes
 ==================== ================== ===================================================
-Compound             node               ``compound_id``, ``public_id``, ``smiles``
-Fragment             node               ``fragment_id``, ``smiles``, ``num_heavies``
-Environment          node               ``environment_id``, ``pseudosmiles``, ``smarts``
+Compound             node               ``public_id`` (key), ``smiles``
+Fragment             node               ``smiles`` (key), ``num_heavies``
+Environment          node               ``smarts`` (key), ``pseudosmiles``
 IS_MMP_OF            Compound->Compound the pair relationship
 IS_FRAGMENT_OF       Compound->Fragment
 IS_IN_ENVIRONMENT    Fragment->Env

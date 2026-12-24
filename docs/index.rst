@@ -39,9 +39,9 @@ The graph
 ==================== ================== ===================================================
 Element              Type               Notes
 ==================== ================== ===================================================
-Compound             node               ``compound_id``, ``public_id``, ``smiles``
-Fragment             node               ``fragment_id``, ``smiles``, ``num_heavies``
-Environment          node               ``environment_id``, ``pseudosmiles``, ``smarts``
+Compound             node               ``public_id`` (key), ``smiles``
+Fragment             node               ``smiles`` (key), ``num_heavies``
+Environment          node               ``smarts`` (key), ``pseudosmiles``
 IS_MMP_OF            Compound->Compound the pair relationship
 IS_FRAGMENT_OF       Compound->Fragment
 IS_IN_ENVIRONMENT    Fragment->Env
@@ -49,6 +49,18 @@ MMP_RULE_ENVIRONMENT Fragment->Fragment one per rule statistic: ``avg``, ``media
                                         ``std``, ``count``, ``p_value``, ``paired_t``,
                                         ``radius``, ``property_name`` ...
 ==================== ================== ===================================================
+
+Element identity
+----------------
+
+Nodes are keyed on globally stable values -- a compound's ``public_id`` (its
+ChEMBL ``molregno``), a fragment's ``smiles``, an environment's ``smarts`` --
+rather than on mmpdb's integer primary keys. Those keys are assigned per
+database, so two independently built mmpdb files reuse ``1, 2, 3 ...`` for
+different compounds, fragments and environments; keying the graph on them
+would silently conflate unrelated entities when a second document is loaded.
+Keying on stable values also means a compound or fragment that genuinely
+appears in two documents is merged rather than duplicated.
 
 Configuration
 =============

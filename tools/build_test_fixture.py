@@ -96,6 +96,21 @@ def fetch_all(path: str, key: str, **params):
             return out
 
 
+def chembl_pk(chembl_id: str) -> int:
+    """Derive a stable integer key from a ChEMBL identifier.
+
+    In real ChEMBL, molregno and assay_id are globally unique and stable, so a
+    molecule carries the same key whichever document it appears in. Numbering
+    each fixture's rows from 1 instead would give two fixtures the same keys
+    for different molecules -- the very collision the graph is keyed to avoid,
+    manufactured by the test data rather than present in ChEMBL.
+    """
+    digits = str(chembl_id).upper().removeprefix("CHEMBL")
+    if not digits.isdigit():
+        raise ValueError(f"Not a ChEMBL identifier: {chembl_id!r}")
+    return int(digits)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--document", default="CHEMBL3301361",
@@ -112,9 +127,9 @@ def main() -> int:
 
     # ChEMBL's REST API exposes CHEMBL ids, not the dump's internal integer keys.
     # Assign stable synthetic integers so the fixture mirrors the dump's shape.
-    assay_pk = {cid: i for i, cid in enumerate(sorted(a["assay_chembl_id"] for a in assays), start=1)}
+    assay_pk = {cid: chembl_pk(cid) for cid in sorted(a["assay_chembl_id"] for a in assays)}
     mols = sorted({a["molecule_chembl_id"] for a in acts if a.get("molecule_chembl_id")})
-    mol_pk = {m: i for i, m in enumerate(mols, start=1)}
+    mol_pk = {m: chembl_pk(m) for m in mols}
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     if args.output.exists():
@@ -155,7 +170,7 @@ def main() -> int:
     )
 
     rows = []
-    for i, a in enumerate(acts, start=1):
+    for i, a in enumerate(acts, start=1):   # activity_id is local to the fixture
         mid = a.get("molecule_chembl_id")
         if mid not in smiles or a["assay_chembl_id"] not in assay_pk:
             continue

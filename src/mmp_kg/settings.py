@@ -73,6 +73,16 @@ class Settings(BaseSettings):
         ),
     )
 
+    require_exact_relation: bool = Field(
+        default=False,
+        description=(
+            "Keep only measurements explicitly marked '='. By default rows with "
+            "no standard_relation are kept (in ChEMBL a null relation normally "
+            "means an exact value), while censored results ('<', '>', ...) are "
+            "always excluded."
+        ),
+    )
+
     def ensure_temp_dir(self) -> Path:
         self.temp_dir.mkdir(parents=True, exist_ok=True)
         return self.temp_dir

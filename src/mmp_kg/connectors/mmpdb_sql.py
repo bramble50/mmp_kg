@@ -26,102 +26,120 @@ _logger = logging.getLogger(__name__)
 
 # Each entry describes one set of graph elements exported from mmpdb.
 # ``key`` columns identify the element; everything else becomes a property.
+# ``rule_key`` is a deterministic identity for one rule-environment statistic,
+# built from the values that define it rather than from a per-build row id.
+_RULE_KEY = (
+    "rs_from.smiles || '>>' || rs_to.smiles || '|' || ef.smarts"
+    " || '|' || CAST(re.radius AS TEXT) || '|' || pn.name AS rule_key"
+)
+
 QUERIES: dict[str, str] = {
     # ---------------------------------------------------------------- nodes
     "get_compound_nodes": """
-        SELECT c.id            AS compound_id,
-               c.public_id     AS public_id,
-               c.clean_smiles  AS smiles,
-               c.clean_num_heavies AS num_heavies
+        SELECT c.public_id          AS public_id,
+               c.clean_smiles       AS smiles,
+               c.input_smiles       AS input_smiles,
+               c.clean_num_heavies  AS num_heavies
         FROM compound c
     """,
     "get_fragment_nodes": """
-        SELECT DISTINCT rs.id          AS fragment_id,
-                        rs.smiles      AS smiles,
-                        rs.num_heavies AS num_heavies
+        SELECT rs.smiles      AS smiles,
+               rs.num_heavies AS num_heavies
         FROM rule_smiles rs
         WHERE rs.id IN (SELECT from_smiles_id FROM rule
                         UNION
                         SELECT to_smiles_id FROM rule)
     """,
+    # Radius belongs to a rule_environment, not to the environment itself, so
+    # it is carried on the relationships rather than on the node.
     "get_environment_nodes": """
-        SELECT ef.id            AS environment_id,
+        SELECT ef.smarts        AS smarts,
                ef.pseudosmiles  AS pseudosmiles,
-               ef.smarts        AS smarts,
-               ef.parent_smarts AS parent_smarts,
-               MIN(re.radius)   AS radius
+               ef.parent_smarts AS parent_smarts
         FROM environment_fingerprint ef
-        JOIN rule_environment re ON re.environment_fingerprint_id = ef.id
-        GROUP BY ef.id
+        WHERE ef.id IN (SELECT environment_fingerprint_id FROM rule_environment)
     """,
     # ---------------------------------------------------------------- edges
     # Fragment -> Environment : IS_IN_ENVIRONMENT
     "get_fragment_environment_edges": """
-        SELECT DISTINCT t.fragment_id    AS start_id,
-                        t.environment_id AS end_id
+        SELECT DISTINCT t.smiles AS start_id,
+                        t.smarts AS end_id
         FROM (
-            SELECT re.environment_fingerprint_id AS environment_id,
-                   r.from_smiles_id              AS fragment_id
+            SELECT ef.smarts AS smarts, rs.smiles AS smiles
             FROM rule_environment re
             JOIN rule r ON re.rule_id = r.id
+            JOIN rule_smiles rs ON rs.id = r.from_smiles_id
+            JOIN environment_fingerprint ef
+                 ON ef.id = re.environment_fingerprint_id
             UNION
-            SELECT re.environment_fingerprint_id AS environment_id,
-                   r.to_smiles_id                AS fragment_id
+            SELECT ef.smarts AS smarts, rs.smiles AS smiles
             FROM rule_environment re
             JOIN rule r ON re.rule_id = r.id
+            JOIN rule_smiles rs ON rs.id = r.to_smiles_id
+            JOIN environment_fingerprint ef
+                 ON ef.id = re.environment_fingerprint_id
         ) t
     """,
     # Fragment -> Fragment : MMP_RULE_ENVIRONMENT (the transformation rules)
-    "get_fragment_fragment_edges": """
-        SELECT r.from_smiles_id AS start_id,
-               r.to_smiles_id   AS end_id,
-               res.id           AS stat_id,
-               pn.name          AS property_name,
-               res.count        AS count,
-               res.avg          AS avg,
-               res.std          AS std,
-               res.kurtosis     AS kurtosis,
-               res.skewness     AS skewness,
-               res.min          AS min,
-               res.q1           AS q1,
-               res.median       AS median,
-               res.q3           AS q3,
-               res.max          AS max,
-               res.paired_t     AS paired_t,
-               res.p_value      AS p_value,
-               re.radius        AS radius,
-               re.num_pairs     AS num_pairs,
-               re.environment_fingerprint_id AS environment_id,
-               ef.pseudosmiles  AS environment_pseudosmiles
+    "get_fragment_fragment_edges": f"""
+        SELECT rs_from.smiles AS start_id,
+               rs_to.smiles   AS end_id,
+               {_RULE_KEY},
+               pn.name        AS property_name,
+               ef.smarts      AS environment_smarts,
+               ef.pseudosmiles AS environment_pseudosmiles,
+               re.radius      AS radius,
+               re.num_pairs   AS num_pairs,
+               res.count      AS count,
+               res.avg        AS avg,
+               res.std        AS std,
+               res.kurtosis   AS kurtosis,
+               res.skewness   AS skewness,
+               res.min        AS min,
+               res.q1         AS q1,
+               res.median     AS median,
+               res.q3         AS q3,
+               res.max        AS max,
+               res.paired_t   AS paired_t,
+               res.p_value    AS p_value
         FROM rule_environment_statistics res
         JOIN rule_environment re ON re.id = res.rule_environment_id
         JOIN rule r ON re.rule_id = r.id
-        JOIN environment_fingerprint ef ON re.environment_fingerprint_id = ef.id
+        JOIN rule_smiles rs_from ON rs_from.id = r.from_smiles_id
+        JOIN rule_smiles rs_to ON rs_to.id = r.to_smiles_id
+        JOIN environment_fingerprint ef
+             ON ef.id = re.environment_fingerprint_id
         JOIN property_name pn ON res.property_name_id = pn.id
         ORDER BY res.count DESC
     """,
-    # Compound -> Compound : IS_MMP_OF
+    # Compound <-> Compound : IS_MMP_OF
     "get_compound_compound_edges": """
-        SELECT DISTINCT p.compound1_id AS start_id,
-                        p.compound2_id AS end_id
+        SELECT DISTINCT cp1.public_id AS start_id,
+                        cp2.public_id AS end_id
         FROM pair p
+        JOIN compound cp1 ON cp1.id = p.compound1_id
+        JOIN compound cp2 ON cp2.id = p.compound2_id
     """,
     # Compound -> Fragment : IS_FRAGMENT_OF
     # NB: the direction is Compound -> Fragment, as in mmp_kg 0.1, because the
     # NODES 2020 notebook projects IS_FRAGMENT_OF in both orientations.
     "get_compound_fragment_edges": """
-        SELECT DISTINCT t.compound_id AS start_id,
-                        t.fragment_id AS end_id
+        SELECT DISTINCT t.public_id AS start_id,
+                        t.smiles    AS end_id
         FROM (
-            SELECT p.compound1_id AS compound_id, r.from_smiles_id AS fragment_id
+            SELECT cp.public_id AS public_id, rs.smiles AS smiles
             FROM pair p
+            JOIN compound cp ON cp.id = p.compound1_id
             JOIN rule_environment re ON p.rule_environment_id = re.id
             JOIN rule r ON re.rule_id = r.id
+            JOIN rule_smiles rs ON rs.id = r.from_smiles_id
             UNION
-            SELECT p.compound2_id AS compound_id, r.to_smiles_id AS fragment_id
+            SELECT cp.public_id AS public_id, rs.smiles AS smiles
             FROM pair p
+            JOIN compound cp ON cp.id = p.compound2_id
             JOIN rule_environment re ON p.rule_environment_id = re.id
             JOIN rule r ON re.rule_id = r.id
+            JOIN rule_smiles rs ON rs.id = r.to_smiles_id
         ) t
     """,
     # ------------------------------------------------------------- metadata
