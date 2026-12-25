@@ -72,6 +72,28 @@ class Settings(BaseSettings):
         ),
     )
 
+    property_scales: tuple[str, ...] = Field(
+        default=("raw", "log", "z"),
+        description=(
+            "Scales written for each assay, and so indexed by mmpdb as "
+            "separate properties. 'raw' is the ChEMBL value unchanged, 'log' "
+            "puts concentration/rate quantities on a log10 scale and bounded "
+            "percentages on a logit scale, and 'z' standardises that scale to "
+            "unit standard deviation so that effect sizes are comparable "
+            "between properties. See mmp_kg.utils.property_scaling."
+        ),
+    )
+
+    property_transforms: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Override the transform chosen for a property, as "
+            "{'<assay label>': 'log10'|'logit'|'identity'}. Only needed where "
+            "the reported standard_type and standard_units do not describe the "
+            "quantity."
+        ),
+    )
+
     require_exact_relation: bool = Field(
         default=False,
         description=(
@@ -93,6 +115,21 @@ class Settings(BaseSettings):
         that does expand the path looks under the real home.
         """
         return value.expanduser()
+
+    @field_validator("property_scales", mode="after")
+    @classmethod
+    def _known_scales(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        """Reject an unknown scale here rather than part-way through a build."""
+        from mmp_kg.utils.property_scaling import SCALES
+
+        unknown = sorted(set(value) - set(SCALES))
+        if unknown:
+            raise ValueError(
+                f"Unknown property scale(s) {unknown}; available: {list(SCALES)}."
+            )
+        if not value:
+            raise ValueError("At least one property scale is required.")
+        return value
 
     def ensure_temp_dir(self) -> Path:
         """Create the working directory and return the path actually used."""

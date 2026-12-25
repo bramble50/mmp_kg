@@ -102,9 +102,12 @@ def test_bounds_are_excluded_from_exact_statistics(tmp_path):
     assert 11.0 not in set(kept["standard_value"])
 
     path = mmpdb_utils.write_properties_file(_censored_frame(), settings)
-    rows = dict(
-        line.split("\t") for line in path.read_text().splitlines()[1:]
-    )
+    # Read the raw column by name: the file also carries the scaled columns
+    # (see mmp_kg.utils.property_scaling), and it is the raw value that says
+    # whether the bound was averaged in.
+    lines = [line.split("\t") for line in path.read_text().splitlines()]
+    raw = lines[0].index("1_logD_none_none")
+    rows = {line[0]: line[raw] for line in lines[1:]}
     # The mean would have been 6.0 had the bound been included.
     assert float(rows["M1"]) == pytest.approx(1.0)
 

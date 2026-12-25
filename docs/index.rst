@@ -47,8 +47,26 @@ IS_FRAGMENT_OF       Compound->Fragment
 IS_IN_ENVIRONMENT    Fragment->Env
 MMP_RULE_ENVIRONMENT Fragment->Fragment one per rule statistic: ``avg``, ``median``,
                                         ``std``, ``count``, ``p_value``, ``paired_t``,
-                                        ``radius``, ``property_name`` ...
+                                        ``radius``, ``property_name``,
+                                        ``base_property``, ``scale`` ...
 ==================== ================== ===================================================
+
+Property scales
+---------------
+
+Each assay is written on up to three scales, indexed by mmpdb as separate
+properties and carried into the graph as separate relationships distinguished
+by ``scale``: ``raw`` (the ChEMBL value, for reading), ``log`` (log10 for
+positive concentrations and rates, logit for bounded percentages, omitted for
+quantities that are already logarithmic), and ``z`` (the ``log`` scale
+standardised, so that a rule's ``avg`` is an effect size comparable between
+properties). ``base_property`` is the assay the three share.
+
+The statistics cannot be rescaled after indexing, because the logarithm of a
+mean difference is not the mean of the logarithms of the differences. See
+:mod:`mmp_kg.utils.property_scaling` for the transform rules, and
+``property_scaling.json`` in the working directory for the parameters a given
+build used.
 
 Element identity
 ----------------

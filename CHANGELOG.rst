@@ -2,6 +2,36 @@
 Changelog
 =========
 
+Unreleased
+==========
+
+Property scales
+---------------
+
+- Each assay is now written on up to three scales, which mmpdb indexes as
+  separate properties: ``raw`` (the ChEMBL value, unchanged), ``log`` (log10
+  for positive concentrations and rates, logit for bounded percentages, and
+  omitted where the quantity is already logarithmic) and ``z`` (the ``log``
+  scale standardised, so a rule's ``avg`` is an effect size comparable between
+  properties). Previously every property was indexed on its raw ChEMBL scale,
+  so the arithmetic mean of a transformation's paired differences was taken on
+  scales where it is not a usable summary -- solubility in nM, clearance in
+  mL/min/g, plasma binding as a percentage -- and any query ranking by the
+  change itself was decided by whichever property had the largest numbers.
+- ``MMP_RULE_ENVIRONMENT`` relationships carry ``base_property`` and ``scale``
+  alongside ``property_name``, so the graph can be filtered by scale without
+  matching name suffixes in Cypher.
+- New ``--property-scale`` option and ``MMPKG_PROPERTY_SCALES`` setting;
+  ``--property-scale raw`` reproduces the previous single-scale output.
+  ``MMPKG_PROPERTY_TRANSFORMS`` overrides the transform chosen for a property.
+- The transform, centre and spread used for every column are written to
+  ``property_scaling.json`` beside the properties file, so the ``z``
+  standardisation can be refitted on a training split rather than, as written,
+  over every compound in the build.
+- The provenance digest covers the scales and any transform overrides, so
+  ``--skip-mmpdb`` no longer reuses a database built with different properties.
+  ``PROVENANCE_VERSION`` is 4.
+
 Version 0.2.0
 =============
 

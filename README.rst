@@ -93,6 +93,10 @@ Useful options:
     ``P`` (physicochemical). Version 0.1 used ``A`` alone, which silently
     excluded logD and solubility — usually the most useful MMP properties.
 
+``--property-scale``
+    Scales to write for each assay; repeatable, default all three. See
+    `Property scales`_.
+
 ``--skip-mmpdb``
     Reuse an existing mmpdb database instead of rebuilding it.
 
@@ -128,8 +132,53 @@ IS_FRAGMENT_OF       Compound->Fragment
 IS_IN_ENVIRONMENT    Fragment->Env
 MMP_RULE_ENVIRONMENT Fragment->Fragment one per rule statistic: ``avg``, ``median``,
                                         ``std``, ``count``, ``p_value``, ``paired_t``,
-                                        ``radius``, ``property_name`` ...
+                                        ``radius``, ``property_name``,
+                                        ``base_property``, ``scale`` ...
 ==================== ================== ===================================================
+
+Property scales
+===============
+
+ChEMBL ``standard_value`` is whatever the depositor reported: clearance in
+mL/min/g, solubility in nM, plasma binding as a percentage, logD and pKa
+already logarithmic. Indexing those as they stand has two consequences. Within
+a property, the arithmetic mean of a transformation's paired differences on a
+log-normal quantity is set by the pairs at the high end, and mmpdb's paired
+t-test assumes differences that are roughly normal. Across properties, a mean
+change of 0.85 (logD) and one of 199,783 (solubility in nM) cannot be compared,
+so any query ranking or weighting by the change itself silently becomes a query
+about whichever property has the largest numbers.
+
+Each assay is therefore written on up to three scales, which mmpdb indexes as
+separate properties and which arrive in the graph as separate
+``MMP_RULE_ENVIRONMENT`` relationships, distinguished by the ``scale``
+property:
+
+============ =============================================================
+``raw``      The ChEMBL value, unchanged. What a human reads.
+``log``      The scale the quantity belongs on: log10 for positive
+             concentrations and rates, logit for bounded percentages, and
+             nothing at all for quantities that are already logarithmic,
+             where the column would duplicate ``raw``.
+``z``        The ``log`` scale standardised to unit standard deviation
+             across this build's compounds, so a rule's ``avg`` is a
+             standardised effect size and is comparable between properties.
+============ =============================================================
+
+The statistics cannot be rescaled afterwards — the log of a mean difference is
+not the mean of the log differences — which is why these are columns rather
+than a post-processing step. ``--property-scale raw`` restores the single-scale
+behaviour of earlier versions.
+
+How each property was scaled, including the centre and spread used, is written
+to ``property_scaling.json`` in the working directory.
+
+.. warning::
+
+   The ``z`` columns are standardised over every compound in the build, so a
+   model trained on them has seen its test split's mean and spread. Refit the
+   standardisation on the training split alone, using the parameters in
+   ``property_scaling.json``.
 
 Analysis
 ========

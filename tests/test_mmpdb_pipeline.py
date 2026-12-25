@@ -119,7 +119,9 @@ def test_rule_statistics_are_present(built_mmpdb):
     assert not edges.empty
     for column in ("avg", "median", "count", "property_name", "radius", "rule_key"):
         assert column in edges.columns
-    assert set(edges["property_name"]) <= {"1_logD_none_none", "2_SOL_none_none"}
+    # One property per assay per scale; ``base_property`` is the assay itself.
+    assert set(edges["base_property"]) <= {"1_logD_none_none", "2_SOL_none_none"}
+    assert set(edges["scale"]) == {"raw", "log", "z"}
 
 
 def test_dataset_metadata(built_mmpdb):
