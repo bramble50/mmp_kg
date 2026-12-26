@@ -5,6 +5,55 @@ Changelog
 Unreleased
 ==========
 
+Document provenance
+-------------------
+
+- The ChEMBL document(s) a measurement came from now reach Neo4j. They were
+  resolved in ``build_graph()`` and recorded in the mmpdb dataset title, but
+  were passed to neither the export nor the loader, so an accumulated graph
+  could not be split by document again -- and because two documents containing
+  the same assay can calibrate or design it differently, blending them was a
+  silent loss.
+- New ``Document`` node, keyed on ``chembl_id``, with ``MEASURED_IN`` from
+  ``Compound`` and ``DERIVED_FROM`` from ``Fragment`` and ``Environment``.
+  Nodes are deliberately shared between documents -- a compound measured in two
+  documents is one node -- so a scalar property on the node would have been
+  overwritten by whichever document loaded second; a relationship to a document
+  node lets a node belong to any number of them.
+- Every relationship between graph elements carries ``documents``, the list of
+  ChEMBL document ids it came from, appended to on each load rather than
+  replaced, so a second document adds to the list instead of erasing the first.
+  ``MEASURED_IN`` and ``DERIVED_FROM`` need no such list, their endpoint being
+  the document itself.
+- ``MMP_RULE_ENVIRONMENT`` is now merged on ``rule_key`` **and**
+  ``document_key``, the build's document set as one sorted ``+``-separated
+  scalar. ``mmpdb index`` computes a rule statistic over every pair in the
+  build that has a value for the property, so a statistic from a build covering
+  two documents is a joint statistic; keyed on ``rule_key`` alone, rebuilding
+  ``{A, B}`` into a graph already holding ``A`` replaced A's figures with the
+  joint ones. Both now coexist. Loading documents one at a time, as usual, adds
+  no relationships at all, because their rule keys are already disjoint.
+- Attribution is as precise as the data allows: a compound's documents come
+  from the assays it was measured in, a fragment's from the compounds it is a
+  fragment of, an environment's from the fragments in it, and a rule
+  statistic's is the build's whole document set.
+- ``assay_compounds_for_assay_ids`` returns ``doc_id``, and
+  ``fetch_assay_data()`` maps it to the canonical ``document_chembl_id``; the
+  dump's integer ``doc_id`` is local to that dump and does not reach the graph.
+- New uniqueness constraint on ``Document.chembl_id``, a composite index on
+  ``(r.rule_key, r.document_key)`` for the merge, and an index on
+  ``r.document_key`` for restricting an analysis to one document.
+- Fixed: a relationship property holding a list raised
+  ``ValueError: The truth value of an array ... is ambiguous`` in
+  ``_batches()``, because ``pd.isna()`` of a list is element-wise. A
+  single-element list happened to work, so this only affected a build covering
+  more than one document.
+- Nothing previously in the graph is removed and no existing property changes
+  meaning. Relationships written before this change carry no ``document_key``;
+  they are left alone, and ``WHERE r.document_key IS NULL`` finds them.
+- The mmpdb build is untouched, so ``PROVENANCE_VERSION`` is unchanged and
+  ``--skip-mmpdb`` still accepts a database built by the previous version.
+
 Property scales
 ---------------
 

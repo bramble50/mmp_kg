@@ -18,13 +18,19 @@ import pandas as pd
 from mmp_kg import __version__
 from mmp_kg.connectors import get_dbase
 from mmp_kg.settings import Settings, get_settings, set_settings
-from mmp_kg.utils import mmpdb_utils, neo4j_loader
+from mmp_kg.utils import mmpdb_utils, neo4j_loader, provenance
 
 _logger = logging.getLogger(__name__)
 
 
 def fetch_assay_data(doc_ids: list[int | str], settings: Settings) -> pd.DataFrame:
-    """Pull every measured compound for the given ChEMBL document(s)."""
+    """Pull every measured compound for the given ChEMBL document(s).
+
+    The returned frame carries ``document_chembl_id`` per measurement, so the
+    document a compound was measured in survives into the graph. The dump's own
+    integer ``doc_id`` is local to that dump and is therefore mapped to the
+    canonical CHEMBL id here rather than carried on.
+    """
     chembl = get_dbase("chembl", db_path=settings.chembl_sqlite_db)
     resolved = chembl.resolve_doc_ids(doc_ids)
     _logger.info("Resolved document ids: %s", resolved)
@@ -47,6 +53,15 @@ def fetch_assay_data(doc_ids: list[int | str], settings: Settings) -> pd.DataFra
         "Found %d activities for %d compounds",
         len(assay_data), assay_data["molregno"].nunique(),
     )
+
+    if "doc_id" in assay_data.columns:
+        present = sorted(set(assay_data["doc_id"].dropna().astype(int)))
+        canonical = dict(
+            zip(present, chembl.canonical_document_ids(present), strict=True)
+        )
+        assay_data["document_chembl_id"] = (
+            assay_data["doc_id"].map(canonical).astype("string")
+        )
     return assay_data
 
 
@@ -170,11 +185,16 @@ def build_graph(
         )
 
     _logger.info("Exporting graph elements from %s", mmpdb_path)
+    # The documents resolved above reach the export and, through it, Neo4j.
+    # Before this they stopped at the mmpdb title, so the graph could not be
+    # split by document again once more than one had been loaded.
+    build_documents = provenance.BuildDocuments.from_assay_data(documents, assay_data)
     frames = mmpdb_utils.export_graph_elements(
-        mmpdb_path, settings, write_csv=write_csv
+        mmpdb_path, settings, write_csv=write_csv, documents=build_documents
     )
     summary = {
         "documents": documents,
+        "document_key": build_documents.key,
         "mmpdb_file": str(mmpdb_path),
         "exported": {name: len(df) for name, df in frames.items()},
     }
@@ -266,6 +286,7 @@ def cli(doc_ids, mmpdb_file, skip_mmpdb, chembl_db, temp_dir, assay_types,
 
     click.echo("")
     click.echo(f"mmpdb database: {summary['mmpdb_file']}")
+    click.echo(f"Documents:      {', '.join(summary['documents']) or '(none)'}")
     click.echo("Exported:")
     for name, n in summary["exported"].items():
         click.echo(f"  {name:<34} {n:>9,}")

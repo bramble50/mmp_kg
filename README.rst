@@ -115,7 +115,8 @@ What the pipeline does
 3. ``mmpdb fragment`` -> a ``.fragdb``, then ``mmpdb index --properties`` -> an
    mmpdb database.
 4. Reshape that database into nodes and edges with the SQL in
-   ``mmp_kg.connectors.mmpdb_sql``.
+   ``mmp_kg.connectors.mmpdb_sql``, and attach the ChEMBL document provenance
+   (``mmp_kg.utils.provenance``).
 5. Load them into Neo4j in batches through the official driver.
 
 The graph
@@ -127,14 +128,117 @@ Element              Type               Notes
 Compound             node               ``public_id`` (key), ``smiles``
 Fragment             node               ``smiles`` (key), ``num_heavies``
 Environment          node               ``smarts`` (key), ``pseudosmiles``
+Document             node               ``chembl_id`` (key), the ChEMBL document
 IS_MMP_OF            Compound->Compound the pair relationship
 IS_FRAGMENT_OF       Compound->Fragment
 IS_IN_ENVIRONMENT    Fragment->Env
-MMP_RULE_ENVIRONMENT Fragment->Fragment one per rule statistic: ``avg``, ``median``,
-                                        ``std``, ``count``, ``p_value``, ``paired_t``,
-                                        ``radius``, ``property_name``,
-                                        ``base_property``, ``scale`` ...
+MMP_RULE_ENVIRONMENT Fragment->Fragment one per rule statistic *per document set*:
+                                        ``avg``, ``median``, ``std``, ``count``,
+                                        ``p_value``, ``paired_t``, ``radius``,
+                                        ``property_name``, ``base_property``,
+                                        ``scale``, ``document_key`` ...
+MEASURED_IN          Compound->Document the documents a compound was measured in
+DERIVED_FROM         Fragment->Document the documents a fragment or environment came
+                     Environment->Doc   from
 ==================== ================== ===================================================
+
+Every relationship between graph elements also carries ``documents``, the list
+of ChEMBL document ids it came from; the two provenance relationships above
+need none, their endpoint being the document itself. See
+`Document provenance`_.
+
+Document provenance
+===================
+
+The graph accumulates across many documents in one database, and two documents
+containing the same assay can give very different results for the same
+compound, depending on how the assay was calibrated or designed. Analyses
+therefore have to be separable by document, which means every element has to
+say where it came from.
+
+Two things make that more than adding a column.
+
+**Shared nodes.** ``Compound`` is merged on ``public_id``, ``Fragment`` on
+``smiles`` and ``Environment`` on ``smarts``, so a compound measured in two
+documents is deliberately one node. A scalar ``document`` property on it would
+be overwritten by whichever document loaded second. Documents are therefore
+separate nodes, reached by a relationship, so a node can belong to any number
+of them:
+
+.. code-block:: cypher
+
+    MATCH (c:Compound {public_id: '1234'})-[:MEASURED_IN]->(d:Document)
+    RETURN collect(d.chembl_id) AS documents
+
+**Statistics belong to a document set, not a document.** ``mmpdb index``
+computes each rule statistic over every pair in the build that has a value for
+the property, so a statistic from a build covering two documents is a joint
+statistic and cannot honestly be attributed to either document alone.
+``MMP_RULE_ENVIRONMENT`` is therefore merged on ``rule_key`` *and*
+``document_key`` — the build's document set as one scalar, ``+``-separated and
+sorted. Building ``{A, B}`` into a graph that already holds ``A`` adds a second
+statistic beside the first instead of replacing it, so neither calibration is
+lost.
+
+Restricting an analysis to one document
+---------------------------------------
+
+Statistics are attributed to the set the build covered, so a single-document
+build is matched by its id and a multi-document build by a set containing it.
+This is the query to copy:
+
+.. code-block:: cypher
+
+    // The strongest logD transformations measured in CHEMBL3301361 alone,
+    // on the standardised scale, at environment radius 1.
+    MATCH (from:Fragment)-[r:MMP_RULE_ENVIRONMENT]->(to:Fragment)
+    WHERE r.document_key = 'CHEMBL3301361'
+      AND r.scale    = 'z'
+      AND r.radius   = 1
+      AND r.count   >= 5
+      AND r.p_value <= 0.05
+    RETURN from.smiles AS from_fragment,
+           to.smiles   AS to_fragment,
+           r.base_property AS property,
+           r.avg   AS mean_change,
+           r.count AS pairs
+    ORDER BY abs(r.avg) DESC
+    LIMIT 20
+
+``r.document_key = '...'`` selects statistics computed over that document and
+nothing else — the usual case, because documents are normally loaded one at a
+time. To include joint builds that *contain* the document, match the list
+instead:
+
+.. code-block:: cypher
+
+    MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
+    WHERE 'CHEMBL3301361' IN r.documents AND r.scale = 'z'
+    RETURN r.document_key AS document_set, count(r) AS statistics
+    ORDER BY statistics DESC
+
+Everything in one document, as a traversal:
+
+.. code-block:: cypher
+
+    MATCH (d:Document {chembl_id: 'CHEMBL3301361'})
+    OPTIONAL MATCH (n)-[:MEASURED_IN|DERIVED_FROM]->(d)
+    RETURN head(labels(n)) AS element, count(n) AS nodes
+    ORDER BY element
+
+.. note::
+
+   Relationships written before this version carry no ``document_key``. They
+   are left exactly as they are; ``WHERE r.document_key IS NULL`` finds them,
+   and re-running the pipeline adds attributed relationships beside them rather
+   than modifying them.
+
+How precisely each element can be attributed differs, and the graph does not
+pretend otherwise. A ``Compound``'s documents are exact, from the assays it was
+measured in. A ``Fragment``'s are derived from the compounds it is a fragment
+of, and an ``Environment``'s from the fragments in it, so a fragment seen only
+in one document's compounds is attributed to that document alone. A rule
+statistic belongs to the build's whole document set, for the reason above.
 
 Property scales
 ===============

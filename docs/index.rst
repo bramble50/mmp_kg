@@ -25,7 +25,8 @@ The pipeline
 3. Run ``mmpdb fragment`` to produce a ``.fragdb``, then
    ``mmpdb index --properties`` to build an mmpdb database.
 4. Reshape that database into nodes and edges
-   (:mod:`mmp_kg.connectors.mmpdb_sql`).
+   (:mod:`mmp_kg.connectors.mmpdb_sql`), and attach the ChEMBL document each
+   element came from (:mod:`mmp_kg.utils.provenance`).
 5. Load them into Neo4j in batches through the official driver
    (:mod:`mmp_kg.utils.neo4j_loader`).
 
@@ -42,14 +43,55 @@ Element              Type               Notes
 Compound             node               ``public_id`` (key), ``smiles``
 Fragment             node               ``smiles`` (key), ``num_heavies``
 Environment          node               ``smarts`` (key), ``pseudosmiles``
+Document             node               ``chembl_id`` (key), the ChEMBL document
 IS_MMP_OF            Compound->Compound the pair relationship
 IS_FRAGMENT_OF       Compound->Fragment
 IS_IN_ENVIRONMENT    Fragment->Env
-MMP_RULE_ENVIRONMENT Fragment->Fragment one per rule statistic: ``avg``, ``median``,
-                                        ``std``, ``count``, ``p_value``, ``paired_t``,
-                                        ``radius``, ``property_name``,
-                                        ``base_property``, ``scale`` ...
+MMP_RULE_ENVIRONMENT Fragment->Fragment one per rule statistic per document set:
+                                        ``avg``, ``median``, ``std``, ``count``,
+                                        ``p_value``, ``paired_t``, ``radius``,
+                                        ``property_name``, ``base_property``,
+                                        ``scale``, ``document_key`` ...
+MEASURED_IN          Compound->Document the documents a compound was measured in
+DERIVED_FROM         Fragment->Document the documents a fragment or environment
+                     Environment->Doc   came from
 ==================== ================== ===================================================
+
+Every relationship between graph elements also carries ``documents``, the list
+of ChEMBL document ids it came from; the two provenance relationships above
+need none, their endpoint being the document itself. See
+`Document provenance`_.
+
+Document provenance
+-------------------
+
+The graph accumulates across many documents, and two documents containing the
+same assay can give very different results for the same compound, so analyses
+must be separable by document. Two things make that more than adding a column.
+
+Nodes are shared on purpose: a compound measured in two documents is one node,
+keyed on ``public_id``, so a scalar ``document`` property would be overwritten
+by whichever document loaded second. Documents are therefore nodes of their
+own, reached through ``MEASURED_IN`` from a compound and ``DERIVED_FROM`` from
+a fragment or environment, and a node may belong to any number of them.
+
+Rule statistics belong to a *document set*, not a document. ``mmpdb index``
+computes each statistic over every pair in the build that has a value for the
+property, so a statistic from a build covering two documents is a joint
+statistic that cannot honestly be attributed to either alone.
+``MMP_RULE_ENVIRONMENT`` is therefore merged on ``rule_key`` and
+``document_key`` together, ``document_key`` being the build's document set as
+one sorted, ``+``-separated scalar. Loading a build whose document set overlaps
+one already in the graph then adds a statistic beside the existing one instead
+of replacing it.
+
+Attribution is as precise as the data allows and no more: a compound's
+documents are exact, a fragment's are derived from the compounds it is a
+fragment of, an environment's from the fragments in it, and a rule statistic's
+is the build's whole document set. See :mod:`mmp_kg.utils.provenance`.
+
+Relationships written before this was added carry no ``document_key``; they are
+left as they are, and ``WHERE r.document_key IS NULL`` finds them.
 
 Property scales
 ---------------

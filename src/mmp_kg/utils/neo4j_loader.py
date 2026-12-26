@@ -14,13 +14,14 @@ Writing through the driver instead means:
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 
 import pandas as pd
 from neo4j import Driver, GraphDatabase
 
 from mmp_kg.settings import Settings, get_settings
-from mmp_kg.utils.mmpdb_utils import NODE_EDGE_SPEC
+from mmp_kg.utils import provenance
+from mmp_kg.utils.mmpdb_utils import GRAPH_SPEC
 
 _logger = logging.getLogger(__name__)
 
@@ -34,13 +35,27 @@ CONSTRAINTS = (
     ("compound_public_id_unique", "Compound", "public_id"),
     ("fragment_smiles_unique", "Fragment", "smiles"),
     ("environment_smarts_unique", "Environment", "smarts"),
+    ("document_chembl_id_unique", provenance.DOCUMENT_LABEL,
+     provenance.DOCUMENT_KEY_PROPERTY),
 )
 
 _KEY_PROPERTY = {
     "Compound": "public_id",
     "Fragment": "smiles",
     "Environment": "smarts",
+    provenance.DOCUMENT_LABEL: provenance.DOCUMENT_KEY_PROPERTY,
 }
+
+#: Relationship properties that form a relationship's identity, in the order
+#: they appear in the merge pattern. Which of them a given frame uses is taken
+#: from the frame's own columns, so a frame carrying no document provenance is
+#: keyed exactly as it was before provenance existed.
+MERGE_KEY_PROPERTIES = ("rule_key", provenance.DOCUMENT_KEY)
+
+#: Relationship properties that accumulate rather than being replaced. A
+#: compound, fragment or environment is routinely shared between documents, so
+#: a second document's load must add to the list rather than overwrite it.
+ACCUMULATING_PROPERTIES = (provenance.DOCUMENTS,)
 
 
 def connect(settings: Settings | None = None) -> Driver:
@@ -53,11 +68,24 @@ def connect(settings: Settings | None = None) -> Driver:
     return driver
 
 
+def _is_missing(value) -> bool:
+    """Whether a cell should be written as null.
+
+    ``pd.isna`` on a list returns an element-wise array, not a scalar, so the
+    list-valued properties -- the document lists -- have to be taken out of the
+    test. ``bool()`` of a one-element array happens to work, which is why this
+    only ever failed for a build over more than one document.
+    """
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return False
+    return bool(pd.isna(value))
+
+
 def _batches(frame: pd.DataFrame, size: int) -> Iterator[list[dict]]:
     records = frame.to_dict("records")
     for start in range(0, len(records), size):
         yield [
-            {k: (None if pd.isna(v) else v) for k, v in row.items()}
+            {k: (None if _is_missing(v) else v) for k, v in row.items()}
             for row in records[start : start + size]
         ]
 
@@ -72,23 +100,44 @@ def node_query(label: str, key: str, properties: list[str]) -> str:
     ).rstrip()
 
 
+def _accumulate(prop: str) -> str:
+    """Cypher that appends to a list property instead of replacing it.
+
+    Only the ids not already recorded are appended, so re-running a document is
+    still idempotent, and the ids already there keep their position.
+    """
+    return (
+        f"    SET r.{prop} = coalesce(r.{prop}, []) + "
+        f"[d IN row.{prop} WHERE NOT d IN coalesce(r.{prop}, [])]"
+    )
+
+
 def edge_query(rel_type: str, start_label: str, end_label: str,
-               properties: list[str], merge_key: str | None) -> str:
+               properties: list[str], merge_keys: Sequence[str] = ()) -> str:
     """Cypher to upsert a batch of relationships of one type.
 
-    When ``merge_key`` is given the relationship is keyed on it, so several
-    parallel relationships (one per property/environment statistic) can coexist
-    between the same pair of nodes, as they did under the bulk importer.
+    When ``merge_keys`` are given the relationship is keyed on all of them, so
+    several parallel relationships can coexist between the same pair of nodes:
+    one per property/environment statistic, as under the bulk importer, and --
+    once ``document_key`` is among them -- one per document set that produced
+    that statistic.
+
+    A property in :data:`ACCUMULATING_PROPERTIES` is appended to rather than
+    replaced, because the same element is reached again by every document it
+    appears in.
     """
     start_key = _KEY_PROPERTY[start_label]
     end_key = _KEY_PROPERTY[end_label]
-    rel_pattern = (
-        f"[r:{rel_type} {{{merge_key}: row.{merge_key}}}]" if merge_key else f"[r:{rel_type}]"
-    )
+    keys = tuple(merge_keys)
+    if keys:
+        pattern_keys = ", ".join(f"{k}: row.{k}" for k in keys)
+        rel_pattern = f"[r:{rel_type} {{{pattern_keys}}}]"
+    else:
+        rel_pattern = f"[r:{rel_type}]"
     sets = "\n".join(
-        f"    SET r.{p} = row.{p}"
+        _accumulate(p) if p in ACCUMULATING_PROPERTIES else f"    SET r.{p} = row.{p}"
         for p in properties
-        if p not in {"start_id", "end_id", merge_key}
+        if p not in {"start_id", "end_id", *keys}
     )
     return (
         "UNWIND $rows AS row\n"
@@ -114,6 +163,21 @@ def create_constraints(driver: Driver, settings: Settings | None = None) -> None
             "CREATE INDEX mmp_rule_key IF NOT EXISTS "
             "FOR ()-[r:MMP_RULE_ENVIRONMENT]-() ON (r.rule_key)"
         ).consume()
+        # The composite index is what the MERGE now looks up: a statistic is
+        # identified by its rule and by the document set it was computed over.
+        session.run(
+            "CREATE INDEX mmp_rule_key_document IF NOT EXISTS "
+            "FOR ()-[r:MMP_RULE_ENVIRONMENT]-() "
+            f"ON (r.rule_key, r.{provenance.DOCUMENT_KEY})"
+        ).consume()
+        # A composite index cannot serve a lookup on its second component
+        # alone, and restricting an analysis to one document is exactly that
+        # lookup, so it gets an index of its own.
+        session.run(
+            "CREATE INDEX mmp_rule_document_key IF NOT EXISTS "
+            "FOR ()-[r:MMP_RULE_ENVIRONMENT]-() "
+            f"ON (r.{provenance.DOCUMENT_KEY})"
+        ).consume()
     _logger.info("Constraints and indexes are in place")
 
 
@@ -121,7 +185,7 @@ def load_frames(
     frames: dict[str, pd.DataFrame],
     settings: Settings | None = None,
     driver: Driver | None = None,
-    spec: tuple[dict, ...] = NODE_EDGE_SPEC,
+    spec: tuple[dict, ...] = GRAPH_SPEC,
 ) -> dict[str, int]:
     """Write every exported DataFrame into Neo4j. Returns rows written per element."""
     settings = settings or get_settings()
@@ -144,9 +208,12 @@ def load_frames(
                 query = node_query(label, item["key"], properties)
                 name = label
             else:
-                merge_key = "rule_key" if "rule_key" in properties else None
+                # Taken from the frame's own columns: a frame with no document
+                # provenance is keyed exactly as it was before provenance
+                # existed, so an older export still loads unchanged.
+                merge_keys = [k for k in MERGE_KEY_PROPERTIES if k in properties]
                 query = edge_query(
-                    item["type"], item["start"], item["end"], properties, merge_key
+                    item["type"], item["start"], item["end"], properties, merge_keys
                 )
                 name = item["type"]
 
@@ -179,7 +246,8 @@ def graph_summary(driver: Driver, settings: Settings | None = None) -> dict[str,
             out[label] = session.run(
                 f"MATCH (n:{label}) RETURN count(n) AS c"
             ).single()["c"]
-        for rel in ("IS_MMP_OF", "IS_FRAGMENT_OF", "IS_IN_ENVIRONMENT", "MMP_RULE_ENVIRONMENT"):
+        for rel in ("IS_MMP_OF", "IS_FRAGMENT_OF", "IS_IN_ENVIRONMENT",
+                    "MMP_RULE_ENVIRONMENT", "MEASURED_IN", "DERIVED_FROM"):
             out[rel] = session.run(
                 f"MATCH ()-[r:{rel}]->() RETURN count(r) AS c"
             ).single()["c"]

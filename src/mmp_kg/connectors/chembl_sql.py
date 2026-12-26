@@ -41,11 +41,16 @@ QUERIES: dict[str, str] = {
           AND a.assay_type IN :assay_types
     """,
     # Every measured compound for a set of assays, with its structure.
+    #
+    # ``doc_id`` rides along so that each measurement knows which document it
+    # came from. An assay belongs to exactly one document, so this is a plain
+    # column rather than a join: see ``canonical_document_ids`` for turning it
+    # into the canonical CHEMBL id the graph records.
     "assay_compounds_for_assay_ids": f"""
         SELECT cs.molregno, cs.canonical_smiles, act.standard_relation,
                act.standard_value, act.standard_units, act.standard_type,
-               a.assay_id, a.description, a.assay_organism, a.assay_strain,
-               a.assay_cell_type, a.assay_type,
+               a.assay_id, a.doc_id, a.description, a.assay_organism,
+               a.assay_strain, a.assay_cell_type, a.assay_type,
                {_ASSAY_CONCAT}
         FROM activities act
         JOIN compound_structures cs ON act.molregno = cs.molregno

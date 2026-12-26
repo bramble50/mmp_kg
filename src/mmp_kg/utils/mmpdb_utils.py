@@ -26,7 +26,7 @@ import pandas as pd
 
 from mmp_kg.connectors import get_dbase
 from mmp_kg.settings import Settings, get_settings
-from mmp_kg.utils import property_scaling
+from mmp_kg.utils import property_scaling, provenance
 from mmp_kg.utils.other_utils import run_and_log_process
 
 _logger = logging.getLogger(__name__)
@@ -56,6 +56,26 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     {"kind": "edges", "type": "MMP_RULE_ENVIRONMENT", "query": "get_fragment_fragment_edges",
      "start": "Fragment", "end": "Fragment"},
 )
+
+# Graph elements that record which ChEMBL document(s) an element came from.
+# They are not exported from mmpdb -- mmpdb knows nothing about ChEMBL
+# documents -- but derived from the run's own assay data and attached to the
+# export by mmp_kg.utils.provenance, so they are kept in a spec of their own
+# and only the loader sees both.
+DOCUMENT_SPEC: tuple[dict, ...] = (
+    {"kind": "nodes", "label": provenance.DOCUMENT_LABEL,
+     "query": "get_document_nodes", "key": provenance.DOCUMENT_KEY_PROPERTY},
+    {"kind": "edges", "type": "MEASURED_IN", "query": "get_compound_document_edges",
+     "start": "Compound", "end": provenance.DOCUMENT_LABEL},
+    {"kind": "edges", "type": "DERIVED_FROM", "query": "get_fragment_document_edges",
+     "start": "Fragment", "end": provenance.DOCUMENT_LABEL},
+    {"kind": "edges", "type": "DERIVED_FROM", "query": "get_environment_document_edges",
+     "start": "Environment", "end": provenance.DOCUMENT_LABEL},
+)
+
+#: Every element the loader writes, being what mmpdb exports followed by the
+#: document provenance attached to it.
+GRAPH_SPEC: tuple[dict, ...] = NODE_EDGE_SPEC + DOCUMENT_SPEC
 
 
 def _require_mmpdb() -> list[str]:
@@ -346,7 +366,10 @@ def planned_output_paths(
         "the mmpdb database": Path(mmpdb_file) if mmpdb_file else temp_dir / MMPDB_FILENAME,
     }
     if write_csv:
-        for item in spec or NODE_EDGE_SPEC:
+        # GRAPH_SPEC, not NODE_EDGE_SPEC: the document provenance elements are
+        # written as CSVs too, so their paths must be validated up front like
+        # any other output.
+        for item in spec or GRAPH_SPEC:
             planned[f"the {item['query']} CSV"] = temp_dir / f"{item['query']}.csv"
     return planned
 
@@ -718,11 +741,17 @@ def export_graph_elements(
     settings: Settings | None = None,
     spec: tuple[dict, ...] = NODE_EDGE_SPEC,
     write_csv: bool = False,
+    documents: provenance.BuildDocuments | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Run every export query against the mmpdb database.
 
     Returns a mapping of query name -> DataFrame. CSVs are written only when
     ``write_csv`` is set; the Neo4j loader consumes the DataFrames directly.
+
+    ``documents`` carries the run's ChEMBL document provenance. It is attached
+    before the CSVs are written, so the CSVs and the Neo4j load hold the same
+    elements. Left out, the export is exactly what mmpdb holds and carries no
+    provenance.
     """
     settings = settings or get_settings()
     mmpdb = get_dbase("mmpdb", db_path=mmpdb_file)
@@ -737,7 +766,12 @@ def export_graph_elements(
         # instead of matching suffixes in Cypher.
         df = property_scaling.annotate_property_scale(df)
         frames[query] = df
-        if write_csv:
+
+    if documents is not None:
+        provenance.attach(frames, documents)
+
+    if write_csv:
+        for query, df in frames.items():
             # The database being read is passed as a protected input: by now
             # it exists, so filesystem identity catches a CSV path that names
             # it under another spelling, which an up-front check cannot do
