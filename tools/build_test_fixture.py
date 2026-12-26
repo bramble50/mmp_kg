@@ -54,6 +54,7 @@ _TRANSIENT = (
     ConnectionError,
     TimeoutError,
     json.JSONDecodeError,           # a truncated body that still parsed as text
+    UnicodeDecodeError,             # a body cut off inside a multibyte character
 )
 
 #: HTTP statuses worth retrying. Anything else -- a 404 for a document that
@@ -154,12 +155,14 @@ def fetch_all(
 ) -> list[dict]:
     """Page through a ChEMBL list endpoint, or fail saying what is missing.
 
-    Two things this does not do. It does not stop early on a short page: the
+    Three things this does not do. It does not stop early on a short page: the
     previous version returned whatever it had when a page came back empty,
     which silently produced a fixture smaller than the dataset and a test
-    suite that passed against it. And it does not trust offset paging to be
-    free of overlap -- rows are de-duplicated on ``id_field`` where the
-    endpoint has one -- so a row served twice cannot inflate the fixture.
+    suite that passed against it. It does not trust offset paging to be free
+    of overlap -- rows are de-duplicated on ``id_field`` where the endpoint
+    has one -- so a row served twice cannot inflate the fixture. And it does
+    not accept a dataset that changes under it: the total reported by the
+    first page has to hold for every later one.
     """
     offset = 0
     out: list[dict] = []
@@ -169,11 +172,25 @@ def fetch_all(
     while True:
         page = fetch(path, retries=retries, limit=page_size, offset=offset, **params)
         rows = page[key]
-        total = page["page_meta"]["total_count"]
+        reported = page["page_meta"]["total_count"]
+        if total is None:
+            total = reported
+        elif reported != total:
+            # A ChEMBL release or a reindex part-way through the fetch. The
+            # rows already collected and the rows still to come are from
+            # different datasets, so start again rather than mix them.
+            raise RuntimeError(
+                f"{path} reported {total} rows to begin with and {reported} at "
+                f"offset {offset}; the dataset changed while it was being "
+                f"fetched. Run the build again."
+            )
 
         for row in rows:
-            if id_field is not None:
-                identity = row.get(id_field)
+            # Only a present identifier can tell two rows apart. Rows without
+            # one are all kept: de-duplicating them on a shared ``None`` would
+            # throw away every row after the first.
+            identity = row.get(id_field) if id_field is not None else None
+            if identity is not None:
                 if identity in seen:
                     continue
                 seen.add(identity)
@@ -182,6 +199,8 @@ def fetch_all(
         offset += len(rows)
         print(f"  {path}: {len(out)}/{total}", file=sys.stderr)
 
+        if offset >= total:
+            break
         if not rows:
             # The endpoint has stopped returning rows before reaching the
             # count it reported. Retrying the page is pointless -- fetch()
@@ -191,8 +210,6 @@ def fetch_all(
                 f"{total} in total; the fixture would be incomplete "
                 f"({len(out)} rows collected)."
             )
-        if offset >= total:
-            break
 
     if len(out) < total:
         raise RuntimeError(
@@ -341,7 +358,15 @@ def _populate(
     # whatever order the API paged it in, and two fixtures cannot give the same
     # key to different measurements. Fall back to numbering only if the payload
     # has no activity_id at all -- never a mixture, which could collide.
-    have_ids = all(a.get("activity_id") is not None for a in acts)
+    with_ids = sum(a.get("activity_id") is not None for a in acts)
+    have_ids = with_ids == len(acts)
+    if acts and 0 < with_ids < len(acts):
+        raise RuntimeError(
+            f"{with_ids} of {len(acts)} activities carry an activity_id. "
+            f"Numbering the rows would replace the real identifiers on the "
+            f"rest, and keeping both would risk a collision, so neither is "
+            f"safe; the payload is not what this builder expects."
+        )
     if not have_ids:
         print("  note: no activity_id in the payload; numbering rows instead",
               file=sys.stderr)

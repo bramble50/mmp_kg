@@ -66,9 +66,9 @@ Test fixture builder
 --------------------
 
 - ``tools/build_test_fixture.py`` retries each request. A page cut short in
-  transit (``IncompleteRead``), a dropped connection, or one of the HTTP 500
-  bursts the EBI API produces is now retried with backoff instead of failing
-  the build. This is what had been breaking CI: the ``fixture`` job failed on
+  transit (``IncompleteRead``, or a body ending inside a multibyte character),
+  a dropped connection, or one of the HTTP 500 bursts the EBI API produces is
+  now retried with backoff instead of failing the build. This is what had been breaking CI: the ``fixture`` job failed on
   every attempt, and because the test matrix depends on it, the whole suite was
   skipped rather than run.
 - Pages are 200 rows rather than 1000. The large responses were routinely
@@ -78,10 +78,17 @@ Test fixture builder
 - Paging no longer stops early on a short page. It previously returned whatever
   it had, which produced a fixture smaller than the dataset and a test suite
   that passed against it; it now reports how many rows are missing and fails.
-- Rows served twice by overlapping paging are no longer counted twice.
+  A result that is genuinely empty is still accepted as complete.
+- Rows served twice by overlapping paging are no longer counted twice. Rows
+  that carry no identifier at all are kept, since they cannot be told apart.
+- A total that changes between pages is refused rather than overwritten: a
+  release part-way through a fetch would otherwise mix two datasets.
 - Activities keep ChEMBL's own ``activity_id`` rather than being numbered from
   one, so a measurement carries the same key whatever order the API paged it
-  in, matching how ``molregno`` and ``assay_id`` are already handled.
+  in, matching how ``molregno`` and ``assay_id`` are already handled. A payload
+  with no identifiers at all is numbered as before; one where only some rows
+  carry an identifier is refused, because numbering would replace the real
+  ones.
 - The database is built in a temporary file and moved into place only once it
   is complete, so a failure part-way through cannot leave a partial fixture
   where the tests, or a CI cache, would take it for a good one.

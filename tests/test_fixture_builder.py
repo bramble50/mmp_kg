@@ -275,3 +275,126 @@ def test_page_size_and_retries_are_validated(builder, monkeypatch, tmp_path):
         )
         with pytest.raises(SystemExit):
             builder.main()
+
+
+# ------------------------------------------------- review follow-ups (PR #4)
+def test_rows_without_an_identifier_are_all_kept(builder, monkeypatch):
+    """De-duplicating on a shared ``None`` would keep only the first row."""
+    def fake_fetch(path, retries=6, **params):
+        return _page([{"molecule_chembl_id": "CHEMBL1"},
+                      {"molecule_chembl_id": "CHEMBL2"},
+                      {"molecule_chembl_id": "CHEMBL3"}], 3)
+
+    monkeypatch.setattr(builder, "fetch", fake_fetch)
+    rows = builder.fetch_all("activity.json", "activities", page_size=3,
+                             id_field="activity_id")
+    assert [row["molecule_chembl_id"] for row in rows] == [
+        "CHEMBL1", "CHEMBL2", "CHEMBL3"
+    ]
+
+
+def test_a_payload_with_no_identifiers_is_numbered_instead(
+    builder, monkeypatch, tmp_path
+):
+    """The fallback in _populate has to stay reachable."""
+    activities = [
+        _activity(1, "CHEMBL1", 10.0) | {"activity_id": None},
+        _activity(2, "CHEMBL2", 20.0) | {"activity_id": None},
+    ]
+    _fake_api(monkeypatch, builder, activities=activities)
+    output = tmp_path / "fixture.db"
+    monkeypatch.setattr(
+        "sys.argv", ["build_test_fixture.py", "-o", str(output), "--document", "CHEMBL999"]
+    )
+    assert builder.main() == 0
+
+    con = sqlite3.connect(output)
+    assert sorted(r[0] for r in con.execute("SELECT activity_id FROM activities")) == [1, 2]
+    con.close()
+
+
+def test_a_payload_where_only_some_rows_have_identifiers_is_refused(
+    builder, monkeypatch, tmp_path
+):
+    """Numbering would overwrite the real ids; keeping both could collide."""
+    activities = [
+        _activity(14758721, "CHEMBL1", 10.0),
+        _activity(2, "CHEMBL2", 20.0) | {"activity_id": None},
+    ]
+    _fake_api(monkeypatch, builder, activities=activities)
+    output = tmp_path / "fixture.db"
+    monkeypatch.setattr(
+        "sys.argv", ["build_test_fixture.py", "-o", str(output), "--document", "CHEMBL999"]
+    )
+    with pytest.raises(RuntimeError, match="carry an activity_id"):
+        builder.main()
+    assert not output.exists()
+
+
+def test_a_total_that_changes_between_pages_is_refused(builder, monkeypatch):
+    """A release part-way through would otherwise mix two datasets."""
+    pages = [
+        _page([{"activity_id": 1}, {"activity_id": 2}], 4),
+        _page([{"activity_id": 3}], 3),
+    ]
+    calls = []
+
+    def fake_fetch(path, retries=6, **params):
+        calls.append(params["offset"])
+        return pages[len(calls) - 1]
+
+    monkeypatch.setattr(builder, "fetch", fake_fetch)
+    with pytest.raises(RuntimeError, match="the dataset changed while it was being"):
+        builder.fetch_all("activity.json", "activities", page_size=2,
+                          id_field="activity_id")
+
+
+def test_a_body_cut_inside_a_character_is_retried(builder, monkeypatch):
+    """read() can return bytes ending half-way through a multibyte character."""
+    # ensure_ascii=False so the micro sign stays a real two-byte character,
+    # as it is in the API's own responses.
+    payload = json.dumps({"page_meta": {"total_count": 0},
+                          "activities": [{"assay_description": "Caco-2 Papp µm/s"}]},
+                         ensure_ascii=False)
+    whole = payload.encode("utf-8")
+    truncated = whole[:whole.index("µ".encode()) + 1]      # splits the 'µ'
+    bodies = [truncated, whole]
+
+    class Response:
+        def read(self):
+            return bodies.pop(0)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    monkeypatch.setattr(builder.urllib.request, "urlopen", lambda *a, **k: Response())
+    assert builder.fetch("activity.json")["activities"][0]["assay_description"] == (
+        "Caco-2 Papp µm/s"
+    )
+    assert not bodies, "the truncated body should have been retried"
+
+
+def test_an_empty_result_is_not_an_incomplete_one(builder, monkeypatch):
+    """A document with no activities is a complete answer of zero rows."""
+    monkeypatch.setattr(
+        builder, "fetch",
+        lambda path, retries=6, **params: _page([], 0),
+    )
+    assert builder.fetch_all("activity.json", "activities", page_size=200) == []
+
+
+def test_an_empty_page_with_rows_outstanding_still_fails(builder, monkeypatch):
+    """The guard that matters must survive the empty-result fix."""
+    pages = [_page([{"activity_id": 1}], 500), _page([], 500)]
+    calls = []
+
+    def fake_fetch(path, retries=6, **params):
+        calls.append(params["offset"])
+        return pages[len(calls) - 1]
+
+    monkeypatch.setattr(builder, "fetch", fake_fetch)
+    with pytest.raises(RuntimeError, match="would be incomplete"):
+        builder.fetch_all("activity.json", "activities", page_size=1)
