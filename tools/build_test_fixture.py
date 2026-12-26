@@ -16,14 +16,49 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
+import os
 import sqlite3
 import sys
+import tempfile
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 API = "https://www.ebi.ac.uk/chembl/api/data"
+
+#: Rows per request. The API accepts up to 1000, but a page that large is
+#: routinely truncated in transit -- ``IncompleteRead`` part-way through a
+#: ~1.3 MB response is what has been failing CI -- so the default is small
+#: enough to arrive intact and is retried if it does not.
+DEFAULT_PAGE_SIZE = 200
+
+#: Attempts per request. The EBI API returns bursts of HTTP 500 (an HTML error
+#: page, not JSON) lasting tens of seconds, so the budget has to outlast one:
+#: six attempts wait 2, 4, 8, 16 and 32 seconds, a little over a minute in all.
+DEFAULT_RETRIES = 6
+
+#: A plain client name, so the EBI can see what the traffic is. No contact
+#: details: this runs in CI, and the repository is public.
+USER_AGENT = "mmp_kg-fixture-builder"
+
+#: Failures that are worth retrying: the connection died, the response was cut
+#: short, or the server asked us to come back later.
+_TRANSIENT = (
+    urllib.error.URLError,          # includes socket errors and DNS failures
+    http.client.IncompleteRead,     # the response body was cut short
+    http.client.RemoteDisconnected,
+    ConnectionError,
+    TimeoutError,
+    json.JSONDecodeError,           # a truncated body that still parsed as text
+)
+
+#: HTTP statuses worth retrying. Anything else -- a 404 for a document that
+#: does not exist, say -- is a real answer and retrying it only wastes time.
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 # Only the columns mmp_kg reads, plus primary/foreign keys needed to join them.
 DDL = """
@@ -76,24 +111,95 @@ CREATE INDEX idx_assays_doc ON assays(doc_id);
 """
 
 
-def fetch(path: str, **params) -> dict:
+def fetch(path: str, retries: int = DEFAULT_RETRIES, **params) -> dict:
+    """GET one page, retrying a transfer that fails in transit.
+
+    The body is read in full before it is parsed, so that a response cut
+    short raises here, where it can be retried, rather than surfacing as a
+    half-built fixture.
+    """
     url = f"{API}/{path}?{urllib.parse.urlencode(params)}"
-    with urllib.request.urlopen(url, timeout=120) as resp:
-        return json.load(resp)
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=120) as resp:
+                body = resp.read()
+            return json.loads(body.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRY_STATUSES or attempt == retries:
+                raise
+            reason = f"HTTP {exc.code}"
+        except _TRANSIENT as exc:
+            if attempt == retries:
+                raise
+            reason = f"{type(exc).__name__}: {exc}"
+        pause = min(2 ** attempt, 60)
+        print(
+            f"    {path} offset={params.get('offset', 0)}: {reason}; "
+            f"retrying in {pause}s ({attempt}/{retries - 1})",
+            file=sys.stderr,
+        )
+        time.sleep(pause)
+    raise AssertionError("unreachable")        # pragma: no cover
 
 
-def fetch_all(path: str, key: str, **params):
-    """Page through a ChEMBL list endpoint."""
-    offset, out = 0, []
+def fetch_all(
+    path: str,
+    key: str,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    retries: int = DEFAULT_RETRIES,
+    id_field: str | None = None,
+    **params,
+) -> list[dict]:
+    """Page through a ChEMBL list endpoint, or fail saying what is missing.
+
+    Two things this does not do. It does not stop early on a short page: the
+    previous version returned whatever it had when a page came back empty,
+    which silently produced a fixture smaller than the dataset and a test
+    suite that passed against it. And it does not trust offset paging to be
+    free of overlap -- rows are de-duplicated on ``id_field`` where the
+    endpoint has one -- so a row served twice cannot inflate the fixture.
+    """
+    offset = 0
+    out: list[dict] = []
+    seen: set = set()
+    total: int | None = None
+
     while True:
-        page = fetch(path, limit=1000, offset=offset, **params)
+        page = fetch(path, retries=retries, limit=page_size, offset=offset, **params)
         rows = page[key]
-        out.extend(rows)
         total = page["page_meta"]["total_count"]
+
+        for row in rows:
+            if id_field is not None:
+                identity = row.get(id_field)
+                if identity in seen:
+                    continue
+                seen.add(identity)
+            out.append(row)
+
         offset += len(rows)
         print(f"  {path}: {len(out)}/{total}", file=sys.stderr)
-        if not rows or offset >= total:
-            return out
+
+        if not rows:
+            # The endpoint has stopped returning rows before reaching the
+            # count it reported. Retrying the page is pointless -- fetch()
+            # has already done that -- so say what is missing and stop.
+            raise RuntimeError(
+                f"{path} returned no rows at offset {offset} but reported "
+                f"{total} in total; the fixture would be incomplete "
+                f"({len(out)} rows collected)."
+            )
+        if offset >= total:
+            break
+
+    if len(out) < total:
+        raise RuntimeError(
+            f"{path} yielded {len(out)} distinct rows but reported {total}; "
+            f"refusing to write a partial fixture."
+        )
+    return out
 
 
 def chembl_pk(chembl_id: str) -> int:
@@ -118,12 +224,25 @@ def main() -> int:
     ap.add_argument("-o", "--output", type=Path, required=True)
     ap.add_argument("--doc-id", type=int, default=1,
                     help="Synthetic numeric doc_id to assign in the fixture")
+    ap.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE,
+                    help=f"Rows per request (default: {DEFAULT_PAGE_SIZE}). The API allows "
+                         f"up to 1000, but large pages are routinely truncated in transit.")
+    ap.add_argument("--retries", type=int, default=DEFAULT_RETRIES,
+                    help=f"Attempts per request before giving up (default: {DEFAULT_RETRIES})")
     args = ap.parse_args()
 
+    if args.page_size < 1 or args.page_size > 1000:
+        ap.error("--page-size must be between 1 and 1000")
+    if args.retries < 1:
+        ap.error("--retries must be at least 1")
+
+    paging = {"page_size": args.page_size, "retries": args.retries}
     print(f"Fetching document {args.document} ...", file=sys.stderr)
-    doc = fetch(f"document/{args.document}.json")
-    assays = fetch_all("assay.json", "assays", document_chembl_id=args.document)
-    acts = fetch_all("activity.json", "activities", document_chembl_id=args.document)
+    doc = fetch(f"document/{args.document}.json", retries=args.retries)
+    assays = fetch_all("assay.json", "assays", id_field="assay_chembl_id",
+                       document_chembl_id=args.document, **paging)
+    acts = fetch_all("activity.json", "activities", id_field="activity_id",
+                     document_chembl_id=args.document, **paging)
 
     # ChEMBL's REST API exposes CHEMBL ids, not the dump's internal integer keys.
     # Assign stable synthetic integers so the fixture mirrors the dump's shape.
@@ -131,10 +250,59 @@ def main() -> int:
     mols = sorted({a["molecule_chembl_id"] for a in acts if a.get("molecule_chembl_id")})
     mol_pk = {m: chembl_pk(m) for m in mols}
 
+    # Build into a temporary file beside the destination and move it into place
+    # at the end, so that a failure part-way through cannot leave a partial
+    # database where the tests -- or a CI cache -- would take it for a good one.
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    if args.output.exists():
-        args.output.unlink()
-    con = sqlite3.connect(args.output)
+    handle, temp_name = tempfile.mkstemp(
+        dir=args.output.parent, prefix=f".{args.output.name}.", suffix=".partial"
+    )
+    os.close(handle)
+    temp_path = Path(temp_name)
+    try:
+        return _write_fixture(temp_path, args, doc, assays, acts, assay_pk, mol_pk)
+    finally:
+        for leftover in args.output.parent.glob(f"{temp_path.name}*"):
+            leftover.unlink(missing_ok=True)
+
+
+def _write_fixture(
+    temp_path: Path,
+    args: argparse.Namespace,
+    doc: dict,
+    assays: list[dict],
+    acts: list[dict],
+    assay_pk: dict[str, int],
+    mol_pk: dict[str, int],
+) -> int:
+    """Write the fetched rows to ``temp_path`` and move it to ``args.output``."""
+    con = sqlite3.connect(temp_path)
+    try:
+        assays_a, compounds, measurements = _populate(
+            con, args, doc, assays, acts, assay_pk, mol_pk
+        )
+    finally:
+        # Closing discards the rollback journal, which would otherwise be left
+        # beside a half-written database if the build fails here.
+        con.close()
+
+    os.replace(temp_path, args.output)
+    print(f"\nWrote {args.output}", file=sys.stderr)
+    print(f"  docs={1} assays={len(assays)} (assay_type='A': {assays_a})"
+          f" compounds={compounds} activities={measurements}", file=sys.stderr)
+    return 0
+
+
+def _populate(
+    con: sqlite3.Connection,
+    args: argparse.Namespace,
+    doc: dict,
+    assays: list[dict],
+    acts: list[dict],
+    assay_pk: dict[str, int],
+    mol_pk: dict[str, int],
+) -> tuple[int, int, int]:
+    """Fill an open connection, and report what went in."""
     con.executescript(DDL)
 
     con.execute(
@@ -169,14 +337,23 @@ def main() -> int:
         [(mol_pk[m], m) for m in smiles],
     )
 
+    # Prefer ChEMBL's own activity_id, so that a row carries the same key
+    # whatever order the API paged it in, and two fixtures cannot give the same
+    # key to different measurements. Fall back to numbering only if the payload
+    # has no activity_id at all -- never a mixture, which could collide.
+    have_ids = all(a.get("activity_id") is not None for a in acts)
+    if not have_ids:
+        print("  note: no activity_id in the payload; numbering rows instead",
+              file=sys.stderr)
     rows = []
-    for i, a in enumerate(acts, start=1):   # activity_id is local to the fixture
+    for i, a in enumerate(acts, start=1):
         mid = a.get("molecule_chembl_id")
         if mid not in smiles or a["assay_chembl_id"] not in assay_pk:
             continue
         val = a.get("standard_value")
         rows.append((
-            i, assay_pk[a["assay_chembl_id"]], args.doc_id, mol_pk[mid],
+            int(a["activity_id"]) if have_ids else i,
+            assay_pk[a["assay_chembl_id"]], args.doc_id, mol_pk[mid],
             a.get("standard_relation"), float(val) if val is not None else None,
             a.get("standard_units"), a.get("standard_type"),
             a.get("standard_flag"),
@@ -190,11 +367,7 @@ def main() -> int:
     con.commit()
 
     n_a = con.execute("SELECT COUNT(*) FROM assays WHERE assay_type='A'").fetchone()[0]
-    print(f"\nWrote {args.output}", file=sys.stderr)
-    print(f"  docs={1} assays={len(assays)} (assay_type='A': {n_a})"
-          f" compounds={len(smiles)} activities={len(rows)}", file=sys.stderr)
-    con.close()
-    return 0
+    return n_a, len(smiles), len(rows)
 
 
 if __name__ == "__main__":
