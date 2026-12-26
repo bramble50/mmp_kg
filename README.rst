@@ -267,6 +267,12 @@ of, and an ``Environment``'s from the fragments in it, so a fragment seen only
 in one document's compounds is attributed to that document alone. A rule
 statistic belongs to the build's whole document set, for the reason above.
 
+A relationship is attributed from its *start* element: ``IS_FRAGMENT_OF``
+carries the compound's documents and ``IS_IN_ENVIRONMENT`` the fragment's, so
+a fragment shared between two documents does not lend the second one to a
+single-document compound's edge. ``IS_MMP_OF`` is the exception and carries the
+union, both of its endpoints being measured compounds.
+
 Property scales
 ===============
 
