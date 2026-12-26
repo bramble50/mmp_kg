@@ -26,12 +26,16 @@ import pandas as pd
 
 from mmp_kg.connectors import get_dbase
 from mmp_kg.settings import Settings, get_settings
+from mmp_kg.utils import property_scaling
 from mmp_kg.utils.other_utils import run_and_log_process
 
 _logger = logging.getLogger(__name__)
 
 SMILES_FILENAME = "smiles.smi"
 PROPERTIES_FILENAME = "properties.tsv"
+#: Where :func:`write_scaling_report` records the transform and the centre and
+#: spread used for each property column, beside the properties file.
+SCALING_FILENAME = "property_scaling.json"
 FRAGDB_FILENAME = "fragments.fragdb"
 MMPDB_FILENAME = "mmp.mmpdb"
 
@@ -78,10 +82,11 @@ def _require_mmpdb() -> list[str]:
     )
 
 
-def sanitise_property_name(name: str) -> str:
-    """Make an assay label safe to use as a property column and graph value."""
-    cleaned = re.sub(r"\s+", "_", str(name).strip())
-    return re.sub(r"[^A-Za-z0-9_.+-]", "", cleaned)
+#: Make an assay label safe to use as a property column and graph value.
+#: Defined in :mod:`mmp_kg.utils.property_scaling`, which also has to apply it
+#: to the keys of a transform override, and re-exported here because this is
+#: where the properties file is written.
+sanitise_property_name = property_scaling.sanitise_property_name
 
 
 def write_smiles_file(assay_data: pd.DataFrame, settings: Settings | None = None) -> Path:
@@ -168,6 +173,13 @@ def drop_censored_measurements(
 def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = None) -> Path:
     """Pivot one column per assay into an mmpdb properties file.
 
+    Each assay is written on every scale in ``settings.property_scales``, as
+    separate columns that mmpdb indexes as separate properties: the raw ChEMBL
+    value, the value on the scale the quantity belongs on, and that scale
+    standardised so effect sizes are comparable between properties. See
+    :mod:`mmp_kg.utils.property_scaling` for why the statistics cannot be
+    rescaled after indexing.
+
     Missing measurements are written as ``*``, which mmpdb reads as "no value".
     Censored measurements are excluded; see :func:`drop_censored_measurements`.
     """
@@ -185,19 +197,48 @@ def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = 
             "nothing to index."
         )
 
+    transforms = property_scaling.resolve_transforms(frame, settings.property_transforms)
     pivot = frame.pivot_table(
         index="molregno",
         columns="assay_concat",
         values="standard_value",
         aggfunc="mean",          # several measurements of one compound -> mean
     )
-    pivot = pivot.reset_index().rename(columns={"molregno": "ID"})
+    scaled, report = property_scaling.scaled_columns(
+        pivot, transforms, settings.property_scales
+    )
+    scaled = scaled.reset_index().rename(columns={"molregno": "ID"})
+
     # Format as text so NaN can become mmpdb's '*' sentinel.
-    body = pivot.astype(object).where(pivot.notna(), "*")
+    body = scaled.astype(object).where(scaled.notna(), "*")
     atomic_write(out, lambda target: body.to_csv(target, sep="\t", index=False))
+    write_scaling_report(report, settings)
     _logger.info(
-        "Wrote properties for %d compounds across %d assays to %s",
-        len(pivot), len(pivot.columns) - 1, out,
+        "Wrote properties for %d compounds across %d assays (%d columns, scales: %s) to %s",
+        len(scaled), len(pivot.columns), len(scaled.columns) - 1,
+        ",".join(settings.property_scales), out,
+    )
+    for column, entry in sorted(report.items()):
+        if entry["scale"] == "log":
+            _logger.info("  %s: %s of %s", column, entry["transform"], entry["property"])
+    return out
+
+
+def write_scaling_report(report: dict[str, dict], settings: Settings | None = None) -> Path:
+    """Record how each property column was scaled, beside the properties file.
+
+    The ``z`` columns are standardised over every compound in the build, so a
+    model trained on them has seen the test split's mean and spread. Writing
+    the parameters out is what makes a train-only refit possible.
+    """
+    settings = settings or get_settings()
+    out = guard_output_path(settings.ensure_temp_dir() / SCALING_FILENAME, settings)
+    payload = property_scaling.scaling_report(report)
+    atomic_write(
+        out,
+        lambda target: Path(target).write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        ),
     )
     return out
 
@@ -300,6 +341,7 @@ def planned_output_paths(
     planned = {
         "the SMILES file": temp_dir / SMILES_FILENAME,
         "the properties file": temp_dir / PROPERTIES_FILENAME,
+        "the property scaling report": temp_dir / SCALING_FILENAME,
         "the fragment database": temp_dir / FRAGDB_FILENAME,
         "the mmpdb database": Path(mmpdb_file) if mmpdb_file else temp_dir / MMPDB_FILENAME,
     }
@@ -368,10 +410,19 @@ def guard_output_path(output: Path, settings: Settings | None = None,
     return write_path(output)
 
 
-#: Bumped when the meaning of a recorded field changes, so that a database
+#: Bumped when the meaning of a recorded field changes, or when the same
+#: recorded inputs start producing different properties, so that a database
 #: built by an older version is treated as unverifiable rather than compared
 #: against fields that meant something different.
-PROVENANCE_VERSION = 3
+#:
+#: 5 is the scaling fixes: a concentration or rate column holding a
+#: non-positive value is now put on a log scale with that value dropped, where
+#: version 4 left the whole column unscaled and standardised the raw numbers,
+#: and a column that is constant to within floating-point error no longer
+#: yields a ``z`` column at all. The recorded inputs do not change, so without
+#: the bump ``--skip-mmpdb`` would reuse a version 4 database whose statistics
+#: are not the ones this version would produce.
+PROVENANCE_VERSION = 5
 
 
 #: Columns of the selected assay rows that determine what a build contains.
@@ -438,6 +489,16 @@ def provenance_record(
         "documents": sorted(str(d) for d in document_ids),
         "assay_types": sorted(settings.assay_types),
         "require_exact_relation": bool(settings.require_exact_relation),
+        # The scales decide which properties the database holds at all, so a
+        # database built with fewer of them is not a substitute for one built
+        # with more. The transform overrides decide what those columns mean.
+        "property_scales": sorted(settings.property_scales),
+        # Keyed as a build applies them, so that two spellings of the same
+        # override -- the assay label as ChEMBL reads it, or already
+        # sanitised -- describe the same database.
+        "property_transforms": property_scaling.normalised_transform_overrides(
+            settings.property_transforms
+        ),
         "data": data_digest(assay_data),
     }
 
@@ -463,9 +524,19 @@ def build_title(
     mmpdb stores the title inside the database, so provenance travels with the
     file. The digest comes first so that it survives truncation; the readable
     fields that follow are for humans and may be cut.
+
+    The version is written as a ``version=`` field as well as in the opening
+    words, because only ``key=value`` tokens survive :func:`parse_title`: a
+    database built by an older version fails the digest check whatever the
+    title says, but without the field the reuse check cannot say that the
+    version is why.
     """
     record = provenance_record(document_ids or [], settings, assay_data)
-    parts = [f"mmp_kg v{PROVENANCE_VERSION}", f"digest={provenance_digest(record)}"]
+    parts = [
+        f"mmp_kg v{PROVENANCE_VERSION}",
+        f"digest={provenance_digest(record)}",
+        f"version={PROVENANCE_VERSION}",
+    ]
     if record["documents"]:
         parts.append("docs=" + ",".join(record["documents"]))
     parts.append("assay_types=" + ",".join(record["assay_types"]))
@@ -661,6 +732,10 @@ def export_graph_elements(
         query = item["query"]
         _logger.info("Exporting %s ...", query)
         df = mmpdb.make_query(query)
+        # Statistics carry the written property name, which encodes the scale;
+        # splitting it here means the graph can be filtered on ``scale``
+        # instead of matching suffixes in Cypher.
+        df = property_scaling.annotate_property_scale(df)
         frames[query] = df
         if write_csv:
             # The database being read is passed as a protected input: by now

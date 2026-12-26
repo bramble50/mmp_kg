@@ -74,10 +74,21 @@ def check_reuse_provenance(
     if recorded.get("digest") == expected:
         return
 
+    recorded_version = recorded.get("version")
     if "digest" not in recorded:
         detail = (
             "it records no provenance digest, so it cannot be verified "
             "(built by an older version of mmp_kg, or not by mmp_kg at all)"
+        )
+    elif recorded_version != str(mmpdb_utils.PROVENANCE_VERSION):
+        # Say so plainly: the inputs can match field for field while the
+        # properties this version would build from them differ, and hunting a
+        # change in the source data that is not there wastes the user's time.
+        detail = (
+            f"it was built by mmp_kg provenance version "
+            f"{recorded_version or '(absent)'}, not "
+            f"{mmpdb_utils.PROVENANCE_VERSION}, which builds different "
+            f"properties from the same inputs"
         )
     else:
         # Report the differing fields where the title still carries them; the
@@ -206,6 +217,15 @@ def build_graph(
     help="ChEMBL assay_type codes to include; default A (ADME) and P (physchem).",
 )
 @click.option(
+    "--property-scale", "property_scales", multiple=True,
+    type=click.Choice(["raw", "log", "z"]),
+    help=(
+        "Scales to write for each assay; repeatable. Default: all three. "
+        "'raw' is the ChEMBL value, 'log' the scale the quantity belongs on, "
+        "'z' that scale standardised for comparison between properties."
+    ),
+)
+@click.option(
     "--force-reuse", is_flag=True,
     help="With --skip-mmpdb, reuse the file even if its provenance does not match.",
 )
@@ -213,7 +233,7 @@ def build_graph(
 @click.option("--no-load", is_flag=True, help="Build and export, but do not write to Neo4j.")
 @click.option("-v", "--verbose", count=True, help="-v for INFO, -vv for DEBUG.")
 def cli(doc_ids, mmpdb_file, skip_mmpdb, chembl_db, temp_dir, assay_types,
-        force_reuse, write_csv, no_load, verbose):
+        property_scales, force_reuse, write_csv, no_load, verbose):
     """Create a matched molecular pair knowledge graph from ChEMBL documents."""
     level = {0: logging.WARNING, 1: logging.INFO}.get(verbose, logging.DEBUG)
     logging.basicConfig(
@@ -229,6 +249,8 @@ def cli(doc_ids, mmpdb_file, skip_mmpdb, chembl_db, temp_dir, assay_types,
         overrides["temp_dir"] = temp_dir
     if assay_types:
         overrides["assay_types"] = tuple(assay_types)
+    if property_scales:
+        overrides["property_scales"] = tuple(dict.fromkeys(property_scales))
     settings = Settings(**overrides) if overrides else get_settings()
     set_settings(settings)
 

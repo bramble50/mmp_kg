@@ -5,6 +5,63 @@ Changelog
 Unreleased
 ==========
 
+Property scales
+---------------
+
+- Each assay is now written on up to three scales, which mmpdb indexes as
+  separate properties: ``raw`` (the ChEMBL value, unchanged), ``log`` (log10
+  for positive concentrations and rates, logit for bounded percentages, and
+  omitted where the quantity is already logarithmic) and ``z`` (the ``log``
+  scale standardised, so a rule's ``avg`` is an effect size comparable between
+  properties). Previously every property was indexed on its raw ChEMBL scale,
+  so the arithmetic mean of a transformation's paired differences was taken on
+  scales where it is not a usable summary -- solubility in nM, clearance in
+  mL/min/g, plasma binding as a percentage -- and any query ranking by the
+  change itself was decided by whichever property had the largest numbers.
+- ``MMP_RULE_ENVIRONMENT`` relationships carry ``base_property`` and ``scale``
+  alongside ``property_name``, so the graph can be filtered by scale without
+  matching name suffixes in Cypher.
+- New ``--property-scale`` option and ``MMPKG_PROPERTY_SCALES`` setting;
+  ``--property-scale raw`` reproduces the previous single-scale output. A set
+  of scales that would leave no property column at all -- ``log`` alone on a
+  dataset of nothing but logD and pKa, or ``z`` alone where no property varies
+  -- is reported before the build, instead of writing a file of compound ids
+  that ``mmpdb index`` exits non-zero on.
+- ``MMPKG_PROPERTY_TRANSFORMS`` overrides the transform chosen for a property.
+  Its keys are matched on the sanitised property name, so an override may be
+  written with the assay label as ChEMBL reads it ("3301364 Solubility nM
+  none", as in ``.env.example``) or as the properties file spells it
+  ("3301364_Solubility_nM_none"); one that matches no property in the build is
+  logged rather than silently ignored.
+- A quantity whose reported type or units name a concentration, a rate or
+  another positive-definite measurement is put on a log scale whatever its
+  values hold, so a single reported zero -- a result below the limit of
+  detection -- no longer takes the whole column off its scale. The zero itself
+  is dropped, as a value with no logarithm.
+- The analysis notebook works on one scale at a time, chosen in a cell of its
+  own: the fragment-fragment GDS projections are built with Cypher so they
+  hold each transformation once rather than once per scale, and the
+  cross-property ranking selects the ``z`` scale, falling back to ``raw`` for a
+  graph built with ``--property-scale raw``.
+- The transform, centre and spread used for every column are written to
+  ``property_scaling.json`` beside the properties file, so the ``z``
+  standardisation can be refitted on a training split rather than, as written,
+  over every compound in the build.
+- A property that is constant to within floating-point error gets no ``z``
+  column. Three measurements of 0.1 have a sample standard deviation of
+  1.7e-17, which passed a test for exactly zero and was divided by, writing
+  three identical z scores of -0.82 that looked like data. The test is now
+  relative to the property's own magnitude, so a quantity that is genuinely
+  small is still standardised.
+- The provenance digest covers the scales and any transform overrides, so
+  ``--skip-mmpdb`` no longer reuses a database built with different properties.
+  ``PROVENANCE_VERSION`` is 5: the same recorded inputs produce different
+  properties than they did at version 4, which left a concentration column
+  holding a zero unscaled, so a version 4 database is refused for reuse. The
+  version is also recorded as a ``version=`` field in the mmpdb title, which
+  lets the refusal say that the version is why rather than blaming a change in
+  the source data.
+
 Test fixture builder
 --------------------
 
