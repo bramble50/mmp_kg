@@ -339,6 +339,81 @@ def test_the_export_without_provenance_is_unchanged(built_mmpdb):
         assert "document_key" not in frame.columns
 
 
+def test_an_unattributed_csv_export_clears_the_previous_runs_provenance(
+    built_mmpdb, tmp_path
+):
+    """Two exports in one directory: the second must not inherit the first's
+    documents.
+
+    ``write_csv`` writes one CSV per export query. The provenance queries only
+    exist when something was attributed, so skipping them left the previous
+    attributed run's files beside the new graph CSVs, and a reader of that
+    directory would tie this graph to documents it was never attributed to.
+    """
+    database, _, assay_data = built_mmpdb
+    settings = Settings(temp_dir=tmp_path, cpu_cores=1)
+    documents = provenance.BuildDocuments.from_assay_data([DOC_A], assay_data)
+    # Literal, as the exported frames carry them, so this runs against any
+    # version of the exporter rather than only one that defines them.
+    expected_columns = {
+        "get_document_nodes": ("chembl_id",),
+        "get_compound_document_edges": ("start_id", "end_id"),
+        "get_fragment_document_edges": ("start_id", "end_id"),
+        "get_environment_document_edges": ("start_id", "end_id"),
+    }
+    names = tuple(expected_columns)
+
+    mmpdb_utils.export_graph_elements(
+        database, settings, write_csv=True, documents=documents
+    )
+    attributed = {
+        name: pd.read_csv(tmp_path / f"{name}.csv") for name in names
+    }
+    # The first run really did write provenance, or the second proves nothing.
+    assert all(not frame.empty for frame in attributed.values())
+    assert set(attributed["get_document_nodes"]["chembl_id"]) == {DOC_A}
+
+    mmpdb_utils.export_graph_elements(
+        database, settings, write_csv=True, documents=None
+    )
+    for name, columns in expected_columns.items():
+        path = tmp_path / f"{name}.csv"
+        assert path.exists(), name
+        frame = pd.read_csv(path)
+        assert frame.empty, f"{name} still holds the previous run's rows"
+        assert tuple(frame.columns) == columns, name
+    # The graph CSVs are still a complete export, not collateral damage.
+    compounds = pd.read_csv(tmp_path / "get_compound_nodes.csv")
+    assert not compounds.empty
+    assert DOC_A not in set(compounds.columns)
+
+
+def test_an_export_of_no_documents_also_clears_the_provenance_csvs(
+    built_mmpdb, tmp_path
+):
+    """The other way to attribute nothing: a ``BuildDocuments`` with no ids.
+
+    ``attach`` returns early in that case, so the provenance frames are as
+    absent as they are without ``documents`` at all.
+    """
+    database, _, assay_data = built_mmpdb
+    settings = Settings(temp_dir=tmp_path, cpu_cores=1)
+    mmpdb_utils.export_graph_elements(
+        database, settings, write_csv=True,
+        documents=provenance.BuildDocuments.from_assay_data([DOC_A], assay_data),
+    )
+    assert not pd.read_csv(tmp_path / "get_document_nodes.csv").empty
+
+    empty = provenance.BuildDocuments.from_assay_data([], assay_data)
+    assert empty.ids == ()
+    mmpdb_utils.export_graph_elements(
+        database, settings, write_csv=True, documents=empty
+    )
+    for name in ("get_document_nodes", "get_compound_document_edges",
+                 "get_fragment_document_edges", "get_environment_document_edges"):
+        assert pd.read_csv(tmp_path / f"{name}.csv").empty, name
+
+
 def test_raw_statistics_are_untouched_by_provenance(built_mmpdb):
     """Provenance adds columns; it must not alter a single statistic."""
     database, settings, assay_data = built_mmpdb

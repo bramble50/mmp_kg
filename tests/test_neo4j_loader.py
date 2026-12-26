@@ -317,6 +317,24 @@ def _document_frames(documents, avg, *, rule_key=f"{PREFIX}rule-a",
     return frames
 
 
+def _rule_rows(drv, settings):
+    """Every test rule statistic as a sorted ``(document_key, avg)`` list.
+
+    A list, not a dict keyed on ``document_key``: a duplicate relationship
+    under the same key would be collapsed by a dict and an assertion about
+    idempotence would pass without checking anything.
+    """
+    with drv.session(database=settings.neo4j_database) as s:
+        return sorted(
+            (r["document_key"], r["avg"])
+            for r in s.run(
+                "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
+                "WHERE r.rule_key STARTS WITH $p "
+                "RETURN r.document_key AS document_key, r.avg AS avg", p=PREFIX,
+            )
+        )
+
+
 def test_every_node_type_is_traceable_to_its_document(driver):
     """The acceptance criterion: Compound, Fragment and Environment all reach
     the document they came from, in one traversal."""
@@ -386,16 +404,9 @@ def test_statistics_of_two_document_sets_coexist(driver):
         _document_frames([DOC_A, DOC_B], 7.25), settings, driver=drv
     )
 
-    with drv.session(database=settings.neo4j_database) as s:
-        stats = {
-            r["document_key"]: r["avg"]
-            for r in s.run(
-                "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
-                "WHERE r.rule_key STARTS WITH $p "
-                "RETURN r.document_key AS document_key, r.avg AS avg", p=PREFIX,
-            )
-        }
-    assert stats == {DOC_A: 0.5, f"{DOC_A}+{DOC_B}": 7.25}
+    assert _rule_rows(drv, settings) == [
+        (DOC_A, 0.5), (f"{DOC_A}+{DOC_B}", 7.25),
+    ]
 
 
 def test_reloading_one_document_set_stays_idempotent(driver):
@@ -452,30 +463,19 @@ def test_an_unattributed_load_cannot_overwrite_attributed_statistics(driver):
                      "CCO", 99.0, f"{PREFIX}rule-a")
     neo4j_loader.load_frames(legacy, settings, driver=drv)
 
-    def stats():
-        with drv.session(database=settings.neo4j_database) as s:
-            return {
-                r["document_key"]: r["avg"]
-                for r in s.run(
-                    "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
-                    "WHERE r.rule_key STARTS WITH $p "
-                    "RETURN r.document_key AS document_key, r.avg AS avg", p=PREFIX)
-            }
-
-    assert stats() == {
-        DOC_A: 0.5,
-        f"{DOC_A}+{DOC_B}": 7.25,
-        "(unattributed)": 99.0,
-    }
+    expected = [
+        ("(unattributed)", 99.0),
+        (DOC_A, 0.5),
+        (f"{DOC_A}+{DOC_B}", 7.25),
+    ]
+    assert _rule_rows(drv, settings) == expected
 
     # Reloading the unattributed row must stay idempotent, and still not touch
-    # the attributed copies.
+    # the attributed copies. Asserted on the rows themselves, so a second
+    # ``(unattributed)`` relationship carrying the same average would fail here
+    # rather than being folded into the one the first load wrote.
     neo4j_loader.load_frames(legacy, settings, driver=drv)
-    assert stats() == {
-        DOC_A: 0.5,
-        f"{DOC_A}+{DOC_B}": 7.25,
-        "(unattributed)": 99.0,
-    }
+    assert _rule_rows(drv, settings) == expected
 
 
 def test_an_attributed_load_does_not_disturb_an_unattributed_one(driver):
@@ -486,15 +486,9 @@ def test_an_attributed_load_does_not_disturb_an_unattributed_one(driver):
     neo4j_loader.load_frames(legacy, settings, driver=drv)
     neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
 
-    with drv.session(database=settings.neo4j_database) as s:
-        stats = {
-            r["document_key"]: r["avg"]
-            for r in s.run(
-                "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
-                "WHERE r.rule_key STARTS WITH $p "
-                "RETURN r.document_key AS document_key, r.avg AS avg", p=PREFIX)
-        }
-    assert stats == {DOC_A: 0.5, "(unattributed)": 99.0}
+    assert _rule_rows(drv, settings) == [
+        ("(unattributed)", 99.0), (DOC_A, 0.5),
+    ]
 
 
 def test_edge_query_keys_on_the_rule_and_the_document_set():

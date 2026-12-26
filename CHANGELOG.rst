@@ -70,6 +70,13 @@ Document provenance
   both endpoints let a fragment shared between two documents attribute a
   single-document compound's edge to both. ``IS_MMP_OF`` still takes the union,
   both of its endpoints being measured compounds.
+- A CSV export (``write_csv``) that attributes nothing now writes header-only
+  provenance CSVs instead of omitting them. Omitted, an earlier attributed
+  export's ``get_document_nodes.csv`` and ``*_document_edges.csv`` stayed in
+  the directory beside the new graph CSVs, so a reader would associate the new
+  graph with documents it was never attributed to. Affects an export without
+  ``documents``, one whose document set turned out empty, and a forced
+  mismatch following an attributed export.
 - Nothing previously in the graph is removed and no existing property changes
   meaning. Relationships written before this change carry no ``document_key``
   at all; they are left alone, and ``WHERE r.document_key IS NULL`` finds them.

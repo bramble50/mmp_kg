@@ -285,6 +285,31 @@ def attach(
     return frames
 
 
+#: The export queries :func:`attach` adds, each with the columns it gives them.
+#: A CSV export that attributes nothing writes these empty rather than leaving
+#: them out, so an earlier attributed export in the same directory cannot leave
+#: its provenance behind for a reader to pick up.
+DOCUMENT_FRAME_COLUMNS: dict[str, tuple[str, ...]] = {
+    "get_document_nodes": (DOCUMENT_KEY_PROPERTY,),
+    "get_compound_document_edges": ("start_id", "end_id"),
+    "get_fragment_document_edges": ("start_id", "end_id"),
+    "get_environment_document_edges": ("start_id", "end_id"),
+}
+
+
+def empty_document_frames() -> dict[str, pd.DataFrame]:
+    """The provenance frames of an export that attributed nothing.
+
+    Each is empty but carries its columns, so writing them produces
+    header-only CSVs that say "this export attributed nothing" instead of
+    saying nothing at all.
+    """
+    return {
+        name: pd.DataFrame(columns=list(columns))
+        for name, columns in DOCUMENT_FRAME_COLUMNS.items()
+    }
+
+
 def _provenance_edges(
     per_element: Mapping[str, tuple[str, ...]]
 ) -> pd.DataFrame:

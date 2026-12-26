@@ -771,7 +771,14 @@ def export_graph_elements(
         provenance.attach(frames, documents)
 
     if write_csv:
-        for query, df in frames.items():
+        # Any provenance frame this export did not produce is written empty
+        # rather than skipped. Skipping it would leave an earlier attributed
+        # export's CSV in place beside this export's graph CSVs, so a reader
+        # of the directory would associate this graph with documents it was
+        # never attributed to. Covers both an export without ``documents``
+        # and one whose documents turned out to be empty.
+        outputs = {**provenance.empty_document_frames(), **frames}
+        for query, df in outputs.items():
             # The database being read is passed as a protected input: by now
             # it exists, so filesystem identity catches a CSV path that names
             # it under another spelling, which an up-front check cannot do
