@@ -10,8 +10,8 @@ import pandas as pd
 import pytest
 
 from mmp_kg.connectors import get_dbase
-from mmp_kg.create_graph import fetch_assay_data
-from mmp_kg.settings import Settings
+from mmp_kg.create_graph import build_graph, fetch_assay_data
+from mmp_kg.settings import Settings, set_settings
 from mmp_kg.utils import mmpdb_utils, provenance
 
 DOC_A = "CHEMBL3301361"
@@ -160,6 +160,86 @@ def test_attach_gives_the_rule_statistics_the_builds_document_set():
     assert rules["documents"].tolist() == [[DOC_B, DOC_A]]
 
 
+def _shared_target_export() -> dict[str, pd.DataFrame]:
+    """Compound 1 is in A only, compound 2 in B only, and they share fragment
+    F; fragment G is B-only and shares environment E with F."""
+    return {
+        "get_compound_nodes": pd.DataFrame({"public_id": ["1", "2"]}),
+        "get_compound_fragment_edges": pd.DataFrame([
+            {"start_id": "1", "end_id": "F"},
+            {"start_id": "2", "end_id": "F"},
+            {"start_id": "2", "end_id": "G"},
+        ]),
+        "get_fragment_environment_edges": pd.DataFrame([
+            {"start_id": "F", "end_id": "E"},
+            {"start_id": "G", "end_id": "E"},
+        ]),
+        "get_compound_compound_edges": pd.DataFrame(
+            [{"start_id": "1", "end_id": "2"}]),
+    }
+
+
+def test_a_shared_fragment_does_not_spread_documents_to_its_edges():
+    """A derived element carries the documents of everything it came from, so
+    unioning it into an edge would claim documents the compound at the other
+    end was never measured in."""
+    documents = provenance.BuildDocuments.from_assay_data(
+        [DOC_A, DOC_B], _assay_data(("1", DOC_A), ("2", DOC_B))
+    )
+    frames = provenance.attach(_shared_target_export(), documents)
+
+    edges = frames["get_compound_fragment_edges"]
+    by_pair = {
+        (row.start_id, row.end_id): row.documents
+        for row in edges.itertuples(index=False)
+    }
+    # Fragment F is reached from both documents, but each edge came from one.
+    assert by_pair[("1", "F")] == [DOC_A]
+    assert by_pair[("2", "F")] == [DOC_B]
+    assert by_pair[("2", "G")] == [DOC_B]
+    # The fragment node itself is still attributed to both, correctly.
+    frag_docs = frames["get_fragment_document_edges"]
+    assert set(frag_docs[frag_docs["start_id"] == "F"]["end_id"]) == {DOC_A, DOC_B}
+
+
+def test_a_shared_environment_does_not_spread_documents_to_its_edges():
+    documents = provenance.BuildDocuments.from_assay_data(
+        [DOC_A, DOC_B], _assay_data(("1", DOC_A), ("2", DOC_B))
+    )
+    frames = provenance.attach(_shared_target_export(), documents)
+
+    edges = frames["get_fragment_environment_edges"]
+    by_pair = {
+        (row.start_id, row.end_id): row.documents
+        for row in edges.itertuples(index=False)
+    }
+    # G is a B-only fragment; sharing environment E with F must not give it A.
+    assert by_pair[("G", "E")] == [DOC_B]
+    assert by_pair[("F", "E")] == [DOC_B, DOC_A]      # F genuinely is in both
+    # The environment node is reached from both, correctly.
+    env_docs = frames["get_environment_document_edges"]
+    assert set(env_docs["end_id"]) == {DOC_A, DOC_B}
+
+
+def test_a_compound_edge_never_claims_a_document_the_compound_lacks():
+    """The invariant behind both tests above, stated directly: an edge may
+    never name a document that its start compound's own MEASURED_IN does not."""
+    documents = provenance.BuildDocuments.from_assay_data(
+        [DOC_A, DOC_B], _assay_data(("1", DOC_A), ("2", DOC_B))
+    )
+    frames = provenance.attach(_shared_target_export(), documents)
+
+    measured = {}
+    for row in frames["get_compound_document_edges"].itertuples(index=False):
+        measured.setdefault(row.start_id, set()).add(row.end_id)
+
+    for row in frames["get_compound_fragment_edges"].itertuples(index=False):
+        assert set(row.documents) <= measured[row.start_id], (
+            f"{row.start_id} -> {row.end_id} claims {row.documents}, "
+            f"but the compound is only in {sorted(measured[row.start_id])}"
+        )
+
+
 def test_attach_gives_a_cross_document_pair_both_documents():
     """An IS_MMP_OF edge between a compound from each document came from both."""
     documents = provenance.BuildDocuments.from_assay_data(
@@ -274,6 +354,67 @@ def test_raw_statistics_are_untouched_by_provenance(built_mmpdb):
     left = plain["get_fragment_fragment_edges"][columns]
     right = annotated["get_fragment_fragment_edges"][columns]
     pd.testing.assert_frame_equal(left, right)
+
+
+def test_a_forced_mismatched_reuse_is_exported_unattributed(
+    built_mmpdb, chembl_db, tmp_path
+):
+    """--force-reuse downgrades a digest mismatch to a warning, so the database
+    exported is not the one the requested documents describe. Attributing its
+    contents to them would assert a provenance the data does not have."""
+    database, _, _ = built_mmpdb
+    settings = Settings(
+        chembl_sqlite_db=chembl_db, temp_dir=tmp_path / "work", cpu_cores=1
+    )
+    set_settings(settings)
+
+    summary = build_graph(
+        [DOC_A], settings, mmpdb_file=database,
+        skip_mmpdb=True, force_reuse=True, load=False,
+    )
+
+    assert summary["provenance_verified"] is False
+    assert summary["documents"] == []
+    assert summary["document_key"] is None
+    assert summary["requested_documents"] == [DOC_A]
+    # Nothing attributed was exported at all.
+    for name in ("get_document_nodes", "get_compound_document_edges",
+                 "get_fragment_document_edges", "get_environment_document_edges"):
+        assert name not in summary["exported"], name
+
+
+def test_the_forced_mismatch_really_is_a_disjoint_database(
+    built_mmpdb, chembl_db, tmp_path
+):
+    """The point of the test above: the reused database holds other compounds
+    entirely, so every attribution would have been false."""
+    database, settings, _ = built_mmpdb
+    reused = mmpdb_utils.export_graph_elements(database, settings)
+    reused_compounds = set(reused["get_compound_nodes"]["public_id"].astype(str))
+
+    requested = Settings(
+        chembl_sqlite_db=chembl_db, temp_dir=tmp_path / "work2", cpu_cores=1
+    )
+    asked_for = set(
+        fetch_assay_data([DOC_A], requested)["molregno"].astype(str)
+    )
+    assert reused_compounds and asked_for
+    assert not (reused_compounds & asked_for)
+
+
+def test_a_matching_reuse_is_still_attributed(chembl_db, tmp_path):
+    """The guard must not cost a legitimate --skip-mmpdb its provenance."""
+    settings = Settings(
+        chembl_sqlite_db=chembl_db, temp_dir=tmp_path / "work", cpu_cores=2
+    )
+    set_settings(settings)
+    first = build_graph([DOC_A], settings, load=False)
+    assert first["provenance_verified"] is True
+
+    again = build_graph([DOC_A], settings, skip_mmpdb=True, load=False)
+    assert again["provenance_verified"] is True
+    assert again["document_key"] == DOC_A
+    assert again["exported"]["get_document_nodes"] == 1
 
 
 def test_radii_are_still_stored_per_radius(built_mmpdb):

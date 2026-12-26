@@ -422,8 +422,8 @@ def test_reloading_one_document_set_stays_idempotent(driver):
 
 
 def test_an_export_without_provenance_still_loads(driver, tiny_frames):
-    """Frames from an older export carry no document columns; they must load
-    exactly as before rather than being keyed on a missing property."""
+    """Frames from an older export carry no document columns. They load, and
+    are marked as unattributed rather than left with no identity at all."""
     drv, settings = driver
     written = neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
     assert written["get_fragment_fragment_edges"] == 1
@@ -433,7 +433,68 @@ def test_an_export_without_provenance_still_loads(driver, tiny_frames):
             "RETURN count(r) AS n, collect(r.document_key)[0] AS key", p=PREFIX,
         ).single()
     assert row["n"] == 1
-    assert row["key"] is None
+    assert row["key"] == "(unattributed)"
+
+
+def test_an_unattributed_load_cannot_overwrite_attributed_statistics(driver):
+    """Merged on rule_key alone, one unattributed row matches every attributed
+    copy of that rule at once and a single SET replaces all their statistics,
+    leaving the document labels in place to claim a provenance the numbers no
+    longer have. It must be its own relationship instead."""
+    drv, settings = driver
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _document_frames([DOC_A, DOC_B], 7.25), settings, driver=drv
+    )
+
+    # An export made without provenance, for the very same rule.
+    legacy = _frames(TEST_COMPOUNDS[0], TEST_FRAGMENTS[0], TEST_ENVIRONMENTS[0],
+                     "CCO", 99.0, f"{PREFIX}rule-a")
+    neo4j_loader.load_frames(legacy, settings, driver=drv)
+
+    def stats():
+        with drv.session(database=settings.neo4j_database) as s:
+            return {
+                r["document_key"]: r["avg"]
+                for r in s.run(
+                    "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
+                    "WHERE r.rule_key STARTS WITH $p "
+                    "RETURN r.document_key AS document_key, r.avg AS avg", p=PREFIX)
+            }
+
+    assert stats() == {
+        DOC_A: 0.5,
+        f"{DOC_A}+{DOC_B}": 7.25,
+        "(unattributed)": 99.0,
+    }
+
+    # Reloading the unattributed row must stay idempotent, and still not touch
+    # the attributed copies.
+    neo4j_loader.load_frames(legacy, settings, driver=drv)
+    assert stats() == {
+        DOC_A: 0.5,
+        f"{DOC_A}+{DOC_B}": 7.25,
+        "(unattributed)": 99.0,
+    }
+
+
+def test_an_attributed_load_does_not_disturb_an_unattributed_one(driver):
+    """The other load order: the unattributed row goes in first."""
+    drv, settings = driver
+    legacy = _frames(TEST_COMPOUNDS[0], TEST_FRAGMENTS[0], TEST_ENVIRONMENTS[0],
+                     "CCO", 99.0, f"{PREFIX}rule-a")
+    neo4j_loader.load_frames(legacy, settings, driver=drv)
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        stats = {
+            r["document_key"]: r["avg"]
+            for r in s.run(
+                "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
+                "WHERE r.rule_key STARTS WITH $p "
+                "RETURN r.document_key AS document_key, r.avg AS avg", p=PREFIX)
+        }
+    assert stats == {DOC_A: 0.5, "(unattributed)": 99.0}
 
 
 def test_edge_query_keys_on_the_rule_and_the_document_set():

@@ -90,8 +90,20 @@ documents are exact, a fragment's are derived from the compounds it is a
 fragment of, an environment's from the fragments in it, and a rule statistic's
 is the build's whole document set. See :mod:`mmp_kg.utils.provenance`.
 
-Relationships written before this was added carry no ``document_key``; they are
-left as they are, and ``WHERE r.document_key IS NULL`` finds them.
+A row loaded without a ``document_key`` column — an export from before this was
+added, or a build that could not be attributed — takes the reserved key
+``(unattributed)`` rather than merging on ``rule_key`` alone, which would match
+every attributed copy of the rule at once and let one ``SET`` overwrite all of
+them. Relationships written before this was added carry no ``document_key`` at
+all; they are left as they are, and ``WHERE r.document_key IS NULL`` finds
+them.
+
+A reused mmpdb is attributed only if its provenance digest verifies.
+``--force-reuse`` overrides that digest, and an export from a forced reuse that
+did not match carries no provenance at all — no ``Document`` node and no
+provenance relationships — because the database may have been built from other
+documents entirely. The run summary reports ``provenance_verified: false`` and
+the ``requested_documents`` that were not attributed.
 
 Property scales
 ---------------

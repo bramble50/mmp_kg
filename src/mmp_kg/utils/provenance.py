@@ -62,21 +62,44 @@ DOCUMENT_KEY = "document_key"
 #: ChEMBL identifiers contain, so the key cannot be ambiguous.
 KEY_SEPARATOR = "+"
 
+#: :data:`DOCUMENT_KEY` for a rule statistic whose documents are not known --
+#: an export made without provenance.
+#:
+#: It is a value rather than an absent property because a relationship's
+#: identity has to distinguish it. Merged on ``rule_key`` alone, an
+#: unattributed row matches *every* attributed copy of that rule at once, and
+#: a single ``SET`` then replaces each one's statistics while leaving its
+#: document label in place -- the worst outcome available, because the labels
+#: go on claiming a provenance the numbers no longer have.
+#:
+#: No ChEMBL document id can collide with it: they are all ``CHEMBL`` followed
+#: by digits.
+UNATTRIBUTED = "(unattributed)"
+
 #: Node label and key property for the document node.
 DOCUMENT_LABEL = "Document"
 DOCUMENT_KEY_PROPERTY = "chembl_id"
 
-#: Element frames the document provenance is attached to, and where each one's
-#: documents come from. ``start``/``end`` name the column the attribution is
-#: looked up on, and ``source`` which map to look it up in.
-_EDGE_SOURCES: dict[str, tuple[str, ...]] = {
-    # Both endpoints are compounds: a pair involves data from the documents of
-    # either compound, so the union is what it came from.
+#: How each exported relationship's documents are worked out. The pair names
+#: the maps the two endpoint ids are looked up in; where the second is ``None``
+#: the start element alone decides.
+#:
+#: Only a relationship between two *measured* elements takes the union. A
+#: derived element -- a fragment, an environment -- carries the documents of
+#: every element it was derived from, not just the one at the other end of this
+#: edge, so unioning it in would claim the edge came from documents that this
+#: compound was never measured in. One compound from document A and one from B
+#: sharing a fragment would then give both their ``IS_FRAGMENT_OF`` edges
+#: ``[A, B]``, and filtering relationships by document would return another
+#: document's evidence.
+_EDGE_SOURCES: dict[str, tuple[str, str | None]] = {
+    # Both endpoints are measured compounds: the pair involves data from the
+    # documents of either, so the union is what it came from.
     "get_compound_compound_edges": ("compounds", "compounds"),
     # Compound -> Fragment: the compound decides.
-    "get_compound_fragment_edges": ("compounds", "fragments"),
+    "get_compound_fragment_edges": ("compounds", None),
     # Fragment -> Environment: the fragment decides.
-    "get_fragment_environment_edges": ("fragments", "environments"),
+    "get_fragment_environment_edges": ("fragments", None),
 }
 
 
@@ -235,11 +258,16 @@ def attach(
         frame = frames.get(name)
         if frame is None or frame.empty:
             continue
-        start = _union(frame, "start_id", lookups[start_source])
-        end = _union(frame, "end_id", lookups[end_source])
-        frame[DOCUMENTS] = [
-            sorted(set(a) | set(b)) for a, b in zip(start, end, strict=True)
+        documents_for = [
+            set(docs) for docs in _union(frame, "start_id", lookups[start_source])
         ]
+        if end_source is not None:
+            ends = _union(frame, "end_id", lookups[end_source])
+            documents_for = [
+                start | set(end)
+                for start, end in zip(documents_for, ends, strict=True)
+            ]
+        frame[DOCUMENTS] = [sorted(docs) for docs in documents_for]
 
     # Rule statistics belong to the build's document set as a whole; see this
     # module's docstring.

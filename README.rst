@@ -226,12 +226,39 @@ Everything in one document, as a traversal:
     RETURN head(labels(n)) AS element, count(n) AS nodes
     ORDER BY element
 
+**Statistics that carry no provenance get an identity of their own.** A frame
+exported before this version, or by a build that could not be attributed, has
+no ``document_key`` column. Such rows are loaded under the reserved key
+``(unattributed)`` rather than on ``rule_key`` alone, because a merge on
+``rule_key`` alone matches *every* attributed copy of that rule at once and one
+``SET`` would then overwrite all of them. Unattributed statistics therefore sit
+beside the attributed ones and can never replace them.
+
+.. code-block:: cypher
+
+    // Statistics that cannot be tied to a document.
+    MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
+    WHERE r.document_key = '(unattributed)' OR r.document_key IS NULL
+    RETURN count(r) AS unattributed
+
 .. note::
 
-   Relationships written before this version carry no ``document_key``. They
-   are left exactly as they are; ``WHERE r.document_key IS NULL`` finds them,
-   and re-running the pipeline adds attributed relationships beside them rather
-   than modifying them.
+   Relationships written before this version carry no ``document_key`` at all.
+   They are left exactly as they are — the clause above finds them with
+   ``IS NULL`` — and re-running the pipeline adds attributed relationships
+   beside them rather than modifying them. Only *newly* loaded rows without
+   provenance take the ``(unattributed)`` key.
+
+**A reused mmpdb is attributed only if it can be verified.** ``--skip-mmpdb``
+reuses an existing database, and ``--force-reuse`` overrides the provenance
+digest that guards that reuse. A forced reuse whose digest does not match is
+exported with *no* document provenance at all — no ``Document`` node, no
+``MEASURED_IN`` or ``DERIVED_FROM`` edges, ``documents: []`` and
+``document_key: null`` — because the database may have been built from entirely
+different documents and labelling it with the requested ones would be false.
+``create_graph`` logs a warning saying so, and the run summary reports
+``provenance_verified: false`` alongside the ``requested_documents``. Rebuild
+without ``--skip-mmpdb`` for an attributed graph.
 
 How precisely each element can be attributed differs, and the graph does not
 pretend otherwise. A ``Compound``'s documents are exact, from the assays it was

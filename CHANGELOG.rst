@@ -48,9 +48,31 @@ Document provenance
   ``_batches()``, because ``pd.isna()`` of a list is element-wise. A
   single-element list happened to work, so this only affected a build covering
   more than one document.
+- A row loaded without a ``document_key`` column -- an export from before this
+  change, or a build whose provenance could not be verified -- is keyed as
+  ``(unattributed)`` instead of merging on ``rule_key`` alone. Merging on
+  ``rule_key`` alone matches every attributed copy of that rule at once, so a
+  single ``SET`` would have overwritten all of them while leaving their
+  ``document_key`` labels in place, i.e. a legacy load could silently replace
+  every document's figures. Unattributed statistics now sit beside the
+  attributed ones instead.
+- An mmpdb reused with ``--skip-mmpdb --force-reuse`` is attributed only if its
+  provenance digest verifies. ``--force-reuse`` downgrades a digest mismatch to
+  a warning, and the export is now left with no document provenance at all --
+  no ``Document`` node, no provenance relationships, ``documents: []`` and
+  ``document_key: null`` -- because the database may have been built from other
+  documents entirely, and labelling it with the requested ones would assert
+  something false. The run summary reports ``provenance_verified`` and the
+  ``requested_documents``.
+- Provenance is attributed from the start element of a directed membership
+  relationship, not from both endpoints. ``IS_FRAGMENT_OF`` takes the
+  compound's documents and ``IS_IN_ENVIRONMENT`` the fragment's; a union of
+  both endpoints let a fragment shared between two documents attribute a
+  single-document compound's edge to both. ``IS_MMP_OF`` still takes the union,
+  both of its endpoints being measured compounds.
 - Nothing previously in the graph is removed and no existing property changes
-  meaning. Relationships written before this change carry no ``document_key``;
-  they are left alone, and ``WHERE r.document_key IS NULL`` finds them.
+  meaning. Relationships written before this change carry no ``document_key``
+  at all; they are left alone, and ``WHERE r.document_key IS NULL`` finds them.
 - The mmpdb build is untouched, so ``PROVENANCE_VERSION`` is unchanged and
   ``--skip-mmpdb`` still accepts a database built by the previous version.
 

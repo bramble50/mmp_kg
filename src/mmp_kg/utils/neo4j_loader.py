@@ -208,9 +208,21 @@ def load_frames(
                 query = node_query(label, item["key"], properties)
                 name = label
             else:
-                # Taken from the frame's own columns: a frame with no document
-                # provenance is keyed exactly as it was before provenance
-                # existed, so an older export still loads unchanged.
+                # An export made without provenance still has to be keyed on a
+                # document, or its single row matches every attributed copy of
+                # the rule at once and one SET replaces all their statistics
+                # while leaving the document labels in place. Giving it
+                # UNATTRIBUTED makes it its own relationship instead.
+                if "rule_key" in properties and provenance.DOCUMENT_KEY not in properties:
+                    frame = frame.assign(
+                        **{provenance.DOCUMENT_KEY: provenance.UNATTRIBUTED}
+                    )
+                    properties = list(frame.columns)
+                    _logger.warning(
+                        "%s carries no document provenance; its statistics are "
+                        "keyed as %r so they cannot overwrite attributed ones",
+                        item["query"], provenance.UNATTRIBUTED,
+                    )
                 merge_keys = [k for k in MERGE_KEY_PROPERTIES if k in properties]
                 query = edge_query(
                     item["type"], item["start"], item["end"], properties, merge_keys
