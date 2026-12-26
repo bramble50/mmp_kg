@@ -82,10 +82,11 @@ def _require_mmpdb() -> list[str]:
     )
 
 
-def sanitise_property_name(name: str) -> str:
-    """Make an assay label safe to use as a property column and graph value."""
-    cleaned = re.sub(r"\s+", "_", str(name).strip())
-    return re.sub(r"[^A-Za-z0-9_.+-]", "", cleaned)
+#: Make an assay label safe to use as a property column and graph value.
+#: Defined in :mod:`mmp_kg.utils.property_scaling`, which also has to apply it
+#: to the keys of a transform override, and re-exported here because this is
+#: where the properties file is written.
+sanitise_property_name = property_scaling.sanitise_property_name
 
 
 def write_smiles_file(assay_data: pd.DataFrame, settings: Settings | None = None) -> Path:
@@ -483,7 +484,12 @@ def provenance_record(
         # database built with fewer of them is not a substitute for one built
         # with more. The transform overrides decide what those columns mean.
         "property_scales": sorted(settings.property_scales),
-        "property_transforms": dict(sorted(settings.property_transforms.items())),
+        # Keyed as a build applies them, so that two spellings of the same
+        # override -- the assay label as ChEMBL reads it, or already
+        # sanitised -- describe the same database.
+        "property_transforms": property_scaling.normalised_transform_overrides(
+            settings.property_transforms
+        ),
         "data": data_digest(assay_data),
     }
 

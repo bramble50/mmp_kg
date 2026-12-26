@@ -68,6 +68,11 @@ mean difference is not the mean of the logarithms of the differences. See
 ``property_scaling.json`` in the working directory for the parameters a given
 build used.
 
+Because one transformation now has a relationship per scale, a query that
+ranks, weights or counts rule relationships should say which scale it means
+(``WHERE r.scale = 'z'``); one that does not compares standardised effect sizes
+with raw concentrations, and counts each transformation two or three times.
+
 Element identity
 ----------------
 

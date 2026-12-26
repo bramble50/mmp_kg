@@ -50,6 +50,7 @@ post-processing step.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 
 import numpy as np
@@ -74,11 +75,43 @@ TRANSFORMS: tuple[str, ...] = (IDENTITY, LOG10, LOGIT)
 #: ``standard_type`` values that are already logarithmic, so that taking a
 #: logarithm of them again would be wrong. Matched case-insensitively against
 #: the start of the type, which covers ``LogD7.4``, ``logP``, ``pKa_B1`` and
-#: the ``pIC50`` family.
+#: the ``pIC50`` family. A type with ``log`` anywhere in it is treated the same
+#: way, which additionally covers the calculated ``CLogP``/``ALogP`` family.
 _ALREADY_LOG_PREFIXES = ("log", "pka", "pic50", "pec50", "pkd", "pki", "pchembl")
 
 #: ``standard_units`` that mark a bounded percentage, handled with a logit.
 _PERCENT_UNITS = frozenset({"%", "percent", "pct"})
+
+#: Words in a ``standard_type`` that name a quantity which is positive by
+#: definition and conventionally log-normal: concentrations, solubilities,
+#: clearances, exposures, volumes of distribution, permeabilities and
+#: half-lives. Matched against the type's words rather than as substrings, so
+#: that "kinase" does not read as "Ki" nor "nuclear" as "CL".
+_POSITIVE_TYPE_TERMS = frozenset({
+    "auc", "cc50", "cl", "cl_int", "clint", "clearance", "cmax", "conc",
+    "concentration", "ec50", "ec90", "ed50", "gi50", "ic50", "ic90", "kd",
+    "ki", "km", "kinact", "ld50", "mbc", "mic", "papp", "permeability",
+    "potency", "sol", "solubility", "t1/2", "thalf", "half-life", "halflife",
+    "vd", "vdss", "vss",
+})
+
+#: Molar concentrations: ``M`` with an optional SI prefix.
+_MOLAR_UNIT = re.compile(r"[fpnu\u00b5mk]?m")
+
+#: Masses, volumes, amounts of substance and times, with an optional SI
+#: prefix: the units of quantities that cannot be negative.
+_SIMPLE_POSITIVE_UNIT = re.compile(
+    r"[fpnu\u00b5mck]?(?:g|l|mol(?:es)?|s|sec|min|h|hr|hour|d|day)"
+)
+
+#: ChEMBL writes a rate or a specific quantity as ``<unit>.<unit>-1``, e.g.
+#: ``mL.min-1.g-1``; a solidus is the other spelling of the same thing.
+_RATE_UNIT = re.compile(r"-1(?:$|\.)|/")
+
+#: Words of a ``standard_type``, for :data:`_POSITIVE_TYPE_TERMS`. Hyphens,
+#: dots and solidi are kept inside a word so that ``T1/2`` and ``half-life``
+#: survive tokenisation.
+_TYPE_WORD = re.compile(r"[a-z0-9][a-z0-9./-]*")
 
 #: Fraction of the 0-1 interval a logit is clipped to, so that a reported 0%
 #: or 100% yields a finite number instead of an infinity. 0.1% of the range.
@@ -89,6 +122,41 @@ def _clean_numeric(values: pd.Series) -> pd.Series:
     return pd.to_numeric(values, errors="coerce").replace([np.inf, -np.inf], np.nan)
 
 
+def sanitise_property_name(name: str) -> str:
+    """Make an assay label safe to use as a property column and graph value.
+
+    Lives here, beside the scale suffixes, because every property name in the
+    properties file passes through it: a transform override keyed on the label
+    as it appears in ChEMBL has to be put through the same function before it
+    can be compared with the names the writer actually emits.
+    """
+    cleaned = re.sub(r"\s+", "_", str(name).strip())
+    return re.sub(r"[^A-Za-z0-9_.+-]", "", cleaned)
+
+
+def _names_positive_quantity(type_text: str, unit_text: str) -> bool:
+    """Whether the reported type or units name a positive-definite quantity.
+
+    Concentrations, rates, clearances and the like cannot be negative, so they
+    belong on a log scale whatever the particular values happen to look like.
+    This is asked *before* the values are consulted, because a single reported
+    zero -- a measurement below the limit of detection -- would otherwise
+    decide the scale for every compound in the column.
+    """
+    words = set(_TYPE_WORD.findall(type_text))
+    if words & _POSITIVE_TYPE_TERMS:
+        return True
+
+    unit = unit_text.replace(" ", "")
+    if not unit or unit in _PERCENT_UNITS:
+        return False
+    if _RATE_UNIT.search(unit):
+        return True
+    return bool(
+        _MOLAR_UNIT.fullmatch(unit) or _SIMPLE_POSITIVE_UNIT.fullmatch(unit)
+    )
+
+
 def choose_transform(
     standard_type: str | None = None,
     standard_units: str | None = None,
@@ -97,14 +165,15 @@ def choose_transform(
     """Pick the ``log`` scale's transform for one assay.
 
     The decision is made from the reported type and units, which say what the
-    quantity *is*, and falls back to the values only when those are absent.
-    An unrecognised quantity gets :data:`IDENTITY`, so a property this
-    function does not understand is passed through rather than mangled.
+    quantity *is*, and falls back to the values only for a quantity they do
+    not describe. An unrecognised quantity gets :data:`IDENTITY`, so a
+    property this function does not understand is passed through rather than
+    mangled.
     """
     type_text = str(standard_type or "").strip().lower()
     unit_text = str(standard_units or "").strip().lower()
 
-    if type_text.startswith(_ALREADY_LOG_PREFIXES):
+    if "log" in type_text or type_text.startswith(_ALREADY_LOG_PREFIXES):
         return IDENTITY
 
     numeric = _clean_numeric(values) if values is not None else None
@@ -119,14 +188,57 @@ def choose_transform(
     if looks_bounded and within_bounds:
         return LOGIT
 
+    # A quantity the reported type or units identify as a concentration, a
+    # rate or another positive-definite measurement is log-normal whatever its
+    # values look like. Deciding this before looking at them is what keeps one
+    # reported zero -- a result below the limit of detection -- from pulling
+    # the whole column off its scale: apply_transform drops that single value
+    # instead, and every real measurement keeps its logarithm.
+    if _names_positive_quantity(type_text, unit_text):
+        if finite is None or finite.empty or bool((finite > 0).any()):
+            return LOG10
+        _logger.warning(
+            "%s in %s names a positive quantity but holds no positive value; "
+            "leaving it unscaled",
+            standard_type, standard_units,
+        )
+        return IDENTITY
+
     if finite is not None and not finite.empty:
         return LOG10 if bool((finite > 0).all()) else IDENTITY
 
-    # Nothing to judge by: units that name a concentration or a rate are the
-    # common case for this pipeline.
-    if any(token in unit_text for token in ("m", "min", "mol", "/l", "l-1")):
-        return LOG10
     return IDENTITY
+
+
+def _normalise_overrides(overrides: dict[str, str] | None) -> dict[str, str]:
+    """Transform overrides keyed the way the properties file spells a property.
+
+    Two keys differing only in characters the sanitiser rewrites name the same
+    property, so asking for two different transforms through them is an error
+    rather than a coin toss.
+    """
+    normalised: dict[str, str] = {}
+    source: dict[str, str] = {}
+    for key, transform in (overrides or {}).items():
+        name = sanitise_property_name(key)
+        if normalised.get(name, transform) != transform:
+            raise ValueError(
+                f"Property transform overrides {source[name]!r} and {key!r} both "
+                f"name {name!r}, but ask for {normalised[name]!r} and "
+                f"{transform!r}."
+            )
+        normalised[name] = transform
+        source[name] = key
+    return normalised
+
+
+def normalised_transform_overrides(overrides: dict[str, str] | None) -> dict[str, str]:
+    """The overrides as a build will apply them, for recording in provenance.
+
+    Keyed by the sanitised property name, so that two spellings of the same
+    override describe the same build.
+    """
+    return dict(sorted(_normalise_overrides(overrides).items()))
 
 
 def resolve_transforms(
@@ -140,18 +252,37 @@ def resolve_transforms(
     ``overrides`` maps a property name to a transform name and wins over the
     choice made here, for the case where the reported type and units do not
     describe the quantity.
+
+    Both sides of that match are put through :func:`sanitise_property_name`,
+    because the frame's labels have been through it by the time the writer
+    calls this: an override written the way the assay label reads in ChEMBL
+    ("3301364 Solubility nM none") has to match the name the writer emits
+    ("3301364_Solubility_nM_none"), and sanitising only the override would
+    then fail to match a caller who passes the labels unsanitised. An override
+    matching no property is reported, since a silently ignored one looks
+    exactly like a transform this module chose itself.
     """
-    overrides = {k: v for k, v in (overrides or {}).items()}
-    unknown = sorted(set(overrides.values()) - set(TRANSFORMS))
+    unknown = sorted(set((overrides or {}).values()) - set(TRANSFORMS))
     if unknown:
         raise ValueError(
             f"Unknown property transform(s) {unknown}; available: {list(TRANSFORMS)}."
         )
 
+    overrides = _normalise_overrides(overrides)
+    properties = {str(name) for name in frame[property_column].unique()}
+    unmatched = sorted(set(overrides) - {sanitise_property_name(p) for p in properties})
+    if unmatched:
+        _logger.warning(
+            "Property transform override(s) %s match no property in this build; "
+            "the properties present are %s",
+            unmatched, sorted(properties),
+        )
+
     chosen: dict[str, str] = {}
     for name, group in frame.groupby(property_column, sort=True):
-        if name in overrides:
-            chosen[str(name)] = overrides[name]
+        override = overrides.get(sanitise_property_name(str(name)))
+        if override is not None:
+            chosen[str(name)] = override
             continue
         types = group.get("standard_type")
         units = group.get("standard_units")
@@ -221,6 +352,10 @@ def scaled_columns(
     The ``log`` column is skipped where the transform is the identity, because
     it would duplicate the raw column exactly; the ``z`` column is then
     standardised from the raw values instead, which is the same thing.
+
+    Raises :class:`ValueError` if the requested scales leave no column at all,
+    rather than returning a frame that would be written out as a file of
+    compound IDs and nothing else.
     """
     unknown = sorted(set(scales) - set(SCALES))
     if unknown:
@@ -267,7 +402,44 @@ def scaled_columns(
                 "n": int(standardised.notna().sum()),
             }
 
+    if not len(out.columns):
+        raise ValueError(_no_columns_message(pivot, scales))
+
     return out, report
+
+
+def _no_columns_message(pivot: pd.DataFrame, scales: Sequence[str]) -> str:
+    """Why the requested scales produced nothing, and what to do about it.
+
+    Only reachable when ``raw`` was not requested, since a raw column is
+    written for every property. Both remaining scales can come up empty: a
+    dataset of nothing but already-logarithmic properties has no ``log``
+    column to write, and one where no property varies has no ``z`` column.
+    ``mmpdb index`` exits non-zero on a properties file with no properties, so
+    this says what happened before the build gets that far.
+    """
+    reasons: list[str] = []
+    if "log" in scales:
+        reasons.append(
+            "every property is already on a logarithmic scale, so a 'log' "
+            "column would only duplicate 'raw'"
+        )
+    if "z" in scales:
+        reasons.append(
+            "no property has the spread needed to standardise it (each is "
+            "measured on fewer than two compounds, or takes a single value)"
+        )
+    if not len(pivot.columns):
+        reasons = ["no assay has a usable measurement to write"]
+
+    return (
+        f"Property scale(s) {sorted(scales)} produced no columns for the "
+        f"{len(pivot.columns)} assay(s) in this build, so the properties file "
+        f"would hold compound IDs and nothing else and 'mmpdb index' would "
+        f"fail: " + "; ".join(reasons) + ". Include the raw scale "
+        "(--property-scale raw, or MMPKG_PROPERTY_SCALES=[\"raw\"]) to index "
+        "the ChEMBL values as they stand."
+    )
 
 
 def split_scale(property_name: str) -> tuple[str, str]:

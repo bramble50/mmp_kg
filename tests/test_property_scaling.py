@@ -48,6 +48,50 @@ def test_values_spanning_zero_are_left_alone():
     ) == property_scaling.IDENTITY
 
 
+@pytest.mark.parametrize("standard_type,standard_units", [
+    ("Solubility", "nM"),
+    ("CL", "mL.min-1.g-1"),
+    ("CL (hepatocytes)", "uL.min-1.(10^6cells)-1"),
+    ("IC50", "nM"),
+    ("T1/2", "hr"),
+])
+def test_one_zero_does_not_change_the_scale_for_every_compound(
+    standard_type, standard_units
+):
+    """A reported 0 is below the limit of detection, not a change of quantity.
+
+    The type and the units say the quantity is a concentration or a rate, so
+    it is log-normal whatever one row holds; judging by the values alone would
+    suppress the log column and standardise the raw numbers instead.
+    """
+    values = pd.Series([0.0, 10.0, 100.0])
+    assert property_scaling.choose_transform(standard_type, standard_units, values) == (
+        property_scaling.LOG10
+    )
+
+
+def test_a_recognised_quantity_with_nothing_positive_is_left_alone():
+    """log10 of a column with no positive value would be all-NaN."""
+    assert property_scaling.choose_transform(
+        "Solubility", "nM", pd.Series([0.0, 0.0])
+    ) == property_scaling.IDENTITY
+
+
+@pytest.mark.parametrize("standard_type", ["CLogP", "ALogP"])
+def test_calculated_log_properties_are_left_alone(standard_type):
+    """'CLogP' does not start with 'log', but it is still a logarithm."""
+    assert property_scaling.choose_transform(
+        standard_type, None, pd.Series([1.0, 2.0, 3.0])
+    ) == property_scaling.IDENTITY
+
+
+def test_a_word_that_merely_contains_a_known_term_is_not_one():
+    """'kinase' is not 'Ki': the type's words are matched, not its substrings."""
+    assert property_scaling.choose_transform(
+        "Kinase inhibition", "unknown", pd.Series([-1.0, 1.0])
+    ) == property_scaling.IDENTITY
+
+
 def test_unknown_transform_name_is_rejected():
     frame = pd.DataFrame({"assay_concat": ["a"], "standard_value": [1.0]})
     with pytest.raises(ValueError, match="Unknown property transform"):
@@ -67,6 +111,40 @@ def test_override_wins_over_the_guess():
     assert property_scaling.resolve_transforms(
         frame, {"1 CL nM none": property_scaling.IDENTITY}
     )["1 CL nM none"] == property_scaling.IDENTITY
+
+
+def test_an_override_matches_whichever_way_the_label_is_spelled():
+    """The writer sanitises the labels before this is called; the key must too."""
+    frame = pd.DataFrame({
+        "assay_concat": ["1_CL_nM_none"] * 2,
+        "standard_type": ["CL"] * 2,
+        "standard_units": ["nM"] * 2,
+        "standard_value": [1.0, 10.0],
+    })
+    for key in ("1 CL nM none", "1_CL_nM_none"):
+        assert property_scaling.resolve_transforms(
+            frame, {key: property_scaling.IDENTITY}
+        ) == {"1_CL_nM_none": property_scaling.IDENTITY}
+
+
+def test_an_override_naming_no_property_is_reported(caplog):
+    """A silently ignored override looks just like a transform chosen here."""
+    frame = pd.DataFrame({
+        "assay_concat": ["1 CL nM none"],
+        "standard_type": ["CL"], "standard_units": ["nM"], "standard_value": [1.0],
+    })
+    with caplog.at_level("WARNING"):
+        property_scaling.resolve_transforms(frame, {"2 Solubility nM none": "identity"})
+    assert "match no property in this build" in caplog.text
+    assert "2_Solubility_nM_none" in caplog.text
+
+
+def test_two_spellings_of_one_override_may_not_disagree():
+    with pytest.raises(ValueError, match="both name"):
+        property_scaling.resolve_transforms(
+            pd.DataFrame({"assay_concat": ["1_CL_nM_none"], "standard_value": [1.0]}),
+            {"1 CL nM none": "identity", "1_CL_nM_none": "log10"},
+        )
 
 
 # ------------------------------------------------------------------ transforms
@@ -207,6 +285,76 @@ def test_properties_file_can_be_limited_to_one_scale(tmp_path):
     path = mmpdb_utils.write_properties_file(_assay_frame(), settings)
     header = path.read_text().splitlines()[0].split("\t")
     assert not [name for name in header if name.endswith(("__log", "__z"))]
+
+
+def test_an_override_reaches_the_writer_in_its_documented_form(tmp_path):
+    """The whole path: an override as .env.example spells it, through the file.
+
+    The frame's labels are sanitised inside the writer, so an override keyed
+    on the label as ChEMBL reads it has to be sanitised too; it previously
+    missed, and the chosen transform was applied regardless.
+    """
+    settings = Settings(
+        temp_dir=tmp_path,
+        property_transforms={"1 Solubility nM none": property_scaling.IDENTITY},
+    )
+    path = mmpdb_utils.write_properties_file(_assay_frame(), settings)
+    header = path.read_text().splitlines()[0].split("\t")
+
+    # identity: no log column, because it would duplicate the raw one ...
+    assert "1_Solubility_nM_none__log" not in header
+    # ... and the z column is then the raw values standardised, not the logs.
+    report = json.loads(
+        (settings.ensure_temp_dir() / mmpdb_utils.SCALING_FILENAME).read_text()
+    )
+    entry = report["columns"]["1_Solubility_nM_none__z"]
+    assert entry["transform"] == property_scaling.IDENTITY
+    assert entry["centre"] == pytest.approx(2777.5)   # mean of 10 .. 10000
+
+
+def test_a_single_zero_keeps_the_log_scale_for_the_other_compounds(tmp_path):
+    """Transform choice and scaling together, on a column holding a zero."""
+    frame = _assay_frame()
+    sol = frame["assay_concat"] == "1 Solubility nM none"
+    frame.loc[frame.index[sol][0], "standard_value"] = 0.0     # below detection
+
+    settings = Settings(temp_dir=tmp_path)
+    path = mmpdb_utils.write_properties_file(frame, settings)
+    rows = [line.split("\t") for line in path.read_text().splitlines()]
+    log_column = rows[0].index("1_Solubility_nM_none__log")
+    values = [row[log_column] for row in rows[1:]]
+
+    # The zero has no logarithm and is written as mmpdb's 'no value'; the
+    # measurements that do have one keep it, rather than the whole column
+    # falling back to the raw nM values.
+    assert values.count("*") == 1
+    assert sorted(float(v) for v in values if v != "*") == pytest.approx([2.0, 3.0, 4.0])
+    report = json.loads(
+        (settings.ensure_temp_dir() / mmpdb_utils.SCALING_FILENAME).read_text()
+    )
+    assert report["columns"]["1_Solubility_nM_none__z"]["transform"] == (
+        property_scaling.LOG10
+    )
+
+
+def test_a_build_with_no_property_columns_says_what_to_do(tmp_path):
+    """mmpdb index exits 1 on a file of IDs; say so before it gets that far."""
+    logd_only = _assay_frame()
+    logd_only = logd_only[logd_only["standard_type"] == "LogD7.4"]
+
+    # Nothing to put on a log scale: every property is already logarithmic.
+    with pytest.raises(ValueError, match=r"--property-scale raw"):
+        mmpdb_utils.write_properties_file(
+            logd_only, Settings(temp_dir=tmp_path, property_scales=("log",))
+        )
+
+    # Nothing to standardise: the one property takes a single value.
+    flat = logd_only.copy()
+    flat["standard_value"] = 2.0
+    with pytest.raises(ValueError, match=r"--property-scale raw"):
+        mmpdb_utils.write_properties_file(
+            flat, Settings(temp_dir=tmp_path, property_scales=("z",))
+        )
 
 
 def test_scaling_report_records_the_parameters(tmp_path):

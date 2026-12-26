@@ -189,6 +189,14 @@ fingerprint similarity. ``notebooks/nodes2020.ipynb`` is the original Neo4j
 NODES 2020 notebook, kept as a record; it targets Neo4j 3.5 and will not run
 against a current server.
 
+Because the same transformation appears once per scale, the notebook picks one
+scale — in a cell near the top — and uses it throughout: everything that ranks,
+weights or counts rule relationships is filtered to it, so a degree is a count
+of transformations rather than of transformations times scales. It prefers
+``z``, falling back to ``raw`` for a graph built with ``--property-scale raw``;
+``MMPKG_ANALYSIS_SCALE`` forces one. Mean changes a chemist can read come from
+the ``raw`` scale, one property at a time.
+
 Testing
 =======
 

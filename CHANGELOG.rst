@@ -22,8 +22,27 @@ Property scales
   alongside ``property_name``, so the graph can be filtered by scale without
   matching name suffixes in Cypher.
 - New ``--property-scale`` option and ``MMPKG_PROPERTY_SCALES`` setting;
-  ``--property-scale raw`` reproduces the previous single-scale output.
-  ``MMPKG_PROPERTY_TRANSFORMS`` overrides the transform chosen for a property.
+  ``--property-scale raw`` reproduces the previous single-scale output. A set
+  of scales that would leave no property column at all -- ``log`` alone on a
+  dataset of nothing but logD and pKa, or ``z`` alone where no property varies
+  -- is reported before the build, instead of writing a file of compound ids
+  that ``mmpdb index`` exits non-zero on.
+- ``MMPKG_PROPERTY_TRANSFORMS`` overrides the transform chosen for a property.
+  Its keys are matched on the sanitised property name, so an override may be
+  written with the assay label as ChEMBL reads it ("3301364 Solubility nM
+  none", as in ``.env.example``) or as the properties file spells it
+  ("3301364_Solubility_nM_none"); one that matches no property in the build is
+  logged rather than silently ignored.
+- A quantity whose reported type or units name a concentration, a rate or
+  another positive-definite measurement is put on a log scale whatever its
+  values hold, so a single reported zero -- a result below the limit of
+  detection -- no longer takes the whole column off its scale. The zero itself
+  is dropped, as a value with no logarithm.
+- The analysis notebook works on one scale at a time, chosen in a cell of its
+  own: the fragment-fragment GDS projections are built with Cypher so they
+  hold each transformation once rather than once per scale, and the
+  cross-property ranking selects the ``z`` scale, falling back to ``raw`` for a
+  graph built with ``--property-scale raw``.
 - The transform, centre and spread used for every column are written to
   ``property_scaling.json`` beside the properties file, so the ``z``
   standardisation can be refitted on a training split rather than, as written,
