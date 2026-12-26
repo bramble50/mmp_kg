@@ -149,10 +149,16 @@ Testing
     pytest
 
 The fixture is a small, schema-faithful slice of real ChEMBL data (one
-document), so the SQL is exercised for real without the 30 GB dump. The Neo4j
-tests skip unless ``MMPKG_NEO4J_URI`` points at a reachable server; they use
-negative identifiers that mmpdb never produces and remove their own data
-afterwards.
+document), so the SQL is exercised for real without the 30 GB dump. Building it
+takes a few minutes and makes about sixty requests to the EBI API, each retried
+if the response is cut short or comes back as one of the HTTP 500 bursts that
+endpoint produces; the database is written only once every row has arrived, so
+a failed build leaves no partial fixture behind. ``--page-size`` and
+``--retries`` tune that if the API is having a bad day.
+
+The Neo4j tests skip unless ``MMPKG_NEO4J_URI`` points at a reachable server;
+they label their own nodes with a ``mmpkg-test-`` identifier prefix that mmpdb
+never produces, and remove their own data afterwards.
 
 Documentation
 =============
