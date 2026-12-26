@@ -19,6 +19,9 @@ jobs:
     # does not stop them: they all miss the cache together and each fetch the
     # whole dataset from the EBI API.
     runs-on: ubuntu-latest
+    # The build takes a few minutes; anything beyond this is a stuck transfer,
+    # and failing now is better than holding the run open for six hours.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -38,20 +41,42 @@ jobs:
         if: steps.cache.outputs.cache-hit != 'true'
         # The fixture is derived from ChEMBL (CC BY-SA 3.0) and so is not
         # committed; it is rebuilt from the REST API, which takes a few minutes.
+        # The builder retries each page itself, so this loop covers only an
+        # outage long enough to exhaust those retries.
         run: |
-          # The EBI API is occasionally slow or briefly unavailable; a transient
-          # failure there should not read as a failure of this codebase.
-          for attempt in 1 2 3; do
+          for attempt in 1 2; do
             if python tools/build_test_fixture.py \
                  --document CHEMBL3301361 --doc-id 1 \
                  -o tests/data/chembl_fixture.db; then
               exit 0
             fi
-            echo "Fixture build attempt $attempt failed; retrying in $((attempt * 20))s" >&2
-            sleep $((attempt * 20))
+            if [ "$attempt" = 2 ]; then break; fi
+            echo "Fixture build attempt $attempt failed; retrying in 60s" >&2
+            sleep 60
           done
-          echo "Could not build the ChEMBL fixture after 3 attempts." >&2
+          echo "Could not build the ChEMBL fixture; the EBI API may be down." >&2
           exit 1
+
+      - name: Check the fixture is usable
+        if: steps.cache.outputs.cache-hit != 'true'
+        # A fixture that is present but short would otherwise surface as
+        # confusing failures in the test matrix, a job away from its cause.
+        run: |
+          python - <<'PY'
+          import sqlite3, sys
+          con = sqlite3.connect("tests/data/chembl_fixture.db")
+          counts = {
+              table: con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+              for table in ("docs", "assays", "activities", "compound_structures",
+                            "molecule_dictionary")
+          }
+          print(counts)
+          floors = {"docs": 1, "assays": 10, "activities": 10_000,
+                    "compound_structures": 1_000, "molecule_dictionary": 1_000}
+          short = {t: n for t, n in counts.items() if n < floors[t]}
+          if short:
+              sys.exit(f"Fixture is incomplete: {short} (expected at least {floors})")
+          PY
 
       - uses: actions/upload-artifact@v7
         with:

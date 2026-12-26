@@ -62,6 +62,41 @@ Property scales
   lets the refusal say that the version is why rather than blaming a change in
   the source data.
 
+Test fixture builder
+--------------------
+
+- ``tools/build_test_fixture.py`` retries each request. A page cut short in
+  transit (``IncompleteRead``, or a body ending inside a multibyte character),
+  a dropped connection, or one of the HTTP 500 bursts the EBI API produces is
+  now retried with backoff instead of failing the build. This is what had been breaking CI: the ``fixture`` job failed on
+  every attempt, and because the test matrix depends on it, the whole suite was
+  skipped rather than run.
+- Pages are 200 rows rather than 1000. The large responses were routinely
+  truncated in transit -- the CI failure was ``IncompleteRead(253887 bytes
+  read, 1300800 more expected)`` -- and a smaller page arrives intact.
+  ``--page-size`` and ``--retries`` expose both.
+- Paging no longer stops early on a short page. It previously returned whatever
+  it had, which produced a fixture smaller than the dataset and a test suite
+  that passed against it; it now reports how many rows are missing and fails.
+  A result that is genuinely empty is still accepted as complete.
+- Rows served twice by overlapping paging are no longer counted twice. Rows
+  that carry no identifier at all are kept, since they cannot be told apart.
+- A total that changes between pages is refused rather than overwritten: a
+  release part-way through a fetch would otherwise mix two datasets.
+- Activities keep ChEMBL's own ``activity_id`` rather than being numbered from
+  one, so a measurement carries the same key whatever order the API paged it
+  in, matching how ``molregno`` and ``assay_id`` are already handled. A payload
+  with no identifiers at all is numbered as before; one where only some rows
+  carry an identifier is refused, because numbering would replace the real
+  ones.
+- The database is built in a temporary file and moved into place only once it
+  is complete, so a failure part-way through cannot leave a partial fixture
+  where the tests, or a CI cache, would take it for a good one.
+- ``tests/test_fixture_builder.py`` covers the above; the builder previously
+  had no tests.
+- CI checks the built fixture is usable before publishing it, and the
+  ``fixture`` job has a 30-minute timeout.
+
 Version 0.2.0
 =============
 
