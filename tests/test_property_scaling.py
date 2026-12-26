@@ -184,11 +184,34 @@ def test_standardise_centres_and_scales():
     assert values.std(ddof=1) == pytest.approx(1.0)
 
 
-def test_a_property_with_no_spread_is_not_standardised():
-    """Zero variance would otherwise write zeros that look like measurements."""
-    values, _, spread = property_scaling.standardise(pd.Series([7.0, 7.0, 7.0]))
+@pytest.mark.parametrize("constant", [
+    [7.0, 7.0, 7.0],            # exactly equal
+    [0.0, 0.0, 0.0],            # exactly equal, and centred on zero
+    [0.1, 0.1, 0.1],            # sample sd of 1.7e-17, not 0
+    [1e8, 1e8, 1e8],            # sample sd of 1.5e-8, not 0
+    [0.1, 0.1 + 5e-17, 0.1],    # differing only in the last bits
+])
+def test_a_property_with_no_spread_is_not_standardised(constant):
+    """Zero variance would otherwise write zeros that look like measurements.
+
+    Including variance that is only rounding error: dividing by the 1.7e-17
+    that three measurements of 0.1 have for a sample standard deviation turned
+    the error into three identical z scores of -0.82.
+    """
+    values, _, spread = property_scaling.standardise(pd.Series(constant))
     assert spread is None
     assert values.isna().all()
+
+
+@pytest.mark.parametrize("varying,expected", [
+    ([1e-20, 2e-20, 3e-20], [-1.0, 0.0, 1.0]),      # tiny, but a factor of 3
+    ([1.0, 1.0000001, 1.0000002], [-1.0, 0.0, 1.0]),
+])
+def test_a_genuinely_small_spread_is_still_standardised(varying, expected):
+    """The negligible-spread test is relative: magnitude is not variation."""
+    values, _, spread = property_scaling.standardise(pd.Series(varying))
+    assert spread is not None
+    assert list(values) == pytest.approx(expected)
 
 
 # ---------------------------------------------------------------- the columns
@@ -337,8 +360,14 @@ def test_a_single_zero_keeps_the_log_scale_for_the_other_compounds(tmp_path):
     )
 
 
-def test_a_build_with_no_property_columns_says_what_to_do(tmp_path):
-    """mmpdb index exits 1 on a file of IDs; say so before it gets that far."""
+@pytest.mark.parametrize("constant", [2.0, 0.1])
+def test_a_build_with_no_property_columns_says_what_to_do(tmp_path, constant):
+    """mmpdb index exits 1 on a file of IDs; say so before it gets that far.
+
+    ``0.1`` is the case where the column is constant only to within
+    floating-point error: its sample standard deviation is not zero, so the
+    ``z`` column was written as identical scores rather than left out.
+    """
     logd_only = _assay_frame()
     logd_only = logd_only[logd_only["standard_type"] == "LogD7.4"]
 
@@ -350,7 +379,7 @@ def test_a_build_with_no_property_columns_says_what_to_do(tmp_path):
 
     # Nothing to standardise: the one property takes a single value.
     flat = logd_only.copy()
-    flat["standard_value"] = 2.0
+    flat["standard_value"] = constant
     with pytest.raises(ValueError, match=r"--property-scale raw"):
         mmpdb_utils.write_properties_file(
             flat, Settings(temp_dir=tmp_path, property_scales=("z",))

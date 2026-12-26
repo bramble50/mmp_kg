@@ -47,9 +47,20 @@ Property scales
   ``property_scaling.json`` beside the properties file, so the ``z``
   standardisation can be refitted on a training split rather than, as written,
   over every compound in the build.
+- A property that is constant to within floating-point error gets no ``z``
+  column. Three measurements of 0.1 have a sample standard deviation of
+  1.7e-17, which passed a test for exactly zero and was divided by, writing
+  three identical z scores of -0.82 that looked like data. The test is now
+  relative to the property's own magnitude, so a quantity that is genuinely
+  small is still standardised.
 - The provenance digest covers the scales and any transform overrides, so
   ``--skip-mmpdb`` no longer reuses a database built with different properties.
-  ``PROVENANCE_VERSION`` is 4.
+  ``PROVENANCE_VERSION`` is 5: the same recorded inputs produce different
+  properties than they did at version 4, which left a concentration column
+  holding a zero unscaled, so a version 4 database is refused for reuse. The
+  version is also recorded as a ``version=`` field in the mmpdb title, which
+  lets the refusal say that the version is why rather than blaming a change in
+  the source data.
 
 Version 0.2.0
 =============

@@ -410,10 +410,19 @@ def guard_output_path(output: Path, settings: Settings | None = None,
     return write_path(output)
 
 
-#: Bumped when the meaning of a recorded field changes, so that a database
+#: Bumped when the meaning of a recorded field changes, or when the same
+#: recorded inputs start producing different properties, so that a database
 #: built by an older version is treated as unverifiable rather than compared
 #: against fields that meant something different.
-PROVENANCE_VERSION = 4
+#:
+#: 5 is the scaling fixes: a concentration or rate column holding a
+#: non-positive value is now put on a log scale with that value dropped, where
+#: version 4 left the whole column unscaled and standardised the raw numbers,
+#: and a column that is constant to within floating-point error no longer
+#: yields a ``z`` column at all. The recorded inputs do not change, so without
+#: the bump ``--skip-mmpdb`` would reuse a version 4 database whose statistics
+#: are not the ones this version would produce.
+PROVENANCE_VERSION = 5
 
 
 #: Columns of the selected assay rows that determine what a build contains.
@@ -515,9 +524,19 @@ def build_title(
     mmpdb stores the title inside the database, so provenance travels with the
     file. The digest comes first so that it survives truncation; the readable
     fields that follow are for humans and may be cut.
+
+    The version is written as a ``version=`` field as well as in the opening
+    words, because only ``key=value`` tokens survive :func:`parse_title`: a
+    database built by an older version fails the digest check whatever the
+    title says, but without the field the reuse check cannot say that the
+    version is why.
     """
     record = provenance_record(document_ids or [], settings, assay_data)
-    parts = [f"mmp_kg v{PROVENANCE_VERSION}", f"digest={provenance_digest(record)}"]
+    parts = [
+        f"mmp_kg v{PROVENANCE_VERSION}",
+        f"digest={provenance_digest(record)}",
+        f"version={PROVENANCE_VERSION}",
+    ]
     if record["documents"]:
         parts.append("docs=" + ",".join(record["documents"]))
     parts.append("assay_types=" + ",".join(record["assay_types"]))

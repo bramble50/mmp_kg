@@ -74,10 +74,21 @@ def check_reuse_provenance(
     if recorded.get("digest") == expected:
         return
 
+    recorded_version = recorded.get("version")
     if "digest" not in recorded:
         detail = (
             "it records no provenance digest, so it cannot be verified "
             "(built by an older version of mmp_kg, or not by mmp_kg at all)"
+        )
+    elif recorded_version != str(mmpdb_utils.PROVENANCE_VERSION):
+        # Say so plainly: the inputs can match field for field while the
+        # properties this version would build from them differ, and hunting a
+        # change in the source data that is not there wastes the user's time.
+        detail = (
+            f"it was built by mmp_kg provenance version "
+            f"{recorded_version or '(absent)'}, not "
+            f"{mmpdb_utils.PROVENANCE_VERSION}, which builds different "
+            f"properties from the same inputs"
         )
     else:
         # Report the differing fields where the title still carries them; the

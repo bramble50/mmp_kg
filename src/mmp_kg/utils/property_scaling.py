@@ -117,6 +117,13 @@ _TYPE_WORD = re.compile(r"[a-z0-9][a-z0-9./-]*")
 #: or 100% yields a finite number instead of an infinity. 0.1% of the range.
 _LOGIT_EPS = 1e-3
 
+#: A spread this small a fraction of a property's own magnitude is rounding
+#: error, not variation: the pivot averages duplicate measurements, so two
+#: compounds reported at the same value can come out differing in their last
+#: bits. Relative rather than absolute, because the magnitude of a quantity is
+#: arbitrary -- 1e-20, 2e-20, 3e-20 really does vary by a factor of three.
+_NEGLIGIBLE_SPREAD = 1e-12
+
 
 def _clean_numeric(values: pd.Series) -> pd.Series:
     return pd.to_numeric(values, errors="coerce").replace([np.inf, -np.inf], np.nan)
@@ -326,6 +333,14 @@ def standardise(values: pd.Series) -> tuple[pd.Series, float | None, float | Non
     A property measured on fewer than two compounds, or with no spread, cannot
     be standardised; it returns all-NaN and ``None`` parameters so the caller
     can leave the column out rather than emit zeros that look like data.
+
+    "No spread" means two things. One compound's worth of distinct values is
+    the plain case. The other is a column that is constant only to within
+    floating-point error, where ``std`` returns a tiny non-zero number and
+    dividing by it turns rounding error into an effect size: three
+    measurements of 0.1 have a sample standard deviation of 1.7e-17, which
+    this function used to divide by, writing three identical z scores of
+    -0.82 that looked like real data.
     """
     numeric = _clean_numeric(values)
     present = numeric.dropna()
@@ -333,7 +348,10 @@ def standardise(values: pd.Series) -> tuple[pd.Series, float | None, float | Non
         return pd.Series(np.nan, index=numeric.index), None, None
     centre = float(present.mean())
     spread = float(present.std(ddof=1))
-    if not np.isfinite(spread) or spread == 0.0:
+    # abs(centre) * _NEGLIGIBLE_SPREAD is 0 for a property centred on zero,
+    # so this still covers a spread of exactly zero.
+    negligible = spread <= abs(centre) * _NEGLIGIBLE_SPREAD
+    if present.nunique() < 2 or not np.isfinite(spread) or negligible:
         return pd.Series(np.nan, index=numeric.index), centre, None
     return (numeric - centre) / spread, centre, spread
 
