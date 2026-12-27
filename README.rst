@@ -158,8 +158,8 @@ Matched pairs
 ``IS_MMP_OF`` says that two compounds are a matched molecular pair. The
 relation is **symmetric**, and a graph built by this release holds exactly one
 relationship per unordered pair of compounds. (Loading this export into a graph
-an *earlier* version built is a different matter -- see `Loading into a graph
-built before this convention`_.)
+an *earlier* version built is a different matter -- see `Upgrading a graph loaded
+before this convention`_.)
 
 **Read it undirected.** ``-[:IS_MMP_OF]-`` is the only correct form:
 
@@ -243,64 +243,149 @@ Two limits on it, stated plainly:
   ``documents`` list is accumulated, as it is on every structural relationship,
   so the provenance stays complete either way.
 
-Loading into a graph built before this convention
---------------------------------------------------
+Upgrading a graph loaded before this convention
+-----------------------------------------------
 
-**A fresh build gets one relationship per unordered pair. Loading this export
-over a graph an earlier version built does not.**
+A graph loaded by an earlier version holds the pairs in mmpdb's order, so some
+of them are stored against the convention. ``MERGE`` matches a *directed*
+pattern (``mmp_kg.utils.neo4j_loader.edge_query``), which means it cannot find
+such a relationship and would create the canonical one beside it: two
+relationships between one pair of compounds, the stale one with no
+``context_count``, and the undirected lookup above returning that partner twice.
 
-An earlier version stored the pairs in mmpdb's order, so some of them sit
-against the convention. ``edge_query()`` in ``mmp_kg.utils.neo4j_loader``
-MERGEs a *directed* pattern, which cannot match a relationship stored the other
-way round, so it creates the canonical one beside the stale one rather than
-finding it. Verified against a live server, seeding ``b -> a`` and then loading
-this export's ``a -> b``:
+The load handles that in two steps, both of them confined to the rows in hand.
 
-.. code-block:: text
+``canonical_pair_frame`` orders and groups the rows the loader is *given*. The
+export query has already done so, so for a frame this pipeline produced the
+result is the frame itself; the loader repeats it because the loader is what
+must not create a duplicate, and a frame read back from a CSV an older version
+wrote holds mmpdb's order. ``documents`` is unioned. ``context_count`` is summed
+only where every row of a group has one -- the counts are over disjoint sets of
+``pair`` rows, so they add -- and left empty where only some do, rather than
+invented by reading the others as zero.
 
-    before: [('b', 'a', None)]                   1 relationship, 1 partner
-    after:  [('a', 'b', 3), ('b', 'a', None)]    2 relationships, 1 partner
+``normalise_pair_direction`` then moves any relationship the graph holds the
+other way round for *those* pairs onto the canonical direction, folding it into
+the relationship already there if there is one. Both endpoints are looked up by
+key, so nothing else in the graph is read or written: a load touches no pair it
+does not write. Running the test suite, or any load, therefore cannot rewrite
+relationships belonging to data it has nothing to do with. It is idempotent, and
+it logs how many it moved.
 
-So the pair then has two relationships, only one of which carries a
-``context_count``, and the undirected lookup above returns that partner twice.
+A pair that no load covers keeps whichever direction it was stored in, so a
+graph can be partly on the convention. ``start_id <= end_id`` is a property of
+the *export*, not an invariant of an accumulated graph; do not write a query
+that depends on it. Reloading the documents concerned brings those pairs over.
 
-Until such a graph has been rebuilt:
+**On a partly upgraded graph the one-relationship-per-pair guarantee holds only
+for the pairs that have been loaded since.** A version before this one could
+store a pair in *both* directions — mmpdb emits a row for each — and a pair in
+that state that no load has covered still has two relationships. The undirected
+lookup then returns that partner twice:
 
 .. code-block:: cypher
 
-    // Partner lookups: de-duplicate.
+    // Until every affected document has been reloaded, de-duplicate.
     MATCH (c:Compound {public_id: '482192'})-[:IS_MMP_OF]-(x:Compound)
     RETURN DISTINCT x.public_id, x.smiles
 
-    // Degree: count distinct partners, not relationships.
-    MATCH (c:Compound {public_id: '482192'})-[:IS_MMP_OF]-(x:Compound)
-    RETURN count(DISTINCT x) AS partners
-
-    // How many pairs are affected.
+    // How many pairs are still stored as two relationships.
     MATCH (a:Compound)-[:IS_MMP_OF]->(b:Compound)
     WHERE (b)-[:IS_MMP_OF]->(a) AND a.public_id < b.public_id
     RETURN count(*) AS pairs_with_two_relationships
 
-A stale relationship does **not** corrupt a sum. Cypher's aggregations ignore
-nulls, so summing ``[3, null]`` gives 3, not null, even though ``count(r)`` is 2.
-What stops a total from matching the source is narrower, and there are three
-ways to get it wrong:
+Use ``DISTINCT`` for partner lookups, and ``count(DISTINCT x)`` for degree,
+until that count is zero. A pair the current load covers is folded into one
+relationship, so a graph built from this release onwards has none.
+
+A pair still stored twice does **not** corrupt a sum, though. Cypher's
+aggregations ignore nulls, so summing ``[3, null]`` gives 3, not null, even
+though ``count(r)`` is 2. What stops a ``context_count`` total from matching the
+source is narrower, and there are three ways to get it wrong:
 
 - **Sum with a directed match.** An undirected match traverses each relationship
-  from both of its endpoints, so it counts every one twice: over the duplicated
-  pair above, ``-[r:IS_MMP_OF]-`` sums to 6 where ``-[r:IS_MMP_OF]->`` sums to 3.
-  The undirected form is right for partner lookups and wrong for totals.
-- **Pairs the export never wrote contribute nothing.** A pair held only as a
-  stale relationship has no ``context_count`` at all, so it is simply absent from
-  the total rather than wrong in it.
+  from both of its endpoints, so it counts every one twice: over a pair with a
+  count of 3, ``-[r:IS_MMP_OF]-`` sums to 6 where ``-[r:IS_MMP_OF]->`` sums to 3.
+  The undirected form is right for partner lookups and wrong for totals, on a
+  fully upgraded graph as much as a partly upgraded one.
+- **Pairs no load has covered contribute nothing.** Their count was never
+  recorded, so they are absent from the total rather than wrong in it.
 - **Overlapping loads keep only the latest count.** ``context_count`` is ``SET``
   on merge, not accumulated, so loading a second document that shares a pair
-  replaces that pair's count instead of adding to it. See the note above.
+  replaces that pair's count instead of adding to it.
 
 **So to match the ``pair`` row count, load one export into an empty graph and sum
-over a directed match.** On a graph built that way
-``pairs_with_two_relationships`` is 0 and ``context_count`` sums to the ``pair``
-row count exactly.
+over a directed match.**
+
+What the upgrade will not do silently
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**It refuses rather than choose between two values.** Folding a reciprocal pair
+into one relationship keeps every property, not only the ones this pipeline
+writes, so an annotation someone added survives. Where both relationships carry
+the same property with *different* values — ``annotation: 'reviewed'`` on one and
+``annotation: 'pending'`` on the other — there is no way to know which to keep,
+and overwriting one and then deleting it would destroy the evidence. The load
+raises ``ConflictingPairProperties`` with the property and both values named,
+and the graph is left exactly as it was. Reconcile or remove the property on one
+of the two and load again. ``documents`` is the exception: it is a set, with the
+union as its policy, so it does not conflict.
+
+The same applies to the rows coming *in*. Two rows for one pair that disagree on
+a property have no more of an answer than two relationships do, so they are
+refused with the pair, the property and both values named. They are not folded
+to "unknown": a null in the frame is not an absence to the write that follows,
+it is ``SET r.property = null``, which removes whatever the graph held.
+
+**The refusal happens before the load writes anything at all** -- before the
+constraints, before the first node. Each statement the driver sends is its own
+transaction, and no transaction could span a migration of this size, so the
+whole check runs first and the write starts only once it has passed. That is
+what makes "nothing has been written" true rather than approximate.
+
+**A list property that arrived as text is refused.** ``documents`` is a list.
+Writing a frame to CSV stores the list's ``repr``, and reading it back gives the
+string ``"['CHEMBL3301361']"``, which is not a list and cannot be unioned with
+one. Rather than guess at the text, or read it as "no documents" and quietly
+drop the provenance, the load raises ``UnreadableListProperty`` naming the
+column and the cell. Convert the column -- ``ast.literal_eval`` is enough -- or
+re-export from the mmpdb database, which yields lists directly.
+
+**``context_count`` is made a whole, non-negative number, or refused.** The same
+CSV gives the counts back as text, and two strings summed concatenate rather
+than add -- 2 and 3 gave ``'23'`` -- while a single row escaped the grouping and
+reached Neo4j as a string, where every comparison and aggregation in the queries
+above quietly did the wrong thing. Unlike a list, the text form of a count is
+unambiguous, so it is converted, to a nullable integer so that a pair with no
+count keeps none.
+
+Being numeric is not enough to be a count, so the values are checked too, on
+both the converted path and the one that was numeric already: 1.5 and 2.0
+summed to 3.5, -1.0 passed through unchanged, and ``True`` became 1. A
+fractional, negative, infinite or boolean value, or text that is no number at
+all, raises ``UnreadableContextCount`` naming the offending cell and its row.
+An empty cell is an absence, as a missing one is, not a bad value.
+
+One writer at a time
+~~~~~~~~~~~~~~~~~~~~~
+
+The refusal is a guarantee about a load, not about the database. A load reads
+every pair before it writes any, so it cannot half-migrate on a conflict that
+was already there. It does not *lock* those pairs: Neo4j could only isolate them
+in a transaction spanning the whole migration, which does not fit at this size
+-- the same limit that makes a batched ``DETACH DELETE`` fail on a graph of this
+shape. A conflict another process introduces between the check and the migration
+is therefore either caught by the second check, by which point the load has
+already written nodes, or folded by the migration without being seen. **Nothing
+else should be editing the ``IS_MMP_OF`` relationships of the pairs a load
+covers while it runs.** The message distinguishes the two cases: only the check
+that runs before the load's first write says that nothing has been written.
+
+**It cannot invent a ``context_count``.** For a pair the current build does not
+cover the count was never recorded and cannot be recovered from the graph, so
+the relationship carries none. The log says how many are in that state, because
+a missing count is easy to mistake for a count of zero. Rebuilding the documents
+concerned gives them one. No rebuild is required for the direction itself.
 
 Indexing
 --------

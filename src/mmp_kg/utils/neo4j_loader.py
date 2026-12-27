@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterator, Sequence
 
+import numpy as np
 import pandas as pd
 from neo4j import Driver, GraphDatabase
 
@@ -56,6 +57,82 @@ MERGE_KEY_PROPERTIES = ("rule_key", provenance.DOCUMENT_KEY)
 #: compound, fragment or environment is routinely shared between documents, so
 #: a second document's load must add to the list rather than overwrite it.
 ACCUMULATING_PROPERTIES = (provenance.DOCUMENTS,)
+
+#: The relationship whose direction carries no meaning, so the graph holds one
+#: per unordered pair of compounds. See
+#: ``mmp_kg.connectors.mmpdb_sql.QUERIES["get_compound_compound_edges"]``.
+PAIR_RELATIONSHIP = "IS_MMP_OF"
+
+#: Rewrite each ``IS_MMP_OF`` stored against the ordering convention so that it
+#: runs the canonical way round, folding it into the relationship already there
+#: if there is one.
+#:
+#: Needed because the rows are canonical but the ``MERGE`` is not: it matches a
+#: directed pattern, so a relationship a graph already holds the other way round
+#: is not found and a second one is created beside it. A graph loaded before the
+#: convention existed holds the pairs in mmpdb's order, which means that for
+#: every pair stored the other way round a reload would leave the old
+#: relationship in place and add the canonical one -- two relationships between
+#: one pair of compounds, the stale one with no ``context_count``, and the
+#: documented undirected lookup returning that partner twice.
+#:
+#: **Scoped to the pairs being written, which is all it needs to be.** The rows
+#: are canonical by the time this runs, so the only relationship that can go
+#: stale under one of them is its exact reverse: both endpoints are looked up by
+#: key, and nothing else in the graph is read or touched. A pair no load covers
+#: keeps whatever direction it was stored in; rewriting it would mean a
+#: graph-wide ``MATCH`` whose blast radius is the whole database. The cost of
+#: that scope, documented in README.rst rather than buried: a pair an earlier
+#: version stored in *both* directions and that no load has covered still has
+#: two relationships, so one per unordered pair is a guarantee about the pairs
+#: this release has written, not about every pair in an accumulated graph.
+#:
+#: Every property is carried over, not just the ones this pipeline writes, so
+#: nothing anyone has added to a relationship is lost. That holds only because
+#: :data:`_CONFLICTING_PAIR_PROPERTIES` has already ruled out the case where
+#: both relationships carry the same property with *different* values, which
+#: ``+=`` would resolve by overwriting before ``DELETE`` destroyed the evidence.
+#: ``documents`` is exempt and re-set to the union of both, being a set and
+#: accumulated everywhere else.
+_NORMALISE_PAIR_DIRECTION = f"""
+UNWIND $pairs AS pair
+MATCH (a:Compound {{public_id: pair.end_id}})
+      -[r:{PAIR_RELATIONSHIP}]->
+      (b:Compound {{public_id: pair.start_id}})
+MERGE (b)-[c:{PAIR_RELATIONSHIP}]->(a)
+WITH r, c, coalesce(c.{provenance.DOCUMENTS}, [])
+     + [d IN coalesce(r.{provenance.DOCUMENTS}, [])
+        WHERE NOT d IN coalesce(c.{provenance.DOCUMENTS}, [])] AS merged
+SET c += properties(r)
+SET c.{provenance.DOCUMENTS} = merged
+DELETE r
+RETURN count(*) AS normalised
+"""
+
+#: Properties that both relationships of a reciprocal pair carry with different
+#: values, which is the one case where folding one into the other cannot keep
+#: both. Read-only, and run before any write, so a graph that would lose
+#: something is refused rather than half-migrated.
+#:
+#: ``documents`` is excluded because it has a conflict policy -- the union --
+#: and so does not conflict. Anything else does: the migration has no way to
+#: know whether ``annotation: 'reviewed'`` or ``annotation: 'pending'`` is the
+#: one to keep, and picking silently is the kind of quiet loss this whole
+#: relationship was rewritten to stop.
+_CONFLICTING_PAIR_PROPERTIES = f"""
+UNWIND $pairs AS pair
+MATCH (a:Compound {{public_id: pair.end_id}})
+      -[stale:{PAIR_RELATIONSHIP}]->
+      (b:Compound {{public_id: pair.start_id}})
+MATCH (b)-[live:{PAIR_RELATIONSHIP}]->(a)
+UNWIND [k IN keys(stale)
+        WHERE k <> '{provenance.DOCUMENTS}'
+          AND k IN keys(live)
+          AND live[k] <> stale[k]] AS property
+RETURN b.public_id AS start_id, a.public_id AS end_id, property,
+       toString(live[property]) AS live_value,
+       toString(stale[property]) AS stale_value
+"""
 
 
 def connect(settings: Settings | None = None) -> Driver:
@@ -181,6 +258,467 @@ def create_constraints(driver: Driver, settings: Settings | None = None) -> None
     _logger.info("Constraints and indexes are in place")
 
 
+class ConflictingPairProperties(RuntimeError):
+    """One matched pair carries one property with two different values.
+
+    Raised before anything is written, so the graph is left exactly as it was
+    and the person can decide which value to keep. Two cases reach it: the graph
+    holds the pair as two reciprocal relationships whose properties disagree,
+    and the incoming frame holds the pair as two rows whose properties disagree.
+    Both are the same problem -- folding two records into one when they do not
+    agree on what the pair is -- and neither has an answer this code can pick.
+    The comment on this module's ``_CONFLICTING_PAIR_PROPERTIES`` says why.
+    """
+
+
+class UnreadablePairFrame(ValueError):
+    """A cell of a matched-pair frame cannot be read as the property it names.
+
+    Raised before anything is written. The two cases are a list that arrived as
+    text and a count that is not a number; both come from reading an export back
+    from CSV, where every cell is a string.
+    """
+
+
+class UnreadableListProperty(UnreadablePairFrame):
+    """A list-valued property arrived as text rather than as a list.
+
+    What a CSV round trip does to ``documents``: ``to_csv`` writes the list's
+    ``repr`` and ``read_csv`` hands back the string ``"['CHEMBL3301361']"``.
+    Guessing at the text would mean a parser deciding what counts as a document
+    id, and reading it as "no documents" would quietly drop provenance, so the
+    frame is refused and the caller is told how to convert it.
+    """
+
+
+class UnreadableContextCount(UnreadablePairFrame):
+    """``context_count`` holds something that is not a number.
+
+    Unlike a list, the text form of a count is unambiguous, so it is converted
+    rather than refused; this is for a value that is not a number at all.
+    """
+
+
+def _reject_unreadable_lists(frame: pd.DataFrame) -> None:
+    """Refuse a frame whose list-valued properties are strings.
+
+    Checked before anything else, including the early return for a frame with
+    no duplicate pairs, because the hazard is not the folding: a string cell
+    survives the fold untouched and then reaches Cypher, where appending to a
+    list property with ``[d IN row.documents ...]`` over a string is a type
+    error at best. The fold made it worse rather than causing it -- a string is
+    neither list nor tuple, so the union saw no documents and wrote an empty
+    list over whatever the relationship held.
+    """
+    for column in ACCUMULATING_PROPERTIES:
+        if column not in frame.columns:
+            continue
+        for position, value in enumerate(frame[column]):
+            if value is None or isinstance(value, (list, tuple)):
+                continue
+            if _is_missing(value):
+                continue
+            raise UnreadableListProperty(
+                f"Column {column!r} of the matched-pair frame holds "
+                f"{value!r} at row {position}, which is text and not a list. "
+                f"A CSV written by an earlier run stores the list's repr, and "
+                f"reading it back gives the text; nothing has been written. "
+                f"Convert the column before loading, for example with "
+                f"ast.literal_eval, or re-export from the mmpdb database, "
+                f"which yields lists directly."
+            )
+
+
+def _refuse_count(column: pd.Series, bad: pd.Series, because: str) -> None:
+    """Raise for the first offending cell, found by position and not by label.
+
+    ``idxmax`` returns the index *label*, which is not a row number: on a frame
+    indexed ``['x', 'y', 'z']`` it gave ``'z'`` and ``int('z')`` raised a bare
+    ``ValueError``, and on the repeated index that ``concat`` produces, looking
+    the label up returned several cells and printed them all as "the" value.
+    """
+    positions = bad.to_numpy().nonzero()[0]
+    if not len(positions):
+        return
+    position = int(positions[0])
+    value = column.iloc[position]
+    # numpy scalars repr as np.float64(1.5), which is noise in a message meant
+    # to point at a cell of someone's export.
+    value = value.item() if hasattr(value, "item") else value
+    raise UnreadableContextCount(
+        f"Column 'context_count' of the matched-pair frame holds "
+        f"{value!r} at row {position} (of "
+        f"{len(positions)} such), which is {because}. It is a count of mmpdb "
+        f"pair rows, so it has to be a whole number of them and cannot be "
+        f"negative; nothing has been written. Correct the export, or "
+        f"re-export from the mmpdb database."
+    )
+
+
+def _numeric_context_count(frame: pd.DataFrame) -> pd.DataFrame:
+    """Make ``context_count`` a whole non-negative number, or refuse the frame.
+
+    A CSV read with ``dtype=str`` hands the counts back as text, and two of
+    those summed concatenate rather than add: 2 and 3 became ``'23'``. A single
+    row escaped the fold entirely and reached Neo4j as a string, so the property
+    was stored as text and every comparison and aggregation over it in the
+    documented queries silently did the wrong thing.
+
+    Converted rather than only rejected, because the text is unambiguous here --
+    a count is an integer, with none of the "what is a document id" question a
+    list of strings raises -- and left as a nullable integer so that a pair with
+    no count keeps none.
+
+    The values are then checked, on *both* paths, rather than only the ones that
+    arrived as text. A number that is already numeric can still be no possible
+    count: 1.5 and 2.0 summed to 3.5, -1.0 came through unchanged, ``True`` and
+    ``False`` converted to 1 and 0, and the string ``'1.5'`` reached
+    ``astype("Int64")`` and raised a bare ``TypeError`` about casting rather
+    than saying what was wrong with the data. Each of those is now
+    :exc:`UnreadableContextCount` with the offending cell named.
+    """
+    if "context_count" not in frame.columns:
+        return frame
+    column = frame["context_count"]
+    present = column.notna()
+
+    # A bool is an int in Python's arithmetic but not a count of anything, and
+    # to_numeric turns it into 1 or 0 without complaint. Caught by dtype for a
+    # bool column and element-wise for an object column holding Python bools.
+    is_bool = pd.Series(
+        [isinstance(v, bool) for v in column], index=column.index
+    ) if column.dtype == object else pd.Series(
+        pd.api.types.is_bool_dtype(column), index=column.index
+    )
+    _refuse_count(column, is_bool & present, "true or false and not a number")
+
+    if pd.api.types.is_numeric_dtype(column):
+        numeric = column
+    else:
+        numeric = pd.to_numeric(column, errors="coerce")
+        # An empty cell is an absence, as a missing one is, not a bad value.
+        blank = column.astype(str).str.strip() == ""
+        _refuse_count(column, numeric.isna() & present & ~blank, "not a number")
+        present = present & ~blank
+
+    as_float = pd.to_numeric(numeric, errors="coerce").astype(float)
+    _refuse_count(column, present & ~np.isfinite(as_float), "not a finite number")
+    _refuse_count(column, present & (as_float < 0), "negative")
+    _refuse_count(
+        column, present & np.isfinite(as_float) & (as_float % 1 != 0),
+        "not a whole number",
+    )
+    if pd.api.types.is_integer_dtype(column) and not isinstance(
+        column.dtype, pd.api.extensions.ExtensionDtype
+    ):
+        # Already a plain integer column and every value has passed: leave the
+        # frame exactly as the export produced it.
+        return frame
+    return frame.assign(context_count=as_float.astype("Int64"))
+
+
+def _incoming_pair_conflicts(
+    ordered: pd.DataFrame, properties: Sequence[str]
+) -> list[dict]:
+    """Pairs whose rows disagree on a property, before anything is folded.
+
+    Read-only. Needed because folding two rows into one has to answer what the
+    pair's properties are, and where the rows disagree there is no answer: the
+    earlier version of this returned null, which is not "unknown" to the write
+    that follows but ``SET r.property = null``, i.e. remove whatever the graph
+    held. Reported here with the pair and both values so the caller can fix the
+    export rather than discovering a property had gone.
+
+    ``documents`` is exempt, having the union as its policy, and so is
+    ``context_count``, whose rows are counts over disjoint sets of ``pair`` rows
+    and so sum rather than conflict.
+    """
+    checked = [
+        c for c in properties
+        if c not in ACCUMULATING_PROPERTIES and c != "context_count"
+    ]
+    if not checked:
+        return []
+    grouped = ordered.groupby(["start_id", "end_id"], sort=False)
+    conflicts: list[dict] = []
+    for column in checked:
+        try:
+            counts = grouped[column].nunique(dropna=True)
+        except TypeError as exc:
+            # unique() hashes, so a column of lists cannot be compared at all.
+            raise ConflictingPairProperties(
+                f"Column {column!r} of the matched-pair frame holds values "
+                f"that cannot be compared ({exc}), so rows for one pair cannot "
+                f"be folded into one relationship. Only "
+                f"{', '.join(ACCUMULATING_PROPERTIES)} is merged as a list; "
+                f"nothing has been written."
+            ) from exc
+        for start, end in counts[counts > 1].index:
+            values = ordered.loc[
+                (ordered["start_id"] == start) & (ordered["end_id"] == end), column
+            ].dropna().unique()
+            conflicts.append({
+                "start_id": start, "end_id": end, "property": column,
+                "values": [str(v) for v in values],
+            })
+    return conflicts
+
+
+def canonical_pair_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Order each row's two compound ids and group on the ordered pair.
+
+    The export query already does this, so for a frame this pipeline produced
+    the result is the frame itself. It is done again here because the *loader*
+    is what must not create a duplicate, and it cannot assume its input is
+    canonical: a frame from a CSV an older version wrote holds mmpdb's order,
+    and passing those rows to a directed ``MERGE`` recreates exactly the pair of
+    relationships this release exists to collapse -- on the second load of a
+    reverse-only row, even without a reciprocal in the frame.
+
+    ``documents`` is unioned, as it is everywhere else. ``context_count`` is
+    summed only where *every* row of a group has one, because the counts are
+    over disjoint sets of ``pair`` rows and so add up; where none has one the
+    result has none, and where only some do the answer is unknown and is left
+    empty rather than invented by treating the others as zero.
+
+    Raises :exc:`ConflictingPairProperties` where the rows for one pair disagree
+    on any other property, and :exc:`UnreadableListProperty` where a list-valued
+    property arrived as text. Both are raised before the caller writes anything.
+    """
+    if frame.empty or not {"start_id", "end_id"} <= set(frame.columns):
+        return frame
+
+    _reject_unreadable_lists(frame)
+    frame = _numeric_context_count(frame)
+
+    ordered = frame.copy()
+    start = ordered["start_id"].astype(str)
+    end = ordered["end_id"].astype(str)
+    swap = start > end
+    ordered["start_id"] = start.where(~swap, end)
+    ordered["end_id"] = end.where(~swap, start)
+    if not ordered.duplicated(subset=["start_id", "end_id"]).any():
+        return ordered
+
+    others = [c for c in ordered.columns if c not in ("start_id", "end_id")]
+    conflicts = _incoming_pair_conflicts(ordered, others)
+    if conflicts:
+        shown = "; ".join(
+            f"{c['start_id']}/{c['end_id']} {c['property']}="
+            f"{' against '.join(repr(v) for v in c['values'])}"
+            for c in conflicts[:5]
+        )
+        raise ConflictingPairProperties(
+            f"{len(conflicts)} matched pair(s) arrive as two rows carrying the "
+            f"same property with different values, so folding them into one "
+            f"relationship would discard a value: {shown}"
+            f"{', ...' if len(conflicts) > 5 else ''}. Nothing has been "
+            f"written. Reconcile the rows in the export and load again; only "
+            f"{', '.join(ACCUMULATING_PROPERTIES)} is merged automatically, "
+            f"and context_count is summed."
+        )
+
+    def _fold(group: pd.Series):
+        if group.name in ACCUMULATING_PROPERTIES:
+            seen: list[str] = []
+            for value in group:
+                for document in value if isinstance(value, (list, tuple)) else []:
+                    if document not in seen:
+                        seen.append(document)
+            return seen
+        if group.name == "context_count":
+            return group.sum() if group.notna().all() else None
+        # Any other property: one value, the rows having been checked to agree
+        # on it, or nothing where no row has one.
+        distinct = group.dropna().unique()
+        return distinct[0] if len(distinct) else None
+
+    folded = (
+        ordered.groupby(["start_id", "end_id"], as_index=False, sort=False)[others]
+        .agg(_fold)
+        if others
+        else ordered.drop_duplicates(subset=["start_id", "end_id"])
+    )
+    _logger.warning(
+        "Matched pairs: %d of %d incoming rows were not in the canonical order; "
+        "they have been ordered and grouped into %d, so the load cannot create "
+        "a second relationship between one pair of compounds. A frame from an "
+        "export older than this release holds mmpdb's order; re-export it to "
+        "get context_count as well.",
+        int(swap.sum()), len(ordered), len(folded),
+    )
+    return folded.reset_index(drop=True)
+
+
+def _has_pair_columns(frame: pd.DataFrame) -> bool:
+    return not frame.empty and {"start_id", "end_id"} <= set(frame.columns)
+
+
+def _pair_batches(pairs: list[dict], size: int) -> Iterator[list[dict]]:
+    for start in range(0, len(pairs), size):
+        yield pairs[start:start + size]
+
+
+def _pair_endpoints(frame: pd.DataFrame) -> list[dict]:
+    """The ``{start_id, end_id}`` rows the migration looks the reverse of up.
+
+    A row whose two ids are equal is left out. Its "reverse" is the very
+    relationship it names, so the migration would match a compound's
+    relationship to itself, merge it with itself and then delete it. mmpdb does
+    not produce such a pair -- ``compound1_id`` and ``compound2_id`` are
+    different compounds -- but a caller passing frames of its own can, and
+    destroying the relationship is the worst available answer.
+    """
+    return [
+        {"start_id": str(start), "end_id": str(end)}
+        for start, end in zip(frame["start_id"], frame["end_id"], strict=True)
+        if str(start) != str(end)
+    ]
+
+
+def check_pair_property_conflicts(
+    driver: Driver,
+    frame: pd.DataFrame,
+    settings: Settings | None = None,
+    *,
+    before_any_write: bool = True,
+) -> None:
+    """Refuse, before anything is written, a graph the migration cannot fold.
+
+    Read-only. Raises :exc:`ConflictingPairProperties` where the graph holds one
+    of ``frame``'s pairs as two reciprocal relationships carrying the same
+    property with different values, naming the pair, the property and both
+    values.
+
+    Separate from :func:`normalise_pair_direction`, and run over *every* batch
+    before that function writes anything, because each ``session.run`` is its
+    own auto-commit transaction: checking a batch and then migrating it, batch
+    by batch, left the batches before the conflict migrated and committed while
+    the exception said nothing had been written. Neo4j has no transaction that
+    could span the whole migration at any realistic size, so the guarantee has
+    to come from reading everything first and only then writing.
+
+    :func:`load_frames` calls this before its own first write, so a load that
+    will be refused has not created a node or a constraint either. That is what
+    ``before_any_write`` reports: the call :func:`normalise_pair_direction`
+    makes for itself passes ``False``, because a conflict that appears between
+    the two checks is caught after the load has committed nodes, and the message
+    should not then claim the graph is untouched.
+
+    **One writer at a time.** The guarantee is about this load, not about the
+    database: it reads every pair first and only then writes, so it cannot
+    half-migrate on a conflict that was already there. It does not isolate the
+    pairs between the check and the migration, which Neo4j could only do in a
+    transaction spanning the whole migration -- not available at this size. A
+    conflict another process introduces in that window is either caught by the
+    second check, after nodes have been written, or folded by the migration
+    without being seen. Nothing else should be editing the ``IS_MMP_OF``
+    relationships of the pairs a load covers while it runs.
+    """
+    settings = settings or get_settings()
+    pairs = _pair_endpoints(frame) if _has_pair_columns(frame) else []
+    if not pairs:
+        return
+    conflicts: list[dict] = []
+    with driver.session(database=settings.neo4j_database) as session:
+        for batch in _pair_batches(pairs, settings.batch_size):
+            conflicts += [
+                dict(record)
+                for record in session.run(_CONFLICTING_PAIR_PROPERTIES, pairs=batch)
+            ]
+    if not conflicts:
+        return
+    shown = "; ".join(
+        f"{c['start_id']}/{c['end_id']} {c['property']}="
+        f"{c['live_value']!r} against {c['stale_value']!r}"
+        for c in conflicts[:5]
+    )
+    raise ConflictingPairProperties(
+        f"{len(conflicts)} matched pair(s) are stored as two relationships "
+        f"carrying the same property with different values, so folding them "
+        f"into one would discard a value: {shown}"
+        f"{', ...' if len(conflicts) > 5 else ''}. "
+        + ("Nothing has been written. " if before_any_write else
+           f"No {PAIR_RELATIONSHIP} has been migrated, but a load that had "
+           f"already begun may have written nodes or other relationships "
+           f"before this. ")
+        + f"Reconcile or remove the property on one of each pair's two "
+        f"{PAIR_RELATIONSHIP} relationships and load again; only "
+        f"{', '.join(ACCUMULATING_PROPERTIES)} is merged automatically."
+    )
+
+
+def normalise_pair_direction(
+    driver: Driver,
+    frame: pd.DataFrame,
+    settings: Settings | None = None,
+) -> int:
+    """Put the pairs ``frame`` is about to write the canonical way round.
+
+    Returns how many relationships moved. Run immediately before those rows are
+    written, so that a graph loaded before the ordering convention existed is
+    brought up to it for exactly those pairs instead of gaining a second
+    relationship beside each stale one. The comment on this module's
+    ``_NORMALISE_PAIR_DIRECTION`` says why the ``MERGE`` cannot do this itself,
+    and why this is scoped to the frame rather than to the graph.
+
+    Idempotent: once a pair is stored the canonical way round there is no
+    reverse of it left to match, so a second run moves nothing.
+
+    A relationship moved here keeps every property it had, so nothing is lost.
+    Where that cannot be honoured -- a reciprocal pair carrying one property
+    with two different values -- :exc:`ConflictingPairProperties` is raised by
+    :func:`check_pair_property_conflicts`, over every batch, before this writes
+    anything at all, rather than one value being chosen silently.
+
+    What it cannot do is invent a ``context_count`` for a relationship that
+    never had one: the count was never recorded and cannot be recovered from the
+    graph. The pairs in this frame gain one from the load that follows; any
+    other pair keeps none until its documents are rebuilt.
+    """
+    settings = settings or get_settings()
+    if not _has_pair_columns(frame):
+        return 0
+
+    pairs = _pair_endpoints(frame)
+    if not pairs:
+        return 0
+    # Every batch, read-only, before the first one is written. Checking and
+    # then migrating batch by batch committed the batches before a conflict,
+    # because each session.run is its own auto-commit transaction.
+    check_pair_property_conflicts(driver, frame, settings, before_any_write=False)
+    normalised = 0
+    with driver.session(database=settings.neo4j_database) as session:
+        for batch in _pair_batches(pairs, settings.batch_size):
+            # One statement, so a relationship is never left deleted with its
+            # replacement unwritten.
+            result = session.run(_NORMALISE_PAIR_DIRECTION, pairs=batch)
+            normalised += result.single()["normalised"]
+            result.consume()
+
+        if not normalised:
+            _logger.info(
+                "Matched pairs: every %s this load writes is already stored the "
+                "canonical way round", PAIR_RELATIONSHIP,
+            )
+            return 0
+        countless = session.run(
+            f"MATCH ()-[r:{PAIR_RELATIONSHIP}]->() WHERE r.context_count IS NULL "
+            "RETURN count(r) AS c"
+        ).single()["c"]
+    _logger.warning(
+        "Matched pairs: moved %d %s stored against the ordering convention, "
+        "folding each into the relationship already there where there was one. "
+        "A graph loaded before the convention existed holds them in mmpdb's "
+        "order, and loading over them would otherwise have added a second "
+        "relationship beside each one. %d %s in the graph now carry no "
+        "context_count; the pairs in this load gain one from it, and any other "
+        "keeps none until its documents are rebuilt.",
+        normalised, PAIR_RELATIONSHIP, countless, PAIR_RELATIONSHIP,
+    )
+    return normalised
+
+
 def load_frames(
     frames: dict[str, pd.DataFrame],
     settings: Settings | None = None,
@@ -194,13 +732,40 @@ def load_frames(
     written: dict[str, int] = {}
 
     try:
+        # Before create_constraints, which is itself a write, and before any
+        # node: a load that is going to be refused must not have changed the
+        # graph at all, and the refusal says so. The fold is done here too, so
+        # a frame that cannot be folded is refused for the same reason and at
+        # the same point, and so that it is not done twice.
+        #
+        # Keyed on the query, not the spec's position, and only for a frame
+        # that is actually present and not empty: the default spec names the
+        # pair relationship whatever the export holds, which is how testing the
+        # spec came to run the migration for a load with no pair rows at all.
+        pair_frames = {
+            item["query"]: canonical_pair_frame(frames[item["query"]])
+            for item in spec
+            if item["kind"] == "edges" and item["type"] == PAIR_RELATIONSHIP
+            and frames.get(item["query"]) is not None
+            and not frames[item["query"]].empty
+        }
+        for pair_frame in pair_frames.values():
+            check_pair_property_conflicts(driver, pair_frame, settings)
+
         create_constraints(driver, settings)
         for item in spec:
-            frame = frames.get(item["query"])
+            frame = pair_frames.get(item["query"], frames.get(item["query"]))
             if frame is None or frame.empty:
                 _logger.warning("Nothing to load for %s", item["query"])
                 written[item["query"]] = 0
                 continue
+
+            if item["kind"] == "edges" and item["type"] == PAIR_RELATIONSHIP:
+                # Immediately before this frame is written. Both steps are
+                # scoped to the rows in hand -- see canonical_pair_frame and
+                # normalise_pair_direction -- so a load writes no pair it was
+                # not given and touches no pair it does not write.
+                normalise_pair_direction(driver, frame, settings)
 
             properties = list(frame.columns)
             if item["kind"] == "nodes":

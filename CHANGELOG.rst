@@ -310,6 +310,105 @@ Test fixture builder
   had no tests.
 - CI checks the built fixture is usable before publishing it, and the
   ``fixture`` job has a 30-minute timeout.
+- **A graph loaded before this change is brought up to the convention for the
+  pairs each load writes**, rather than gaining a second relationship beside each
+  stale one. ``edge_query()`` MERGEs a *directed* pattern, so a pair the graph
+  already holds the other way round is not matched and the canonical
+  relationship would be created beside it: four relationships for two partners
+  where there had been three, the stale ones with no ``context_count``, and the
+  documented undirected lookup returning each partner twice.
+- New ``canonical_pair_frame()`` orders and groups the rows the loader is
+  *given*, unioning ``documents``. The export query already does this, so for a
+  frame this pipeline produced it changes nothing; the loader repeats it because
+  the loader is what must not create a duplicate, and a frame from a CSV an older
+  version wrote holds mmpdb's order -- those rows passed to a directed ``MERGE``
+  recreate both relationships, on the second load even for a reverse-only row.
+  ``context_count`` is summed only where every row of a group has one, and left
+  empty where only some do, rather than invented by reading the others as zero.
+- New ``normalise_pair_direction()`` then moves any relationship the graph holds
+  the other way round *for those pairs* onto the canonical direction, folding it
+  into the relationship already there where there is one. **Scoped to the rows
+  the load writes**, both endpoints looked up by key: a load reads and writes no
+  pair it was not given, so running the suite -- or any load -- cannot rewrite
+  relationships belonging to unrelated data, which a graph-wide ``MATCH`` did.
+  It runs after the missing/empty check and immediately before the pair rows are
+  written, not up front on the strength of the spec, which names the
+  relationship whatever the export holds. Idempotent, and it logs how many it
+  moved.
+- A pair no load covers keeps whichever direction it was stored in, so
+  ``start_id <= end_id`` is a property of the export and not an invariant of an
+  accumulated graph, which ``README.rst`` says plainly. **One relationship per
+  unordered pair is therefore a guarantee about a graph built by this release,
+  not about every pair in one carried over from an earlier version:** a pair an
+  earlier version stored in both directions and that no load has covered still
+  has two relationships, and the undirected lookup returns that partner twice.
+  ``README.rst`` and ``docs/index.rst`` now say so, recommend ``DISTINCT`` for
+  partner lookups and ``count(DISTINCT x)`` for degree until every affected
+  document has been reloaded, and give the Cypher that counts the pairs still in
+  that state.
+- **A property conflict is refused, not resolved.** Folding a reciprocal pair
+  keeps every property, not only the ones this pipeline writes. Where both
+  relationships carry the same property with *different* values there is no way
+  to know which to keep, and ``SET c += properties(r)`` followed by ``DELETE``
+  would overwrite one and destroy the evidence. New
+  ``ConflictingPairProperties`` is raised, with the property and both values
+  named. ``documents`` is exempt, the union being its policy. The same holds for
+  two incoming rows for one pair that disagree on a property: they are refused
+  with the pair, property and both values named, rather than folded to a null --
+  which is not an absence to the write that follows but ``SET r.property =
+  null``, removing whatever the graph held.
+- **Nothing is written before that refusal.** The conflict check is read-only
+  and now runs over every batch, and over every pair frame, before the load's
+  first write -- before ``create_constraints`` and before the first node. Each
+  statement the driver sends is its own auto-commit transaction and no
+  transaction could span a migration of this size, so checking a batch and then
+  migrating it left the batches before a conflict committed while the exception
+  said nothing had been written, and ``load_frames`` had already updated nodes.
+  Split out as ``check_pair_property_conflicts()``.
+- **``context_count`` is coerced to a nullable integer, or refused.** Read back
+  from CSV the counts are text, and ``sum()`` over text concatenates rather than
+  adds: 2 and 3 gave ``'23'``. A single row skipped the grouping altogether and
+  reached Neo4j as a string, so the property was stored as text and every
+  comparison and aggregation over it in the documented queries silently did the
+  wrong thing. A value that is not a number raises new
+  ``UnreadableContextCount``. A frame the export itself produced is already
+  numeric and is left untouched.
+- Being numeric is not by itself being a count, so the *values* are checked on
+  both paths and not only on the one that arrived as text: 1.5 and 2.0 summed
+  to 3.5, -1.0 passed through unchanged, ``True`` and ``False`` became 1 and 0,
+  and the string ``'1.5'`` reached ``astype("Int64")`` and raised a bare
+  ``TypeError`` about casting rather than naming the data. A fractional,
+  negative, infinite or boolean value is now ``UnreadableContextCount`` with
+  the cell and its row number; an empty cell stays an absence.
+- The offending cell is located by position rather than by index label.
+  ``idxmax`` returns the label, so a frame indexed ``['x','y','z']`` raised
+  ``ValueError: invalid literal for int() with base 10: 'z'`` instead of the
+  real error, and on the repeated index ``concat`` produces, looking the label
+  up returned every matching cell and printed them all as the value.
+- **The exclusive-writer assumption is documented** rather than implied. The
+  check is a guarantee about a load -- it reads every pair before writing any,
+  so it cannot half-migrate on a conflict already present -- not a lock on those
+  pairs, which Neo4j could only give in a transaction spanning the whole
+  migration. A conflict introduced between the check and the migration is caught
+  by the second check, after nodes have been written, or folded unseen. The
+  message now says "nothing has been written" only for the check that runs
+  before the load's first write.
+- **A list property that arrived as text is refused** rather than read as an
+  absence. ``to_csv`` writes a list's ``repr`` and ``read_csv`` gives back the
+  string ``"['CHEMBL3301361']"``; the union saw neither list nor tuple and wrote
+  an empty list over the provenance, and a string that reached Cypher untouched
+  is a type error in the list append. New ``UnreadableListProperty`` names the
+  column and the cell and suggests ``ast.literal_eval``. Checked before the
+  early return for a frame with no duplicate pairs, which skipped the fold
+  entirely.
+- It cannot invent a ``context_count`` for a pair the current build does not
+  cover -- the count was never recorded and cannot be recovered from the graph
+  -- so those relationships carry none and the log says how many. Rebuilding the
+  documents concerned gives them one; no rebuild is needed for the direction.
+- A row whose two compound ids are equal is left out of the normalisation: its
+  "reverse" is the relationship it names, which would be merged with itself and
+  then deleted. mmpdb pairs two different compounds, so its own exports hold no
+  such row, but a caller passing frames of its own can.
 
 Version 0.2.0
 =============

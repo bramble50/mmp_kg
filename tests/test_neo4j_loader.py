@@ -8,6 +8,7 @@ at a server, otherwise they skip.
 
 from __future__ import annotations
 
+import ast
 import os
 
 import pandas as pd
@@ -774,3 +775,656 @@ def test_context_count_reaches_the_graph(driver, pair_mmpdb):
     p1, p2, p3 = _PAIR_COMPOUNDS
     assert counts == {tuple(sorted((p1, p2))): 2, tuple(sorted((p1, p3))): 1}
     assert sum(counts.values()) == len(_PAIR_ROWS)
+
+
+#: The graph as the loader left it before the ordering convention existed: one
+#: relationship per *ordered* pair, in mmpdb's own order, with no
+#: ``context_count``. ``p2 -> p1`` and ``p3 -> p1`` are both stored against the
+#: convention, the first as one half of a reciprocal pair and the second on its
+#: own, and the two compounds of the reciprocal pair were measured in different
+#: documents so that the union can be checked.
+_SEED_A_LEGACY_GRAPH = """
+MERGE (a:Compound {public_id: $p1})
+MERGE (b:Compound {public_id: $p2})
+MERGE (c:Compound {public_id: $p3})
+MERGE (a)-[r1:IS_MMP_OF]->(b) SET r1.documents = [$doc_a]
+MERGE (b)-[r2:IS_MMP_OF]->(a) SET r2.documents = [$doc_b]
+MERGE (c)-[r3:IS_MMP_OF]->(a) SET r3.documents = [$doc_a]
+"""
+
+
+def test_reloading_a_graph_from_before_the_convention_adds_no_second_edge(
+    driver, pair_mmpdb
+):
+    """The upgrade path. ``MERGE`` matches a directed pattern, so a pair the
+    graph already holds the other way round is not found and a second
+    relationship is created beside it: four relationships for two partners, the
+    stale ones with no ``context_count``, and the documented undirected lookup
+    returning each partner twice. The load normalises the direction first.
+
+    Loaded twice, because the second load is the one that would find the
+    relationships the first left behind.
+    """
+    drv, settings = driver
+    p1, p2, p3 = _PAIR_COMPOUNDS
+
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run(_SEED_A_LEGACY_GRAPH, p1=p1, p2=p2, p3=p3,
+              doc_a=DOC_A, doc_b=DOC_B).consume()
+        seeded = s.run(
+            "MATCH (c:Compound {public_id: $id})-[r:IS_MMP_OF]-(x) "
+            "RETURN count(r) AS n", id=p1,
+        ).single()["n"]
+    assert seeded == 3, "the legacy graph has to hold three ordered pairs"
+
+    built = pair_mmpdb(_PAIR_COMPOUNDS, _PAIR_ROWS)
+    _load_pair_export(drv, settings, built)
+    _load_pair_export(drv, settings, built)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = s.run(
+            "MATCH (c:Compound {public_id: $id})-[r:IS_MMP_OF]-(x:Compound) "
+            "RETURN count(r) AS relationships, "
+            "count(DISTINCT x) AS partners", id=p1,
+        ).single()
+        edges = {
+            tuple(sorted((r["a"], r["b"]))): (r["context_count"], sorted(r["documents"]))
+            for r in s.run(
+                "MATCH (a:Compound)-[r:IS_MMP_OF]->(b:Compound) "
+                "WHERE a.public_id STARTS WITH $p "
+                "RETURN a.public_id AS a, b.public_id AS b, "
+                # coalesce so that a stale relationship, which carries neither
+                # property, still reads and the assertions below are what
+                # reports the failure rather than a TypeError here.
+                "r.context_count AS context_count, "
+                "coalesce(r.documents, []) AS documents",
+                p=PREFIX)
+        }
+
+    # Multiplicity: two partners, one relationship each, not four.
+    assert row["relationships"] == 2
+    assert row["partners"] == 2
+    # Counts: the stale relationships were folded in, not left beside the new
+    # ones, so each pair carries the count its pair rows give it.
+    assert edges == {
+        tuple(sorted((p1, p2))): (2, sorted([DOC_A, DOC_B])),
+        tuple(sorted((p1, p3))): (1, [DOC_A]),
+    }
+
+
+
+def test_normalise_pair_direction_is_idempotent(driver):
+    """A graph already on the convention is not rewritten."""
+    drv, settings = driver
+    p1, p2, p3 = _PAIR_COMPOUNDS
+
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run(_SEED_A_LEGACY_GRAPH, p1=p1, p2=p2, p3=p3,
+              doc_a=DOC_A, doc_b=DOC_B).consume()
+
+    pairs = pd.DataFrame([{"start_id": p1, "end_id": p2},
+                          {"start_id": p1, "end_id": p3}])
+    assert neo4j_loader.normalise_pair_direction(drv, pairs, settings) == 2
+    assert neo4j_loader.normalise_pair_direction(drv, pairs, settings) == 0
+
+    with drv.session(database=settings.neo4j_database) as s:
+        wrong_way = s.run(
+            "MATCH (a:Compound)-[r:IS_MMP_OF]->(b:Compound) "
+            "WHERE a.public_id STARTS WITH $p AND a.public_id > b.public_id "
+            "RETURN count(r) AS c", p=PREFIX,
+        ).single()["c"]
+    assert wrong_way == 0
+
+
+
+def test_normalising_keeps_properties_it_does_not_know_about(driver):
+    """Nothing anyone added to a relationship is lost when it is moved."""
+    drv, settings = driver
+    p1, p2 = _PAIR_COMPOUNDS[:2]
+
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run(
+            "MERGE (a:Compound {public_id: $p1}) MERGE (b:Compound {public_id: $p2}) "
+            "MERGE (b)-[r:IS_MMP_OF]->(a) SET r.documents = [$doc], r.annotation = 'keep'",
+            p1=p1, p2=p2, doc=DOC_A,
+        ).consume()
+
+    neo4j_loader.normalise_pair_direction(
+        drv, pd.DataFrame([{"start_id": p1, "end_id": p2}]), settings
+    )
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = s.run(
+            "MATCH (a:Compound {public_id: $p1})-[r:IS_MMP_OF]->(b:Compound {public_id: $p2}) "
+            "RETURN r.annotation AS annotation, r.documents AS documents",
+            p1=p1, p2=p2,
+        ).single()
+    assert row["annotation"] == "keep"
+    assert row["documents"] == [DOC_A]
+
+
+
+def test_an_unrelated_reverse_pair_is_left_alone(driver, pair_mmpdb):
+    """The migration touches no pair the load does not write.
+
+    It used to ``MATCH`` every reversed pair in the database, which meant that
+    running the suite -- or any load at all -- rewrote and deleted
+    relationships belonging to data it had nothing to do with, and the fixture's
+    prefix-scoped teardown could not put them back.
+    """
+    drv, settings = driver
+    outsider_a, outsider_b = f"{PREFIX}zz-outsider-b", f"{PREFIX}zz-outsider-a"
+
+    with drv.session(database=settings.neo4j_database) as s:
+        # Stored the wrong way round (…-b -> …-a) and in no incoming frame.
+        s.run(
+            "MERGE (a:Compound {public_id: $a}) MERGE (b:Compound {public_id: $b}) "
+            "MERGE (a)-[r:IS_MMP_OF]->(b) SET r.documents = [$doc], r.annotation = 'untouched'",
+            a=outsider_a, b=outsider_b, doc=DOC_A,
+        ).consume()
+
+    _load_pair_export(drv, settings, pair_mmpdb(_PAIR_COMPOUNDS, _PAIR_ROWS))
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = s.run(
+            "MATCH (a:Compound {public_id: $a})-[r:IS_MMP_OF]->(b:Compound {public_id: $b}) "
+            "RETURN r.annotation AS annotation, r.documents AS documents",
+            a=outsider_a, b=outsider_b,
+        ).single()
+        total = s.run(
+            "MATCH (a:Compound {public_id: $a})-[r:IS_MMP_OF]-(:Compound) "
+            "RETURN count(r) AS c", a=outsider_a,
+        ).single()["c"]
+
+    assert row is not None, "the unrelated relationship was rewritten or deleted"
+    assert row["annotation"] == "untouched"
+    assert row["documents"] == [DOC_A]
+    assert total == 1
+
+
+
+def test_a_load_with_no_pair_rows_touches_no_pair(driver, pair_mmpdb):
+    """The guard used to read the spec, which names the pair relationship
+    whatever the export holds, so a load with no pair rows still rewrote the
+    graph's pairs. It now reads the frame."""
+    drv, settings = driver
+    p1, p2, p3 = _PAIR_COMPOUNDS
+
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run(_SEED_A_LEGACY_GRAPH, p1=p1, p2=p2, p3=p3,
+              doc_a=DOC_A, doc_b=DOC_B).consume()
+
+    # The default spec, which names IS_MMP_OF, but nothing to load for it:
+    # once with the frame absent, once with it present and empty.
+    for frames in ({}, {"get_compound_compound_edges": pd.DataFrame()}):
+        written = neo4j_loader.load_frames(frames, settings, driver=drv)
+        assert written["get_compound_compound_edges"] == 0
+
+    with drv.session(database=settings.neo4j_database) as s:
+        stored = sorted(
+            (r["a"], r["b"]) for r in s.run(
+                "MATCH (a:Compound)-[r:IS_MMP_OF]->(b:Compound) "
+                "WHERE a.public_id STARTS WITH $p "
+                "RETURN a.public_id AS a, b.public_id AS b", p=PREFIX)
+        )
+    # Exactly as seeded: three ordered pairs, mmpdb's order, untouched.
+    assert stored == sorted([(p1, p2), (p2, p1), (p3, p1)])
+
+
+
+def test_replaying_a_legacy_export_creates_no_duplicate(driver):
+    """A frame from an export older than this release holds mmpdb's order.
+
+    Passed to the directed ``MERGE`` unchanged those rows recreate the very
+    pair of relationships this release collapses -- on the second load even for
+    a reverse-only row, the first load having written it the stale way round.
+    The loader canonicalises what it is given, so it cannot.
+    """
+    drv, settings = driver
+    p1, p2, p3 = _PAIR_COMPOUNDS
+    spec = tuple(
+        item for item in neo4j_loader.GRAPH_SPEC
+        if item["query"] in ("get_compound_nodes", "get_compound_compound_edges")
+    )
+    legacy = {
+        "get_compound_nodes": pd.DataFrame(
+            [{"public_id": c} for c in _PAIR_COMPOUNDS]),
+        # What the previous query emitted for _PAIR_ROWS: both directions of
+        # the p1/p2 pair, and the p3/p1 pair the wrong way round.
+        "get_compound_compound_edges": pd.DataFrame([
+            {"start_id": p1, "end_id": p2, "documents": [DOC_A]},
+            {"start_id": p2, "end_id": p1, "documents": [DOC_B]},
+            {"start_id": p3, "end_id": p1, "documents": [DOC_A]},
+        ]),
+    }
+
+    neo4j_loader.load_frames(legacy, settings, driver=drv, spec=spec)
+    neo4j_loader.load_frames(legacy, settings, driver=drv, spec=spec)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        edges = {
+            tuple(sorted((r["a"], r["b"]))): sorted(r["documents"])
+            for r in s.run(
+                "MATCH (a:Compound)-[r:IS_MMP_OF]->(b:Compound) "
+                "WHERE a.public_id STARTS WITH $p "
+                "RETURN a.public_id AS a, b.public_id AS b, "
+                "coalesce(r.documents, []) AS documents", p=PREFIX)
+        }
+        relationships = s.run(
+            "MATCH (:Compound)-[r:IS_MMP_OF]->(:Compound) "
+            "WHERE startNode(r).public_id STARTS WITH $p RETURN count(r) AS c", p=PREFIX,
+        ).single()["c"]
+
+    assert relationships == 2
+    assert edges == {
+        tuple(sorted((p1, p2))): sorted([DOC_A, DOC_B]),
+        tuple(sorted((p1, p3))): [DOC_A],
+    }
+
+
+
+def test_a_reciprocal_property_conflict_is_refused_not_resolved(driver):
+    """Folding two relationships into one cannot keep two values of a property.
+
+    ``SET c += properties(r)`` would overwrite the surviving value and
+    ``DELETE`` would then destroy the evidence, so the load stops instead, with
+    nothing written and both values still in the graph.
+    """
+    drv, settings = driver
+    p1, p2 = _PAIR_COMPOUNDS[:2]
+
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run(
+            "MERGE (a:Compound {public_id: $p1}) MERGE (b:Compound {public_id: $p2}) "
+            "MERGE (a)-[live:IS_MMP_OF]->(b) SET live.annotation = 'reviewed' "
+            "MERGE (b)-[stale:IS_MMP_OF]->(a) SET stale.annotation = 'pending'",
+            p1=p1, p2=p2,
+        ).consume()
+
+    frame = pd.DataFrame([{"start_id": p1, "end_id": p2, "context_count": 2}])
+    with pytest.raises(neo4j_loader.ConflictingPairProperties) as excinfo:
+        neo4j_loader.normalise_pair_direction(drv, frame, settings)
+
+    message = str(excinfo.value)
+    assert "annotation" in message
+    assert "reviewed" in message and "pending" in message
+    # Called directly, so this cannot promise the whole graph is untouched:
+    # only load_frames, which checks before its own first write, says that.
+    assert "No IS_MMP_OF has been migrated" in message
+
+    with drv.session(database=settings.neo4j_database) as s:
+        annotations = sorted(
+            r["annotation"] for r in s.run(
+                "MATCH (a:Compound)-[r:IS_MMP_OF]->(b:Compound) "
+                "WHERE a.public_id STARTS WITH $p AND r.annotation IS NOT NULL "
+                "RETURN r.annotation AS annotation", p=PREFIX)
+        )
+    # Both relationships, both values, nothing merged and nothing deleted.
+    assert annotations == ["pending", "reviewed"]
+
+
+
+# ------------------------------------------- canonicalising an input frame
+def test_canonical_pair_frame_orders_and_groups():
+    """A legacy frame's two directions become one row, documents unioned."""
+    frame = pd.DataFrame([
+        {"start_id": "9", "end_id": "10", "documents": ["A"]},
+        {"start_id": "10", "end_id": "9", "documents": ["B"]},
+        {"start_id": "9", "end_id": "100", "documents": ["A"]},
+    ])
+    out = neo4j_loader.canonical_pair_frame(frame)
+    rows = {
+        (r.start_id, r.end_id): sorted(r.documents)
+        for r in out.itertuples(index=False)
+    }
+    assert rows == {("10", "9"): ["A", "B"], ("100", "9"): ["A"]}
+
+
+
+def test_canonical_pair_frame_leaves_a_canonical_frame_alone():
+    frame = pd.DataFrame([
+        {"start_id": "10", "end_id": "9", "context_count": 3},
+        {"start_id": "100", "end_id": "9", "context_count": 2},
+    ])
+    out = neo4j_loader.canonical_pair_frame(frame)
+    assert out.equals(frame)
+
+
+
+def test_canonical_pair_frame_does_not_invent_a_missing_count():
+    """Summing a group where only some rows have a count would read the rest
+    as zero, which is a count the graph never recorded."""
+    frame = pd.DataFrame([
+        {"start_id": "9", "end_id": "10", "context_count": 3.0},
+        {"start_id": "10", "end_id": "9", "context_count": None},
+    ])
+    out = neo4j_loader.canonical_pair_frame(frame)
+    assert len(out) == 1
+    assert pd.isna(out.iloc[0]["context_count"])
+
+    both = pd.DataFrame([
+        {"start_id": "9", "end_id": "10", "context_count": 3.0},
+        {"start_id": "10", "end_id": "9", "context_count": 2.0},
+    ])
+    assert neo4j_loader.canonical_pair_frame(both).iloc[0]["context_count"] == 5.0
+
+
+
+# ------------------------------- nothing is written before a refusal (round 3)
+def test_a_conflict_in_a_later_batch_leaves_the_earlier_ones_where_they_were(
+    driver,
+):
+    """Checking a batch and then migrating it committed the batches before a
+    conflict, because each ``session.run`` is its own auto-commit transaction.
+
+    One reversible pair and one conflicting pair, a batch size of one, so the
+    first pair is migrated before the second is checked unless every batch is
+    read first.
+    """
+    drv, settings = driver
+    settings = settings.model_copy(update={"batch_size": 1})
+    p1, p2, p3 = _PAIR_COMPOUNDS
+    p4 = f"{PREFIX}p4"
+
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run(
+            "MERGE (a:Compound {public_id: $p1}) MERGE (b:Compound {public_id: $p2}) "
+            "MERGE (c:Compound {public_id: $p3}) MERGE (d:Compound {public_id: $p4}) "
+            # reversible, no conflict: the one that used to be committed early
+            "MERGE (b)-[first:IS_MMP_OF]->(a) SET first.annotation = 'first-pair' "
+            # reciprocal, conflicting
+            "MERGE (c)-[live:IS_MMP_OF]->(d) SET live.annotation = 'reviewed' "
+            "MERGE (d)-[stale:IS_MMP_OF]->(c) SET stale.annotation = 'pending'",
+            p1=p1, p2=p2, p3=p3, p4=p4,
+        ).consume()
+
+    def stored():
+        with drv.session(database=settings.neo4j_database) as s:
+            return sorted(
+                (r["s"], r["e"], r["a"]) for r in s.run(
+                    "MATCH (x:Compound)-[r:IS_MMP_OF]->(y:Compound) "
+                    "WHERE x.public_id STARTS WITH $p "
+                    "RETURN x.public_id AS s, y.public_id AS e, "
+                    "r.annotation AS a", p=PREFIX)
+            )
+
+    before = stored()
+    frame = pd.DataFrame([
+        {"start_id": p1, "end_id": p2, "context_count": 1},
+        {"start_id": p3, "end_id": p4, "context_count": 1},
+    ])
+    with pytest.raises(neo4j_loader.ConflictingPairProperties):
+        neo4j_loader.normalise_pair_direction(drv, frame, settings)
+
+    # Not merely "the conflicting pair survived": the reversible pair is still
+    # the way round it was stored, so the refusal wrote nothing at all.
+    assert stored() == before
+    assert (p2, p1, "first-pair") in before
+
+
+
+def test_a_refused_load_writes_no_nodes(driver):
+    """``load_frames`` wrote nodes before it reached the pair check, so a load
+    that was going to be refused had already changed the graph."""
+    drv, settings = driver
+    p1, p2 = _PAIR_COMPOUNDS[:2]
+
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run(
+            "MERGE (a:Compound {public_id: $p1}) SET a.smiles = 'before' "
+            "MERGE (b:Compound {public_id: $p2}) SET b.smiles = 'before' "
+            "MERGE (a)-[live:IS_MMP_OF]->(b) SET live.annotation = 'reviewed' "
+            "MERGE (b)-[stale:IS_MMP_OF]->(a) SET stale.annotation = 'pending'",
+            p1=p1, p2=p2,
+        ).consume()
+
+    frames = {
+        "get_compound_nodes": pd.DataFrame([
+            {"public_id": p1, "smiles": "after"},
+            {"public_id": p2, "smiles": "after"},
+        ]),
+        "get_compound_compound_edges": pd.DataFrame([
+            {"start_id": p1, "end_id": p2, "context_count": 2},
+        ]),
+    }
+    with pytest.raises(neo4j_loader.ConflictingPairProperties):
+        neo4j_loader.load_frames(frames, settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        smiles = sorted(
+            r["s"] for r in s.run(
+                "MATCH (n:Compound) WHERE n.public_id STARTS WITH $p "
+                "AND n.smiles IS NOT NULL RETURN n.smiles AS s", p=PREFIX)
+        )
+    assert smiles == ["before", "before"], (
+        "the load updated nodes before refusing the pair frame"
+    )
+
+
+
+def test_conflicting_incoming_rows_are_refused_not_turned_into_a_deletion(driver):
+    """Two rows for one pair that disagree used to fold to ``None``, which the
+    write that follows turns into ``SET r.annotation = null`` -- a deletion of
+    whatever the graph held, with no reciprocal relationship in the graph for
+    the other check to find."""
+    drv, settings = driver
+    p1, p2 = _PAIR_COMPOUNDS[:2]
+
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run(
+            "MERGE (a:Compound {public_id: $p1}) MERGE (b:Compound {public_id: $p2}) "
+            "MERGE (a)-[r:IS_MMP_OF]->(b) SET r.annotation = 'reviewed'",
+            p1=p1, p2=p2,
+        ).consume()
+
+    frames = {
+        "get_compound_compound_edges": pd.DataFrame([
+            {"start_id": p1, "end_id": p2, "annotation": "pending"},
+            {"start_id": p2, "end_id": p1, "annotation": "superseded"},
+        ]),
+    }
+    with pytest.raises(neo4j_loader.ConflictingPairProperties) as excinfo:
+        neo4j_loader.load_frames(frames, settings, driver=drv)
+
+    message = str(excinfo.value)
+    assert "annotation" in message
+    assert "pending" in message and "superseded" in message
+    assert f"{p1}/{p2}" in message
+
+    with drv.session(database=settings.neo4j_database) as s:
+        annotations = [
+            r["a"] for r in s.run(
+                "MATCH (a:Compound)-[r:IS_MMP_OF]->(b:Compound) "
+                "WHERE a.public_id STARTS WITH $p "
+                "RETURN r.annotation AS a", p=PREFIX)
+        ]
+    assert annotations == ["reviewed"], "the stored annotation was removed"
+
+
+
+def test_a_csv_round_trip_is_refused_rather_than_emptying_documents(tmp_path):
+    """``to_csv`` writes a list's repr and ``read_csv`` gives back the text, so
+    the union saw no documents and wrote an empty list over the provenance."""
+    path = tmp_path / "pairs.csv"
+    pd.DataFrame([
+        {"start_id": "9", "end_id": "10", "documents": ["A"]},
+        {"start_id": "10", "end_id": "9", "documents": ["B"]},
+        {"start_id": "9", "end_id": "100", "documents": ["C"]},
+    ]).to_csv(path, index=False)
+    frame = pd.read_csv(path, dtype=str)
+    assert frame.iloc[0]["documents"] == "['A']"
+
+    with pytest.raises(neo4j_loader.UnreadableListProperty) as excinfo:
+        neo4j_loader.canonical_pair_frame(frame)
+    message = str(excinfo.value)
+    assert "documents" in message
+    assert "literal_eval" in message
+
+    # Converted, it loads, and the documents are unioned rather than emptied.
+    import ast
+    frame["documents"] = frame["documents"].map(ast.literal_eval)
+    out = neo4j_loader.canonical_pair_frame(frame)
+    rows = {
+        (r.start_id, r.end_id): sorted(r.documents)
+        for r in out.itertuples(index=False)
+    }
+    assert rows == {("10", "9"): ["A", "B"], ("100", "9"): ["C"]}
+
+
+
+def test_a_single_row_csv_is_refused_too(tmp_path):
+    """The early return for a frame with no duplicate pairs skipped the fold
+    entirely, so the string reached Cypher untouched."""
+    path = tmp_path / "one.csv"
+    pd.DataFrame([{"start_id": "9", "end_id": "10", "documents": ["A"]}]).to_csv(
+        path, index=False
+    )
+    with pytest.raises(neo4j_loader.UnreadableListProperty):
+        neo4j_loader.canonical_pair_frame(pd.read_csv(path, dtype=str))
+
+
+
+# ---------------------------- values a CSV replay mistypes or drops (round 4)
+def test_a_csv_context_count_is_summed_and_not_concatenated(tmp_path):
+    """Read with ``dtype=str`` the counts are text, and ``sum()`` on text
+    concatenates: 2 and 3 gave ``'23'`` rather than 5."""
+    path = tmp_path / "counts.csv"
+    pd.DataFrame([
+        {"start_id": "9", "end_id": "10", "documents": ["A"], "context_count": 2},
+        {"start_id": "10", "end_id": "9", "documents": ["B"], "context_count": 3},
+        {"start_id": "9", "end_id": "100", "documents": ["C"], "context_count": 7},
+    ]).to_csv(path, index=False)
+    frame = pd.read_csv(path, dtype=str)
+    frame["documents"] = frame["documents"].map(ast.literal_eval)
+
+    out = neo4j_loader.canonical_pair_frame(frame)
+    counts = {
+        (r.start_id, r.end_id): r.context_count
+        for r in out.itertuples(index=False)
+    }
+    assert counts == {("10", "9"): 5, ("100", "9"): 7}
+    # Numeric, not text: every documented query compares and aggregates on it.
+    assert pd.api.types.is_integer_dtype(out["context_count"])
+
+
+
+def test_a_single_csv_row_does_not_reach_the_graph_as_text(tmp_path):
+    """One row skips the fold, so the string went to Neo4j untouched and the
+    property was stored as text."""
+    path = tmp_path / "one.csv"
+    pd.DataFrame([
+        {"start_id": "9", "end_id": "10", "context_count": 2},
+    ]).to_csv(path, index=False)
+
+    out = neo4j_loader.canonical_pair_frame(pd.read_csv(path, dtype=str))
+    assert pd.api.types.is_integer_dtype(out["context_count"])
+    batch = next(iter(neo4j_loader._batches(out, 10)))
+    assert batch[0]["context_count"] == 2
+
+
+
+def test_a_count_that_is_not_a_number_is_refused(tmp_path):
+    frame = pd.DataFrame([{"start_id": "9", "end_id": "10", "context_count": "many"}])
+    with pytest.raises(neo4j_loader.UnreadableContextCount) as excinfo:
+        neo4j_loader.canonical_pair_frame(frame)
+    assert "context_count" in str(excinfo.value)
+    assert "many" in str(excinfo.value)
+
+
+
+def test_a_native_frame_keeps_its_counts_untouched():
+    """The conversion must not disturb the frame the export actually produces."""
+    frame = pd.DataFrame([
+        {"start_id": "10", "end_id": "9", "context_count": 3},
+        {"start_id": "100", "end_id": "9", "context_count": 2},
+    ])
+    assert neo4j_loader.canonical_pair_frame(frame).equals(frame)
+
+
+
+@pytest.mark.parametrize(
+    ("value", "because"),
+    [
+        (1.5, "not a whole number"),
+        (-1.0, "negative"),
+        (float("inf"), "not a finite number"),
+        (True, "true or false"),
+        ("1.5", "not a whole number"),
+        ("many", "not a number"),
+    ],
+)
+def test_a_count_that_cannot_be_a_count_is_refused(value, because):
+    """The numeric path accepted anything numeric, so 1.5 and 2.0 summed to 3.5
+    and -1.0 went through unchanged; a bool converted to 1; and the string
+    '1.5' reached astype('Int64') and raised a bare TypeError about casting
+    rather than saying what was wrong with the data."""
+    frame = pd.DataFrame([{"start_id": "9", "end_id": "10", "context_count": value}])
+    with pytest.raises(neo4j_loader.UnreadableContextCount) as excinfo:
+        neo4j_loader.canonical_pair_frame(frame)
+    assert because in str(excinfo.value)
+
+
+
+def test_fractional_counts_are_refused_before_they_are_summed():
+    """1.5 and 2.0 on a reciprocal pair gave 3.5 in the write batch."""
+    frame = pd.DataFrame([
+        {"start_id": "9", "end_id": "10", "context_count": 1.5},
+        {"start_id": "10", "end_id": "9", "context_count": 2.0},
+    ])
+    with pytest.raises(neo4j_loader.UnreadableContextCount):
+        neo4j_loader.canonical_pair_frame(frame)
+
+
+
+def test_whole_counts_given_as_floats_are_accepted():
+    """Refusing a fraction must not refuse a count that is merely float-typed:
+    a frame with any missing count is float64, not int64."""
+    frame = pd.DataFrame([
+        {"start_id": "9", "end_id": "10", "context_count": 2.0},
+        {"start_id": "10", "end_id": "9", "context_count": 3.0},
+    ])
+    out = neo4j_loader.canonical_pair_frame(frame)
+    assert out.iloc[0]["context_count"] == 5
+    assert pd.api.types.is_integer_dtype(out["context_count"])
+
+
+
+def test_an_empty_count_cell_is_an_absence_not_a_bad_value():
+    """A CSV writes a missing count as an empty cell, which is not invalid."""
+    frame = pd.DataFrame([{"start_id": "9", "end_id": "10", "context_count": ""}])
+    batch = next(iter(neo4j_loader._batches(
+        neo4j_loader.canonical_pair_frame(frame), 10)))
+    assert batch[0]["context_count"] is None
+
+
+
+def test_the_offending_cell_is_found_by_position_not_by_label():
+    """``idxmax`` returns the index label: on a frame indexed ['x','y','z'] it
+    gave 'z', and ``int('z')`` raised ValueError instead of the real error."""
+    frame = pd.DataFrame(
+        [
+            {"start_id": "9", "end_id": "10", "context_count": 1},
+            {"start_id": "9", "end_id": "11", "context_count": 2},
+            {"start_id": "9", "end_id": "12", "context_count": "many"},
+        ],
+        index=["x", "y", "z"],
+    )
+    with pytest.raises(neo4j_loader.UnreadableContextCount) as excinfo:
+        neo4j_loader.canonical_pair_frame(frame)
+    assert "at row 2" in str(excinfo.value)
+
+
+
+def test_a_repeated_index_names_one_cell_not_several():
+    """Looking a label up on the repeated index ``concat`` produces returned
+    every matching cell and printed them all as "the" value."""
+    frame = pd.concat([
+        pd.DataFrame([{"start_id": "9", "end_id": "10", "context_count": "many"}]),
+        pd.DataFrame([{"start_id": "9", "end_id": "11", "context_count": "nope"}]),
+    ])
+    with pytest.raises(neo4j_loader.UnreadableContextCount) as excinfo:
+        neo4j_loader.canonical_pair_frame(frame)
+    message = str(excinfo.value)
+    assert "'many'" in message
+    assert "nope" not in message
+    assert "of 2 such" in message
