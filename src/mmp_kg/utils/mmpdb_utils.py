@@ -55,6 +55,11 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     {"kind": "nodes", "label": "Environment", "query": "get_environment_nodes", "key": "smarts"},
     {"kind": "edges", "type": "IS_MMP_OF", "query": "get_compound_compound_edges",
      "start": "Compound", "end": "Compound"},
+    # One per ``pair`` row, against IS_MMP_OF's one per unordered pair. Directed,
+    # unlike IS_MMP_OF: the arrow is the transformation's own direction. Loaded
+    # after the Compound nodes above, so both endpoints exist.
+    {"kind": "edges", "type": "MEASURED_PAIR", "query": "get_compound_measured_pair_edges",
+     "start": "Compound", "end": "Compound"},
     {"kind": "edges", "type": "IS_FRAGMENT_OF", "query": "get_compound_fragment_edges",
      "start": "Compound", "end": "Fragment"},
     {"kind": "edges", "type": "IS_IN_ENVIRONMENT", "query": "get_fragment_environment_edges",

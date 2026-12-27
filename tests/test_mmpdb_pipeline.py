@@ -440,3 +440,92 @@ def test_the_gap_is_reported_when_the_export_runs(
             mmpdb_with_an_unused_parent, settings, spec=spec
         )
     assert "1 environment(s) name a parent" in caplog.text
+
+
+def test_measured_pair_exports_one_row_per_pair_row(pair_mmpdb):
+    """``MEASURED_PAIR`` is per ``pair`` row, where ``IS_MMP_OF`` is per pair.
+
+    The same five rows that collapse to two ``IS_MMP_OF`` edges give five
+    ``MEASURED_PAIR`` rows, because each is a different transformation context.
+    """
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    edges = db.make_query("get_compound_measured_pair_edges")
+
+    assert len(edges) == len(_PAIR_ROWS) == 5
+    # mmpdb's own direction is kept, not canonicalised: '10' -> '9' stays that
+    # way round, where IS_MMP_OF would store it as ('10', '9') by the ordering
+    # convention and nothing else.
+    assert sorted(zip(edges["start_id"], edges["end_id"], strict=True)) == [
+        ("10", "9"), ("9", "10"), ("9", "10"), ("9", "100"), ("9", "100"),
+    ]
+
+
+def test_measured_pair_is_unique_only_once_the_constant_is_included(pair_mmpdb):
+    """The collision the merge key has to avoid.
+
+    Rows 4 and 5 of :data:`_PAIR_ROWS` are the same compound pair in the same
+    rule environment over two different constants. Keyed on (pair, rule
+    environment) they are one relationship and one row is lost; the constant is
+    what separates them. In the database built from CHEMBL3301361 this is 197
+    groups and 383 rows.
+    """
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    edges = db.make_query("get_compound_measured_pair_edges")
+
+    without = {
+        (s, e, k) for s, e, k in zip(
+            edges["start_id"], edges["end_id"], edges["rule_environment_key"],
+            strict=True,
+        )
+    }
+    with_constant = {
+        (s, e, k, c) for s, e, k, c in zip(
+            edges["start_id"], edges["end_id"], edges["rule_environment_key"],
+            edges["constant"], strict=True,
+        )
+    }
+    assert len(without) == 4           # two rows collide
+    assert len(with_constant) == 5     # the constant separates them
+    assert len(with_constant) == len(edges)
+
+
+def test_measured_pair_carries_the_transformation(pair_mmpdb):
+    """Each row names what changed, where, and against which constant part."""
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    edges = db.make_query("get_compound_measured_pair_edges")
+
+    for column in ("rule_environment_key", "constant", "rule_smiles",
+                   "environment_smarts", "environment_pseudosmiles", "radius"):
+        assert column in edges.columns, column
+        assert edges[column].notna().all(), column
+
+    # The two rows of rule environment 4 differ in the constant and in nothing
+    # else, which is the whole point of including it in the key.
+    env4 = edges[edges["rule_environment_key"].str.contains("from4>>")]
+    assert len(env4) == 2
+    assert set(env4["constant"]) == {"[*:1]constant1", "[*:1]constant2"}
+    assert set(env4["rule_smiles"]) == {"[*:1]from4>>[*:1]to4"}
+    assert set(env4["environment_smarts"]) == {"[#0;env4]"}
+
+    # The key is the rule, the environment and the radius -- not the property
+    # name, which only a rule *statistic* is per.
+    row = edges.iloc[0]
+    assert row["rule_environment_key"] == (
+        f"{row['rule_smiles']}|{row['environment_smarts']}|{row['radius']}"
+    )
+
+
+def test_measured_pair_keeps_every_radius(pair_mmpdb):
+    """Radii are stored per radius and never aggregated.
+
+    Two rule environments over the same rule at different radii are two
+    relationships, because an analysis weighting across radii needs both.
+    """
+    rows = ((1, 1, 2, 1), (2, 1, 2, 1))
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(
+        _PAIR_IDS, rows, radii={1: 0, 2: 3}))
+    edges = db.make_query("get_compound_measured_pair_edges")
+
+    assert len(edges) == 2
+    assert sorted(edges["radius"]) == [0, 3]
+    assert len(set(edges["rule_environment_key"])) == 2

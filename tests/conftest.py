@@ -78,6 +78,31 @@ CREATE TABLE pair (
     compound2_id INTEGER NOT NULL REFERENCES compound (id),
     constant_id INTEGER
 );
+CREATE TABLE constant_smiles (id INTEGER PRIMARY KEY, smiles VARCHAR(255) NOT NULL);
+CREATE TABLE rule_smiles (
+    id INTEGER PRIMARY KEY,
+    smiles VARCHAR(255) NOT NULL,
+    num_heavies INTEGER NOT NULL
+);
+CREATE TABLE rule (
+    id INTEGER PRIMARY KEY,
+    from_smiles_id INTEGER NOT NULL REFERENCES rule_smiles (id),
+    to_smiles_id INTEGER NOT NULL REFERENCES rule_smiles (id)
+);
+CREATE TABLE environment_fingerprint (
+    id INTEGER PRIMARY KEY,
+    smarts VARCHAR(255) NOT NULL,
+    pseudosmiles VARCHAR(255) NOT NULL,
+    parent_smarts VARCHAR(255)
+);
+CREATE TABLE rule_environment (
+    id INTEGER PRIMARY KEY,
+    rule_id INTEGER NOT NULL REFERENCES rule (id),
+    environment_fingerprint_id INTEGER NOT NULL
+        REFERENCES environment_fingerprint (id),
+    radius INTEGER NOT NULL,
+    num_pairs INTEGER
+);
 """
 
 
@@ -93,11 +118,20 @@ def pair_mmpdb(tmp_path):
     Call it with ``(public_ids, pairs)``, where ``pairs`` are
     ``(rule_environment_id, compound1_id, compound2_id, constant_id)`` tuples
     and a compound's id is its 1-based position in ``public_ids``.
+
+    The rule-environment and constant tables MEASURED_PAIR reads are filled in
+    for whatever ids the pairs name, one rule environment per distinct
+    ``rule_environment_id`` and one constant per distinct ``constant_id``, so a
+    test can pin a chosen mix of environments and constants without building a
+    real mmpdb. ``radii`` maps a rule_environment_id to its radius, which
+    otherwise follows the id.
     """
     import sqlite3
 
-    def build(public_ids, pairs, name="pairs.mmpdb"):
+    def build(public_ids, pairs, name="pairs.mmpdb", radii=None):
         path = tmp_path / name
+        pairs = list(pairs)
+        radii = radii or {}
         with sqlite3.connect(path) as db:
             db.executescript(_PAIR_SCHEMA)
             db.executemany(
@@ -110,7 +144,30 @@ def pair_mmpdb(tmp_path):
             db.executemany(
                 "INSERT INTO pair (rule_environment_id, compound1_id, "
                 "compound2_id, constant_id) VALUES (?, ?, ?, ?)",
-                list(pairs),
+                pairs,
+            )
+            constants = sorted({p[3] for p in pairs if p[3] is not None})
+            db.executemany(
+                "INSERT INTO constant_smiles VALUES (?, ?)",
+                [(c, f"[*:1]constant{c}") for c in constants],
+            )
+            environments = sorted({p[0] for p in pairs})
+            db.executemany(
+                "INSERT INTO rule_smiles VALUES (?, ?, ?)",
+                [(e, f"[*:1]from{e}", e) for e in environments]
+                + [(e + 1000, f"[*:1]to{e}", e) for e in environments],
+            )
+            db.executemany(
+                "INSERT INTO rule VALUES (?, ?, ?)",
+                [(e, e, e + 1000) for e in environments],
+            )
+            db.executemany(
+                "INSERT INTO environment_fingerprint VALUES (?, ?, ?, ?)",
+                [(e, f"[#0;env{e}]", f"[*:1](~env{e})", None) for e in environments],
+            )
+            db.executemany(
+                "INSERT INTO rule_environment VALUES (?, ?, ?, ?, ?)",
+                [(e, e, e, radii.get(e, e), None) for e in environments],
             )
         return path
 

@@ -47,6 +47,62 @@ A load reports what the server wrote
   been rewritten to assert the refusal, covering the same scenario. A normal run
   is unaffected, the export filtering roots and unused parents itself.
 
+``MEASURED_PAIR``: the transformation behind a matched pair
+---------------------------------------------------------------
+
+- New relationship ``(:Compound)-[:MEASURED_PAIR]->(:Compound)``, one per row of
+  mmpdb's ``pair`` table, carrying ``rule_environment_key``, ``constant``,
+  ``rule_smiles``, ``environment_smarts``, ``environment_pseudosmiles`` and
+  ``radius``. In the database built from CHEMBL3301361 that is 264,432
+  relationships, against ``IS_MMP_OF``'s 21,481.
+- Until now ``get_compound_compound_edges`` was the only Compound-to-Compound
+  export and selected ``DISTINCT`` on the two identifiers, discarding
+  ``rule_environment_id`` and ``constant_id``. "What changed between these two
+  compounds" -- the first question anyone asks of a matched pair -- could not be
+  answered from the graph at all. The worst case in this build is
+  ``207687 -> 208048``, whose 234 ``pair`` rows over 234 distinct rule
+  environments were one property-less edge.
+- **The direction is mmpdb's own and is kept**, deliberately differing from
+  ``IS_MMP_OF``, which canonicalises it away. ``pair.compound1_id`` holds the
+  rule's from-fragment and ``compound2_id`` its to-fragment, so the arrow is the
+  direction the transformation applies in. Verified by heavy-atom arithmetic on
+  this build: of 264,432 rows, 264,426 are consistent with that assignment and
+  none with the opposite; the 6 that fit neither are one compound pair under a
+  hydrogen substitution, where the arithmetic cannot settle it. ``IS_MMP_OF``'s
+  direction was an artefact *because the rule was discarded*; with the rule on
+  the relationship the direction carries meaning, and discarding it would lose
+  information.
+- **The constant is part of the merge key**, and has to be. 197 (compound pair,
+  rule environment) groups in this build hold more than one constant, across 580
+  rows; keying on the rule environment alone merges each to one relationship and
+  loses 383 rows with nothing raised. ``MERGE_KEY_PROPERTIES`` therefore gains
+  ``rule_environment_key`` and ``constant``. The written count was verified in
+  Neo4j at 264,432, equal to the ``pair`` row count and to
+  ``sum(IS_MMP_OF.context_count)``.
+- ``MEASURED_PAIR`` carries ``documents`` but takes no ``document_key``: a pair
+  row is a fact about two structures and a transformation, the same fact
+  whichever document measured it, so a second document's load accumulates onto
+  the same relationship. Rule *statistics* differ because a statistic is
+  computed over a document set.
+- One index is created, on ``MEASURED_PAIR(rule_environment_key)``. Measured on
+  this build: a lookup by rule environment took 203 ms and 528,865 dbHits
+  unindexed against 1.8 ms and 20 indexed, the index building in 1.4 s. The
+  anchored "what changed between a and b" query is served by the
+  ``Compound.public_id`` constraint and needs no relationship index, so no
+  composite including ``constant`` is created; ``radius`` holds six values over
+  the whole set and is not indexed either.
+- Radii are unaffected: one rule environment per radius, 0 to 5, remains one
+  relationship per radius -- 44,072 at each in this build -- and nothing is
+  aggregated.
+- ``graph_summary`` now takes its relationship types from the spec instead of a
+  hand-written list. The list had been written by hand, and adding
+  ``MEASURED_PAIR`` to the spec left it out, so a run loaded 264,432
+  relationships and then reported a graph holding none of them.
+- The per-pair property **deltas** are not included. They need mmpdb's
+  ``compound_property`` table, which the pipeline does not query, and are
+  separately planned work; ``MEASURED_PAIR`` is the relationship they will live
+  on.
+
 Matched pairs are undirected
 ----------------------------
 

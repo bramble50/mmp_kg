@@ -96,6 +96,14 @@ _EDGE_SOURCES: dict[str, tuple[str, str | None]] = {
     # Both endpoints are measured compounds: the pair involves data from the
     # documents of either, so the union is what it came from.
     "get_compound_compound_edges": ("compounds", "compounds"),
+    # MEASURED_PAIR, likewise between two measured compounds. It carries
+    # ``documents`` but takes no ``document_key``: a pair row is a fact about
+    # two structures and a transformation, the same fact whichever document
+    # measured it, so a second document's load accumulates onto the same
+    # relationship rather than adding a parallel one. That is how IS_MMP_OF
+    # behaves; the rule *statistics* differ because a statistic is computed over
+    # a document set and so is a different value per set.
+    "get_compound_measured_pair_edges": ("compounds", "compounds"),
     # Compound -> Fragment: the compound decides.
     "get_compound_fragment_edges": ("compounds", None),
     # Fragment -> Environment: the fragment decides.

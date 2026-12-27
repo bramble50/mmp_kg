@@ -219,6 +219,59 @@ QUERIES: dict[str, str] = {
         ) ordered
         GROUP BY ordered.start_id, ordered.end_id
     """,
+    # Compound -> Compound : MEASURED_PAIR
+    #
+    # One relationship per ``pair`` row, where ``get_compound_compound_edges``
+    # above gives one per unordered pair of compounds. The two answer different
+    # questions: IS_MMP_OF says "are these two related at all", MEASURED_PAIR
+    # says "by which transformation, in which environment, against which
+    # constant part".
+    #
+    # The direction is mmpdb's own and is kept. ``pair.compound1_id`` holds the
+    # rule's FROM fragment and ``compound2_id`` its TO fragment, so the arrow is
+    # the direction the transformation applies in. Checked on the database built
+    # from CHEMBL3301361: of 264,432 rows, 264,426 have
+    # ``clean_num_heavies(c1) - num_heavies(from)`` equal to
+    # ``clean_num_heavies(c2) - num_heavies(to)`` -- both being the constant's
+    # size -- and none is consistent only with the opposite assignment. The 6
+    # that balance neither way are one compound pair under a hydrogen
+    # substitution (``[*:1][H]``, whose ``num_heavies`` is 0), where the
+    # arithmetic cannot settle it either way.
+    #
+    # This is why MEASURED_PAIR is directed where IS_MMP_OF is not. IS_MMP_OF's
+    # direction was an artefact *because the rule was discarded*: with nothing
+    # on the edge to say what changed, which compound came first carried no
+    # meaning. Here the rule is on the edge, so the direction is the rule's.
+    #
+    # The constant is part of the identity, not decoration. In this build 197
+    # (compound pair, rule environment) groups hold more than one constant,
+    # across 580 rows; keying on the rule environment alone would merge them
+    # down to 197 and lose 383 rows. See ``MERGE_KEY_PROPERTIES`` in
+    # ``mmp_kg.utils.neo4j_loader``.
+    #
+    # No DISTINCT and no GROUP BY: (compound1, compound2, rule_environment,
+    # constant) is already unique across the ``pair`` table -- 264,432 rows and
+    # 264,432 distinct combinations in this build -- so one row out per row in.
+    "get_compound_measured_pair_edges": """
+        SELECT cp1.public_id AS start_id,
+               cp2.public_id AS end_id,
+               rs_from.smiles || '>>' || rs_to.smiles || '|' || ef.smarts
+                   || '|' || CAST(re.radius AS TEXT) AS rule_environment_key,
+               cs.smiles      AS constant,
+               rs_from.smiles || '>>' || rs_to.smiles AS rule_smiles,
+               ef.smarts      AS environment_smarts,
+               ef.pseudosmiles AS environment_pseudosmiles,
+               re.radius      AS radius
+        FROM pair p
+        JOIN compound cp1 ON cp1.id = p.compound1_id
+        JOIN compound cp2 ON cp2.id = p.compound2_id
+        JOIN constant_smiles cs ON cs.id = p.constant_id
+        JOIN rule_environment re ON re.id = p.rule_environment_id
+        JOIN rule r ON r.id = re.rule_id
+        JOIN rule_smiles rs_from ON rs_from.id = r.from_smiles_id
+        JOIN rule_smiles rs_to ON rs_to.id = r.to_smiles_id
+        JOIN environment_fingerprint ef ON ef.id = re.environment_fingerprint_id
+    """,
     # Compound -> Fragment : IS_FRAGMENT_OF
     # NB: the direction is Compound -> Fragment, as in mmp_kg 0.1, because the
     # NODES 2020 notebook projects IS_FRAGMENT_OF in both orientations.
