@@ -54,8 +54,13 @@ Matched pairs are undirected
   for one partner, only one with a ``context_count``. ``README.rst`` and
   ``docs/index.rst`` say so, recommend ``DISTINCT`` for partner lookups and
   ``count(DISTINCT x)`` for degree, give the query that counts the affected
-  pairs, and say that exact counts and any aggregate over ``context_count``
-  need a build into an empty graph.
+  pairs. On totals it says what actually goes wrong: Cypher's aggregations
+  ignore nulls, so a stale relationship does not corrupt a sum (``[3, null]``
+  sums to 3); what does is an undirected match, which traverses each
+  relationship from both ends and doubles the total (6 against 3, measured),
+  a pair the export never wrote contributing no count at all, and overlapping
+  loads keeping only the latest count per pair. To match the ``pair`` row count,
+  load one export into an empty graph and sum over a directed match.
 - The collapse loses no document provenance: ``IS_MMP_OF`` is attributed from
   the union of its two endpoints' documents (``mmp_kg.utils.provenance``), and a
   union is symmetric, so the reciprocal rows contributed nothing the surviving

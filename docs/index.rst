@@ -101,10 +101,13 @@ cannot match a relationship stored the other way round and creates the
 canonical one beside it: two relationships for one pair, only one of them
 carrying a ``context_count``, and the undirected lookup returning that partner
 twice. Use ``RETURN DISTINCT x.public_id`` for partner lookups and
-``count(DISTINCT x)`` for degree on such a graph, and build into an empty graph
-for exact relationship counts or any aggregate over ``context_count`` --
-``DISTINCT`` cannot repair a sum over a pair whose second relationship has no
-count. ``README.rst`` gives the query that counts the affected pairs.
+``count(DISTINCT x)`` for degree on such a graph. A stale relationship does not
+corrupt a sum -- Cypher's aggregations ignore nulls, so ``[3, null]`` sums to 3 --
+but a pair the export never wrote contributes no count at all, and an
+*undirected* match doubles a total by traversing each relationship from both
+ends. To match the ``pair`` row count, load one export into an empty graph and
+sum over a directed match. ``README.rst`` gives the query that counts the
+affected pairs.
 
 ``context_count`` is the number of ``pair`` rows the relationship stands for,
 summed over both collapsed directions, so the collapse is visible on the edge.

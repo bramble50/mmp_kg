@@ -281,12 +281,26 @@ Until such a graph has been rebuilt:
     WHERE (b)-[:IS_MMP_OF]->(a) AND a.public_id < b.public_id
     RETURN count(*) AS pairs_with_two_relationships
 
-**For exact relationship counts, and for any aggregate over** ``context_count``,
-**build into an empty graph.** ``DISTINCT`` repairs a partner lookup, but
-nothing at query time repairs a count summed over a pair whose second
-relationship has no count at all. On a graph built by this release
+A stale relationship does **not** corrupt a sum. Cypher's aggregations ignore
+nulls, so summing ``[3, null]`` gives 3, not null, even though ``count(r)`` is 2.
+What stops a total from matching the source is narrower, and there are three
+ways to get it wrong:
+
+- **Sum with a directed match.** An undirected match traverses each relationship
+  from both of its endpoints, so it counts every one twice: over the duplicated
+  pair above, ``-[r:IS_MMP_OF]-`` sums to 6 where ``-[r:IS_MMP_OF]->`` sums to 3.
+  The undirected form is right for partner lookups and wrong for totals.
+- **Pairs the export never wrote contribute nothing.** A pair held only as a
+  stale relationship has no ``context_count`` at all, so it is simply absent from
+  the total rather than wrong in it.
+- **Overlapping loads keep only the latest count.** ``context_count`` is ``SET``
+  on merge, not accumulated, so loading a second document that shares a pair
+  replaces that pair's count instead of adding to it. See the note above.
+
+**So to match the ``pair`` row count, load one export into an empty graph and sum
+over a directed match.** On a graph built that way
 ``pairs_with_two_relationships`` is 0 and ``context_count`` sums to the ``pair``
-row count.
+row count exactly.
 
 Indexing
 --------
