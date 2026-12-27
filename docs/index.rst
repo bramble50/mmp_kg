@@ -37,30 +37,70 @@ nothing.
 The graph
 =========
 
-==================== ================== ===================================================
-Element              Type               Notes
-==================== ================== ===================================================
-Compound             node               ``public_id`` (key), ``smiles``
-Fragment             node               ``smiles`` (key), ``num_heavies``
-Environment          node               ``smarts`` (key), ``pseudosmiles``
-Document             node               ``chembl_id`` (key), the ChEMBL document
-IS_MMP_OF            Compound->Compound the pair relationship
-IS_FRAGMENT_OF       Compound->Fragment
-IS_IN_ENVIRONMENT    Fragment->Env
-MMP_RULE_ENVIRONMENT Fragment->Fragment one per rule statistic per document set:
-                                        ``avg``, ``median``, ``std``, ``count``,
-                                        ``p_value``, ``paired_t``, ``radius``,
-                                        ``property_name``, ``base_property``,
-                                        ``scale``, ``document_key`` ...
-MEASURED_IN          Compound->Document the documents a compound was measured in
-DERIVED_FROM         Fragment->Document the documents a fragment or environment
-                     Environment->Doc   came from
-==================== ================== ===================================================
+====================== ================== =====================================================
+Element                Type               Notes
+====================== ================== =====================================================
+Compound               node               ``public_id`` (key), ``smiles``
+Fragment               node               ``smiles`` (key), ``num_heavies``
+Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
+Document               node               ``chembl_id`` (key), the ChEMBL document
+IS_MMP_OF              Compound->Compound the pair relationship
+IS_FRAGMENT_OF         Compound->Fragment
+IS_IN_ENVIRONMENT      Fragment->Env
+HAS_PARENT_ENVIRONMENT Env->Env           child (specific) -> parent (general); see
+                                          `The environment hierarchy`_
+MMP_RULE_ENVIRONMENT   Fragment->Fragment one per rule statistic *per document set*:
+                                          ``avg``, ``median``, ``std``, ``count``,
+                                          ``p_value``, ``paired_t``, ``radius``,
+                                          ``property_name``, ``base_property``,
+                                          ``scale``, ``document_key`` ...
+MEASURED_IN            Compound->Document the documents a compound was measured in
+DERIVED_FROM           Fragment->Document the documents a fragment or environment came
+                       Environment->Doc   from
+====================== ================== =====================================================
 
-Every relationship between graph elements also carries ``documents``, the list
-of ChEMBL document ids it came from; the two provenance relationships above
-need none, their endpoint being the document itself. See
-`Document provenance`_.
+Every relationship derived from measurements also carries ``documents``, the
+list of ChEMBL document ids it came from. Three carry none: the two provenance
+relationships, whose endpoint is the document itself, and
+``HAS_PARENT_ENVIRONMENT``, which records mmpdb's containment hierarchy and
+holds whatever document the build covered. See `Document provenance`_.
+
+The environment hierarchy
+-------------------------
+
+mmpdb describes each matched pair in a chemical environment — the atoms around
+the attachment point, at radii 0 to 5 — and records in
+``environment_fingerprint.parent_smarts`` which environment encloses which.
+``HAS_PARENT_ENVIRONMENT`` carries that containment into the graph, so
+"this environment's more general context" is one hop rather than a string
+comparison in application code. ``parent_smarts`` stays on the node; the
+relationship is additional.
+
+**The arrow points from the specific environment to the general one** — child
+→ parent, outwards. Walk it as written for the enclosing contexts,
+``<-[:HAS_PARENT_ENVIRONMENT*]-`` for the more specific ones. A root has no
+outgoing relationship, every other environment whose parent is in the graph has
+exactly one, and the chains form a forest. Test for a root on
+``parent_smarts = ''`` rather than on the absence of an edge: an environment
+whose parent is not in the graph has none either, as does every environment
+loaded before this relationship existed, and neither is a radius-0 context.
+:func:`mmp_kg.utils.mmpdb_utils.report_environment_parent_gaps` counts the
+first case on every export. The README gives the queries, including a worked
+radius back-off.
+
+The ``QUERIES`` entry in :mod:`mmp_kg.connectors.mmpdb_sql` exports only the
+edges whose *both* endpoints are ``Environment`` nodes, because
+:func:`mmp_kg.utils.neo4j_loader.edge_query` MATCHes each endpoint before the
+``MERGE`` and discards a row naming a missing one without raising. Roots are
+filtered on ``parent_smarts <> ''``, and
+:func:`mmp_kg.utils.mmpdb_utils.report_environment_parent_gaps` logs how many
+children name a parent that no rule environment uses and so is not a node.
+
+Radius is not a property of the environment and was not added to the node: a
+fingerprint can be used at several radii, so radius belongs to the *rule
+environment* and stays on ``MMP_RULE_ENVIRONMENT``. For the same reason a
+parent is not "one radius smaller" — it is one step out in containment, which
+for a fingerprint used at several radii is not a step in radius.
 
 Document provenance
 -------------------

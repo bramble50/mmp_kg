@@ -39,6 +39,12 @@ SCALING_FILENAME = "property_scaling.json"
 FRAGDB_FILENAME = "fragments.fragdb"
 MMPDB_FILENAME = "mmp.mmpdb"
 
+#: The one export whose rows the Neo4j loader can discard without saying so,
+#: and the query that counts what it would discard. See
+#: :func:`report_environment_parent_gaps`.
+PARENT_EDGE_QUERY = "get_environment_parent_edges"
+PARENT_GAP_QUERY = "get_environment_parent_gaps"
+
 # Graph elements exported from the mmpdb database, in load order.
 # ``query`` names a template in mmp_kg.connectors.mmpdb_sql.QUERIES.
 # ``key`` is the globally stable identity for the element; see
@@ -53,6 +59,11 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
      "start": "Compound", "end": "Fragment"},
     {"kind": "edges", "type": "IS_IN_ENVIRONMENT", "query": "get_fragment_environment_edges",
      "start": "Fragment", "end": "Environment"},
+    # Child (specific) -> parent (general). The Environment nodes above are
+    # loaded first, so both endpoints exist by the time this runs.
+    {"kind": "edges", "type": "HAS_PARENT_ENVIRONMENT",
+     "query": PARENT_EDGE_QUERY,
+     "start": "Environment", "end": "Environment"},
     {"kind": "edges", "type": "MMP_RULE_ENVIRONMENT", "query": "get_fragment_fragment_edges",
      "start": "Fragment", "end": "Fragment"},
 )
@@ -588,18 +599,30 @@ def read_provenance(mmpdb_file: Path) -> dict[str, str]:
     return parse_title(info.iloc[0]["title"])
 
 
+#: A name a query binds in a ``WITH`` clause: ``WITH x AS (`` or ``, y AS (``.
+#: The trailing parenthesis is what distinguishes it from a column alias,
+#: which is ``AS name`` with no bracket after it.
+_CTE_NAME = re.compile(r"(?:WITH|,)\s+([a-z_]+)\s+AS\s*\(", re.IGNORECASE)
+
+
 def _required_tables() -> frozenset[str]:
     """Tables the export queries read, taken from the queries themselves.
 
     Derived rather than hand-listed: an earlier hand-written list omitted
     ``rule_environment_statistics``, which every rule statistic comes from, so
     a database missing it validated and then failed at export.
+
+    A query's own ``WITH`` names are subtracted. Without that, a CTE reads as
+    a table that no mmpdb database has, and every build fails validation
+    saying the database is "not an mmpdb one" -- a scrape of ``FROM``/``JOIN``
+    cannot tell a real table from a name the query just defined.
     """
     from mmp_kg.connectors.mmpdb_sql import QUERIES
 
     tables: set[str] = set()
     for query in QUERIES.values():
-        tables.update(re.findall(r"(?:FROM|JOIN)\s+([a-z_]+)", query))
+        named = set(re.findall(r"(?:FROM|JOIN)\s+([a-z_]+)", query))
+        tables.update(named - set(_CTE_NAME.findall(query)))
     return frozenset(tables)
 
 
@@ -736,6 +759,35 @@ def run_mmpdb_index(
     return destination
 
 
+def report_environment_parent_gaps(mmpdb) -> int:
+    """Log how many environments could not be given a parent edge.
+
+    ``get_environment_parent_edges`` exports an edge only where both the child
+    and the parent are ``Environment`` nodes, because
+    :func:`mmp_kg.utils.neo4j_loader.edge_query` MATCHes both endpoints and
+    drops a row naming a missing one without raising. Filtering in SQL makes
+    the loader's count honest; this makes the filtering visible, so that
+    "every environment but the roots has a parent" is a claim about the graph
+    rather than an assumption about mmpdb.
+
+    Returns the number of children whose parent is not a node.
+    """
+    gaps = mmpdb.make_query(PARENT_GAP_QUERY)
+    if gaps.empty:
+        _logger.info(
+            "Environment hierarchy: every non-root parent is itself an "
+            "Environment node, so no parent edge was dropped"
+        )
+        return 0
+    _logger.warning(
+        "Environment hierarchy: %d environment(s) name a parent that no "
+        "rule environment uses, so it is not a node and they are exported "
+        "with no parent edge. Example: %r -> %r",
+        len(gaps), gaps.iloc[0]["smarts"], gaps.iloc[0]["parent_smarts"],
+    )
+    return len(gaps)
+
+
 def export_graph_elements(
     mmpdb_file: Path,
     settings: Settings | None = None,
@@ -766,6 +818,9 @@ def export_graph_elements(
         # instead of matching suffixes in Cypher.
         df = property_scaling.annotate_property_scale(df)
         frames[query] = df
+
+    if PARENT_EDGE_QUERY in frames:
+        report_environment_parent_gaps(mmpdb)
 
     if documents is not None:
         provenance.attach(frames, documents)

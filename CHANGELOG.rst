@@ -5,6 +5,81 @@ Changelog
 Unreleased
 ==========
 
+The environment hierarchy
+-------------------------
+
+- mmpdb's chemical environments now form a traversable hierarchy in the graph.
+  ``environment_fingerprint.parent_smarts`` -- the next environment outwards in
+  the containment hierarchy -- was already exported and loaded, but only as a
+  string property on the ``Environment`` node, so "give me this environment's
+  more general context" was a string comparison in application code rather than
+  one hop in Cypher.
+- New ``HAS_PARENT_ENVIRONMENT`` relationship, ``Environment`` ->
+  ``Environment``, pointing from the specific environment to the general one.
+  The direction is documented in ``README.rst`` with the Cypher for walking it
+  both ways, and with a worked radius back-off -- the fall-back from a specific
+  environment to a more general one that ``mmpdb predict`` performs, and the
+  baseline a model trained on this graph has to beat. That query names a
+  ``document_key`` on both the starting statistic and the backed-off ones, so
+  that an accumulated graph does not mix two builds' statistics, and pins step
+  zero to the starting relationship itself, because an environment used at
+  several radii matches its own ``environment_smarts`` at every one of them.
+- ``parent_smarts`` stays on the node. The relationship is additional, not a
+  replacement.
+- New ``get_environment_parent_edges`` query, which exports an edge only where
+  both ends are ``Environment`` nodes. ``edge_query()`` MATCHes both endpoints
+  before its ``MERGE`` and drops a row naming a missing one without raising,
+  while ``load_frames()`` counts rows *sent*, so an unfiltered export would
+  have lost rows with no error and no log line. Two filters: mmpdb stores a
+  root's parent as the empty string, which is no environment at all, and
+  ``get_environment_nodes`` keeps only the fingerprints some ``rule_environment``
+  uses, so a parent outside that set is not a node.
+- New ``get_environment_parent_gaps`` query and
+  ``report_environment_parent_gaps()``, which log how many children name a
+  parent that is not a node. Nothing in mmpdb's schema guarantees a parent is
+  used by a rule environment, so the gap is counted on every export rather than
+  assumed to be zero. A build from one ChEMBL document has produced none so
+  far.
+- Both hierarchy queries filter the used fingerprints once, in a shared
+  ``WITH`` clause, rather than testing membership inside the join. SQLite
+  re-checks such a test for every candidate parent of every child, which is
+  quadratic: on the 15,198-environment database built from CHEMBL3301361 the
+  edge export took 7.2 s against 0.1 s for the present form, for identical
+  rows, and the gap query 3.2 s against 0.06 s. The gap query is also DISTINCT
+  on the pair, so a SMARTS mmpdb records twice counts as one missing edge
+  rather than two.
+- ``_required_tables()`` subtracts the names a query binds in its own ``WITH``
+  clause. It derives the validation list by scraping ``FROM`` and ``JOIN``,
+  which cannot otherwise tell a table from a name the query just defined, and a
+  common table expression counted as a table is one no mmpdb database has --
+  every build would then fail validation as "not an mmpdb one".
+- **Test for a root on ``parent_smarts = ''``, not on the absence of an
+  outgoing relationship.** The two differ: an environment whose parent is not
+  in the graph has no outgoing relationship either, and nor does any
+  ``Environment`` loaded before this release. Counting those as roots reports
+  them as radius-0 contexts and, in a depth query, as depth 0. ``README.rst``
+  gives the corrected root, gap and depth queries.
+- ``graph_summary()`` counts ``HAS_PARENT_ENVIRONMENT``, so the run summary
+  reports it beside the other relationship types.
+- ``HAS_PARENT_ENVIRONMENT`` carries no ``documents`` list. Containment is a
+  fact about mmpdb's environments, true whatever document the build covered, so
+  attributing it to one would be an invention; document-scoped analysis reaches
+  the hierarchy through the ``Environment`` nodes at its ends, which do carry
+  provenance.
+- No index or constraint was added. A variable-length traversal anchors on
+  ``(:Environment {smarts: ...})``, which the existing
+  ``environment_smarts_unique`` constraint already indexes; the expansion walks
+  the relationship store and is not something an index participates in. Chains
+  are at most five steps, with one parent per environment.
+- ``radius`` was **not** added to ``Environment``, and no test asserts a
+  one-radius step between parent and child. A fingerprint can be used at
+  several radii -- a bromine substituent has nothing further to enclose, so its
+  environment stops growing and the same SMARTS serves radii 1 to 5 -- so
+  radius is a property of the *rule environment* and stays on
+  ``MMP_RULE_ENVIRONMENT``, and a parent is one step out in containment rather
+  than one step down in radius. Depth in the parent chain is the invariant the
+  tests check.
+
 Document provenance
 -------------------
 

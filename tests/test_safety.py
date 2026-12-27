@@ -585,16 +585,26 @@ def test_end_to_end_home_relative_output_leaves_the_input_intact(
 
 # ------------------------------------------- staged validation completeness
 def test_required_tables_cover_every_table_the_export_reads():
-    """The hand-written list omitted rule_environment_statistics."""
+    """The hand-written list omitted rule_environment_statistics.
+
+    A name the query binds in its own ``WITH`` clause is not a table and is
+    excluded on both sides: counted as one, it is a table no mmpdb database
+    has, so every build fails validation as "not an mmpdb one".
+    """
     import re
 
     from mmp_kg.connectors.mmpdb_sql import QUERIES
 
-    referenced = set()
+    referenced, defined = set(), set()
     for query in QUERIES.values():
         referenced.update(re.findall(r"(?:FROM|JOIN)\s+([a-z_]+)", query))
-    assert referenced <= mmpdb_utils.MMPDB_TABLES
+        defined.update(re.findall(r"(?:WITH|,)\s+([a-z_]+)\s+AS\s*\(", query))
+    assert referenced - defined <= mmpdb_utils.MMPDB_TABLES
     assert "rule_environment_statistics" in mmpdb_utils.MMPDB_TABLES
+    # The queries do define at least one, so the exclusion is exercised here
+    # rather than only in principle.
+    assert defined
+    assert not defined & mmpdb_utils.MMPDB_TABLES
 
 
 def test_staged_database_missing_a_queried_table_is_rejected(
