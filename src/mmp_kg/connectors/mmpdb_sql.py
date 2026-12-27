@@ -170,12 +170,54 @@ QUERIES: dict[str, str] = {
         ORDER BY res.count DESC
     """,
     # Compound <-> Compound : IS_MMP_OF
+    #
+    # "is a matched pair of" is symmetric, so the graph holds exactly one
+    # relationship per *unordered* pair of compounds and it is to be read
+    # undirected: ``-[:IS_MMP_OF]-``. See README.rst, "Matched pairs".
+    #
+    # mmpdb's ``pair`` table is one row per (compound pair, rule environment,
+    # constant), and which compound is ``compound1_id`` follows from mmpdb's
+    # canonicalisation of the *rule* -- from-fragment to to-fragment -- not from
+    # any asymmetry between the two compounds. Exporting that order as the
+    # relationship's direction made a directed Cypher query return a subset of a
+    # compound's pairs, with nothing to say rows were missing.
+    #
+    # The two public_ids are therefore ordered by the CASE expressions below and
+    # grouped, which is what makes the collapse one edge per unordered pair.
+    #
+    #   * The order is **lexicographic**, SQLite's default BINARY collation on
+    #     the column (mmpdb leaves ``$COLLATE$`` empty for SQLite; see
+    #     mmpdblib/schema.py). It is not numeric: ``public_id`` is
+    #     ``VARCHAR(255)``, and although a ChEMBL-derived build writes a
+    #     molregno into it, nothing in mmpdb requires that, so ``CAST(... AS
+    #     INTEGER)`` would collapse every non-numeric id to 0 and order them
+    #     arbitrarily. Lexicographic order is total over every string mmpdb can
+    #     hold, and it is the ordering the loader's MERGE has to reproduce
+    #     exactly on every re-run for the load to stay idempotent.
+    #   * Which of the two ends up at ``start_id`` carries no chemical meaning.
+    #     The direction is an artefact of the sort, which is why the
+    #     relationship is documented as undirected rather than given a reading.
+    #
+    # ``context_count`` is the number of ``pair`` rows the edge stands for, so
+    # that the collapse is visible on the edge instead of being hidden by it. It
+    # sums over both of the former directions. The per-context detail itself --
+    # which transformation, in which environment, against which constant -- is
+    # not on this relationship; a separate per-``pair``-row relationship is the
+    # place for that.
     "get_compound_compound_edges": """
-        SELECT DISTINCT cp1.public_id AS start_id,
-                        cp2.public_id AS end_id
-        FROM pair p
-        JOIN compound cp1 ON cp1.id = p.compound1_id
-        JOIN compound cp2 ON cp2.id = p.compound2_id
+        SELECT ordered.start_id AS start_id,
+               ordered.end_id   AS end_id,
+               COUNT(*)         AS context_count
+        FROM (
+            SELECT CASE WHEN cp1.public_id <= cp2.public_id
+                        THEN cp1.public_id ELSE cp2.public_id END AS start_id,
+                   CASE WHEN cp1.public_id <= cp2.public_id
+                        THEN cp2.public_id ELSE cp1.public_id END AS end_id
+            FROM pair p
+            JOIN compound cp1 ON cp1.id = p.compound1_id
+            JOIN compound cp2 ON cp2.id = p.compound2_id
+        ) ordered
+        GROUP BY ordered.start_id, ordered.end_id
     """,
     # Compound -> Fragment : IS_FRAGMENT_OF
     # NB: the direction is Compound -> Fragment, as in mmp_kg 0.1, because the

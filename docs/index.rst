@@ -44,7 +44,9 @@ Compound               node               ``public_id`` (key), ``smiles``
 Fragment               node               ``smiles`` (key), ``num_heavies``
 Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
 Document               node               ``chembl_id`` (key), the ChEMBL document
-IS_MMP_OF              Compound->Compound the pair relationship
+IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds; read it
+                                          undirected, ``-[:IS_MMP_OF]-``. Carries
+                                          ``context_count``; see `Matched pairs`_
 IS_FRAGMENT_OF         Compound->Fragment
 IS_IN_ENVIRONMENT      Fragment->Env
 HAS_PARENT_ENVIRONMENT Env->Env           child (specific) -> parent (general); see
@@ -64,6 +66,39 @@ list of ChEMBL document ids it came from. Three carry none: the two provenance
 relationships, whose endpoint is the document itself, and
 ``HAS_PARENT_ENVIRONMENT``, which records mmpdb's containment hierarchy and
 holds whatever document the build covered. See `Document provenance`_.
+
+Matched pairs
+-------------
+
+``IS_MMP_OF`` records that two compounds are a matched molecular pair. The
+relation is symmetric and the graph holds exactly one relationship per
+*unordered* pair, so **the only correct form is undirected**:
+
+.. code-block:: cypher
+
+    MATCH (c:Compound {public_id: '482192'})-[r:IS_MMP_OF]-(x:Compound)
+    RETURN x.public_id, r.context_count
+
+``-[:IS_MMP_OF]->`` returns whichever subset of a compound's pairs happens to
+be stored that way round. mmpdb's ``pair`` table orders each row by its
+canonicalisation of the *rule*, not by anything asymmetric about the two
+compounds: in the build from CHEMBL3301361, 18,926 of 24,036 ordered pairs are
+stored in one direction only, and compound ``482192`` has 4 pairs stored
+outwards against 12 distinct partners.
+
+The two ``public_id`` values are therefore ordered **lexicographically** —
+SQLite's default ``BINARY`` collation, the one the column carries — and grouped,
+so the export yields one row per unordered pair. The order is not numeric:
+``public_id`` is ``VARCHAR(255)`` and a cast would collapse every non-numeric id
+to 0. Which compound lands at ``start_id`` has no chemical meaning; what matters
+is that the order is total and stable, so the loader's ``MERGE`` reaches the
+same relationship on every re-run.
+
+``context_count`` is the number of ``pair`` rows the relationship stands for,
+summed over both collapsed directions, so the collapse is visible on the edge.
+It does not say *what* changed: the identity of those contexts is not carried
+here and cannot be recovered from it. The README gives the queries and the
+limits of the count in a graph accumulated over several documents.
 
 The environment hierarchy
 -------------------------

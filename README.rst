@@ -129,7 +129,9 @@ Compound               node               ``public_id`` (key), ``smiles``
 Fragment               node               ``smiles`` (key), ``num_heavies``
 Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
 Document               node               ``chembl_id`` (key), the ChEMBL document
-IS_MMP_OF              Compound->Compound the pair relationship
+IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds; read it
+                                          undirected, ``-[:IS_MMP_OF]-``. Carries
+                                          ``context_count``; see `Matched pairs`_
 IS_FRAGMENT_OF         Compound->Fragment
 IS_IN_ENVIRONMENT      Fragment->Env
 HAS_PARENT_ENVIRONMENT Env->Env           child (specific) -> parent (general); see
@@ -149,6 +151,104 @@ list of ChEMBL document ids it came from. Three carry none: the two provenance
 relationships, whose endpoint is the document itself, and
 ``HAS_PARENT_ENVIRONMENT``, which records mmpdb's containment hierarchy and
 holds whatever document the build covered. See `Document provenance`_.
+
+Matched pairs
+=============
+
+``IS_MMP_OF`` says that two compounds are a matched molecular pair. The
+relation is **symmetric**, and a graph built by this release holds exactly one
+relationship per unordered pair of compounds.
+
+**Read it undirected.** ``-[:IS_MMP_OF]-`` is the only correct form:
+
+.. code-block:: cypher
+
+    // Every compound that is a matched pair of this one.
+    MATCH (c:Compound {public_id: '482192'})-[:IS_MMP_OF]-(x:Compound)
+    RETURN x.public_id, x.smiles
+
+    // With the number of mmpdb pair rows behind each edge.
+    MATCH (c:Compound {public_id: '482192'})-[r:IS_MMP_OF]-(x:Compound)
+    RETURN x.public_id, r.context_count
+    ORDER BY r.context_count DESC
+
+.. code-block:: cypher
+
+    // WRONG. The arrow is an artefact of the sort below, so this returns
+    // whichever subset of the pairs happens to be stored that way round.
+    MATCH (c:Compound {public_id: '482192'})-[:IS_MMP_OF]->(x:Compound)
+    RETURN x.public_id
+
+Why the direction is not a fact about the compounds
+---------------------------------------------------
+
+mmpdb's ``pair`` table holds one row per (compound pair, rule environment,
+constant), and which compound is ``compound1_id`` follows from mmpdb's
+canonicalisation of the *rule* — from-fragment to to-fragment — not from
+anything asymmetric about the two compounds. In the database built from
+CHEMBL3301361 that gives 24,036 ordered pairs, of which 18,926 are stored in
+one direction only and 5,110 have the reverse stored as well; canonicalising
+leaves 21,481 unordered pairs.
+
+So a directed query under-reported, and said nothing about it. Compound
+``482192`` is ``compound1_id`` for 4 of its pairs and ``compound2_id`` for 9,
+over 12 distinct partners — one partner is stored both ways round.
+``-[:IS_MMP_OF]->`` returned 4 of the 12, with no error and nothing in the
+result to indicate the loss.
+
+The ordering convention
+-----------------------
+
+``get_compound_compound_edges`` orders the two ``public_id`` values and groups
+on the ordered pair, so one of them is always ``start_id``. The order is
+**lexicographic**, under SQLite's default ``BINARY`` collation — the collation
+``public_id`` carries, since mmpdb leaves its ``$COLLATE$`` placeholder empty
+for SQLite.
+
+It is deliberately *not* numeric. ``compound.public_id`` is ``VARCHAR(255)``;
+a ChEMBL-derived build writes a molregno into it, but nothing in mmpdb requires
+that, so ``CAST(public_id AS INTEGER)`` would collapse every non-numeric id to
+0 and order those arbitrarily. Lexicographic order is total over every string
+mmpdb can hold, and it is stable, which is what the loader's ``MERGE`` needs in
+order to reach the same relationship on every re-run.
+
+Which of the two compounds ends up at ``start_id`` therefore carries no
+chemical meaning — ``'100'`` sorts before ``'9'`` — and that is precisely why
+the relationship is documented as undirected rather than given a reading.
+
+``context_count``
+-----------------
+
+``context_count`` is the number of mmpdb ``pair`` rows the relationship stands
+for: how many (rule environment, constant) contexts the two compounds were
+found to be a matched pair in, summed over both of the directions that were
+collapsed. Across the CHEMBL3301361 build the counts sum to 264,432, the
+``pair`` row count, with a maximum of 318 on a single edge.
+
+It makes the collapse visible rather than hidden, and it is the honest signal
+that a single ``IS_MMP_OF`` edge can stand for a great many transformations.
+Two limits on it, stated plainly:
+
+* **It does not say what changed.** The identity of those contexts — which
+  transformation, in which environment, against which constant — is not on this
+  relationship, and cannot be recovered from it. Answering "what changed between
+  these two compounds?" from the graph needs a relationship per ``pair`` row,
+  which this one is not.
+* **In a graph accumulated over several documents it describes the most recent
+  build.** ``context_count`` is ``SET`` on merge, not accumulated, so where two
+  builds both find the same pair the value is the second build's count, not the
+  sum. For the single-document graph the pipeline documents, it is exact. The
+  ``documents`` list is accumulated, as it is on every structural relationship,
+  so the provenance stays complete either way.
+
+Indexing
+--------
+
+Nothing was added. ``IS_MMP_OF`` has no merge key of its own, so both the load
+and every query above are anchored on ``(:Compound {public_id: ...})``, which
+the existing ``compound_public_id_unique`` constraint already serves; the
+expansion from that node walks the relationship store, which no relationship
+index participates in.
 
 The environment hierarchy
 =========================

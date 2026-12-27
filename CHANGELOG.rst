@@ -5,6 +5,52 @@ Changelog
 Unreleased
 ==========
 
+Matched pairs are undirected
+----------------------------
+
+- ``IS_MMP_OF`` now holds exactly one relationship per *unordered* pair of
+  compounds, and is documented as undirected in meaning: ``-[:IS_MMP_OF]-`` is
+  the only correct form.
+- ``get_compound_compound_edges`` previously selected ``DISTINCT`` on
+  ``compound1_id`` and ``compound2_id`` as mmpdb stores them. That order comes
+  from mmpdb's canonicalisation of the *rule* -- from-fragment to to-fragment
+  -- not from any asymmetry between the two compounds, so the exported
+  direction was an artefact. In the database built from CHEMBL3301361 it gave
+  24,036 ordered pairs, 18,926 of them stored in one direction only and 5,110
+  with the reverse stored as well, against 21,481 unordered pairs.
+- **The consequence was a silent under-report.** Compound ``482192`` is
+  ``compound1_id`` for 4 of its pairs and ``compound2_id`` for 9, over 12
+  distinct partners, so the natural query
+  ``MATCH (c:Compound {public_id:'482192'})-[:IS_MMP_OF]->(x) RETURN x``
+  returned 4 of 12 with no error and nothing in the result to say rows were
+  missing. The same pair of compounds could also carry two relationships.
+- The two ``public_id`` values are ordered **lexicographically**, under
+  SQLite's default ``BINARY`` collation -- the collation the column carries,
+  mmpdb leaving its ``$COLLATE$`` placeholder empty for SQLite. Not numerically:
+  ``public_id`` is ``VARCHAR(255)``, and a ChEMBL-derived build happens to write
+  a molregno into it but nothing in mmpdb requires that, so a ``CAST`` would
+  collapse every non-numeric id to 0 and order those arbitrarily. What the
+  convention has to be is total and stable, so that the loader's ``MERGE``
+  reaches the same relationship on every re-run; which compound lands at
+  ``start_id`` carries no chemical meaning.
+- New ``context_count`` property: the number of mmpdb ``pair`` rows the
+  relationship stands for, summed over both collapsed directions, so the
+  collapse is visible on the edge rather than hidden by it. Across the
+  CHEMBL3301361 build the counts sum to 264,432 -- the ``pair`` row count --
+  with a maximum of 318 on a single edge.
+- ``context_count`` says how many contexts there were, not what they were. The
+  identity of each -- which transformation, in which environment, against which
+  constant -- is discarded by the grouping and cannot be recovered from the
+  relationship, so "what changed between these two compounds?" is still not
+  answerable from the graph. It is ``SET`` on merge rather than accumulated, so
+  in a graph built from several documents it describes the build that last
+  wrote the edge; the ``documents`` list is accumulated as before, so provenance
+  stays complete. Both limits are stated in ``README.rst``.
+- The collapse loses no document provenance: ``IS_MMP_OF`` is attributed from
+  the union of its two endpoints' documents (``mmp_kg.utils.provenance``), and a
+  union is symmetric, so the reciprocal rows contributed nothing the surviving
+  row does not.
+
 The environment hierarchy
 -------------------------
 
