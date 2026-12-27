@@ -280,6 +280,63 @@ class ConflictingPairProperties(RuntimeError):
     """
 
 
+class RowsNotWritten(RuntimeError):
+    """Fewer rows reached the graph than the batch held.
+
+    ``load_frames`` used to count the rows it *sent*, so a batch whose endpoints
+    matched nothing was reported as a complete load. The generated query now
+    returns its own count, which is the number of rows whose endpoints were
+    found and whose node or relationship was merged, and a shortfall is this.
+
+    The usual cause is an endpoint missing from the graph: a key present in an
+    edge frame but not in the node frame it refers to, or the two frames
+    disagreeing on the key's *type*, which a CSV round trip does when one is
+    read with a default ``pd.read_csv``.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        query: str,
+        expected: int,
+        written: int,
+        batch: list[dict],
+    ) -> None:
+        self.name = name
+        self.query = query
+        self.expected = expected
+        self.written = written
+        missing = expected - written
+        example = ""
+        if batch:
+            row = batch[0]
+            keys = [k for k in ("start_id", "end_id") if k in row] or list(row)[:1]
+            shown = ", ".join(f"{k}={row[k]!r} ({type(row[k]).__name__})" for k in keys)
+            example = f" The batch's first row is {shown}."
+        super().__init__(
+            f"{name}: {written} of {expected} rows reached the graph from "
+            f"{query}, so {missing} did not. An endpoint is missing from the "
+            f"graph, or the node frame and this frame disagree on the key's "
+            f"type.{example} Nothing is rolled back: the rows that did land are "
+            f"written."
+        )
+
+
+def _counting_query(query: str, variable: str) -> str:
+    """``query`` with a ``RETURN`` that counts what it merged.
+
+    One row comes back per input row whose ``MATCH`` succeeded, so the count is
+    what the server wrote. It costs no extra round trip, unlike reading the rows
+    back, and it is exact where the result summary's counters are not: an
+    idempotent re-run creates nothing and, for a query with no ``SET``, sets
+    nothing either, so ``contains_updates`` is false for a re-run and for a
+    total failure alike. Measured against a live server: a two-row batch gives 2
+    on the first load and 2 on an identical reload, a three-row batch with one
+    unmatched endpoint gives 2, and a batch matching nothing gives 0.
+    """
+    return f"{query}\nRETURN count({variable}) AS written"
+
+
 class UnreadablePairFrame(ValueError):
     """A cell of a matched-pair frame cannot be read as the property it names.
 
@@ -813,15 +870,23 @@ def load_frames(
                 name = item["type"]
 
             count = 0
+            counting = _counting_query(query, "n" if item["kind"] == "nodes" else "r")
             with driver.session(database=settings.neo4j_database) as session:
                 for batch in _batches(frame, settings.batch_size):
-                    # consume() before counting: session.run() can return
-                    # before the implicit transaction has committed, and a
-                    # failure on an unprocessed result is suppressed when the
-                    # session closes, which would report a successful load
-                    # that never happened.
-                    session.run(query, rows=batch).consume()
-                    count += len(batch)
+                    # The query returns its own count, so this is what the
+                    # server wrote rather than what was sent, at no extra round
+                    # trip. Reading the value also consumes the result:
+                    # session.run() can return before the implicit transaction
+                    # has committed, and a failure on an unprocessed result is
+                    # suppressed when the session closes, which would report a
+                    # successful load that never happened.
+                    record = session.run(counting, rows=batch).single()
+                    landed = 0 if record is None else record["written"]
+                    if landed < len(batch):
+                        raise RowsNotWritten(
+                            name, item["query"], len(batch), landed, batch
+                        )
+                    count += landed
                     _logger.info("  %s: %d/%d", name, count, len(frame))
             written[item["query"]] = count
             _logger.info("Loaded %d %s", count, name)

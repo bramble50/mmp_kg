@@ -265,6 +265,32 @@ would silently conflate unrelated entities when a second document is loaded.
 Keying on stable values also means a compound or fragment that genuinely
 appears in two documents is merged rather than duplicated.
 
+What a load reports
+-------------------
+
+:func:`~mmp_kg.utils.neo4j_loader.load_frames` returns the number of rows **the
+server merged** for each element, not the number it sent. Those differ whenever a
+row's endpoints are not in the graph: the generated query MATCHes both endpoints
+before the MERGE, so the row writes nothing. The loader used to count the whole
+batch regardless, so a load that wrote nothing at all reported every row as
+loaded.
+
+Each query therefore ends with ``RETURN count(r)`` -- one row per input row whose
+MATCH succeeded, which is exact and needs no second query -- and a batch that
+comes back short raises
+:exc:`~mmp_kg.utils.neo4j_loader.RowsNotWritten`, naming the element, the
+shortfall and the first row's key and type. The usual cause is an edge frame
+naming a key its node frame does not hold, or the two disagreeing on that key's
+type after a CSV round trip.
+
+The refusal is not a rollback: each batch is its own auto-commit transaction, so
+rows written before the short one stay written. Loading again after fixing the
+frames is safe, the load being idempotent.
+
+A normal run never trips this, because the export filters the rows that would:
+roots and unused parents are dropped from the environment hierarchy before the
+loader sees them.
+
 Configuration
 =============
 

@@ -238,10 +238,17 @@ def test_failed_commit_is_not_reported_as_loaded(driver, tiny_frames, monkeypatc
         neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
 
 
-def test_writes_are_consumed(driver, tiny_frames, monkeypatch):
-    """consume() must be called before a batch counts as loaded."""
+def test_writes_are_processed_before_a_batch_counts(driver, tiny_frames, monkeypatch):
+    """A batch must not count as loaded until its result has been processed.
+
+    ``session.run()`` can return before the implicit transaction has committed,
+    and a failure on an unprocessed result is suppressed when the session
+    closes, which would report a load that never happened. The loader reads the
+    count the query returns, which processes the result and is what this
+    tracks; before that it called ``consume()`` for the same reason.
+    """
     drv, settings = driver
-    consumed: list[str] = []
+    processed: list[str] = []
     real_session = drv.session
 
     def tracking_session(*args, **kwargs):
@@ -250,13 +257,13 @@ def test_writes_are_consumed(driver, tiny_frames, monkeypatch):
 
         def run(query, *a, **kw):
             result = real_run(query, *a, **kw)
-            real_consume = result.consume
+            real_single = result.single
 
-            def consume():
-                consumed.append(query)
-                return real_consume()
+            def single(*sa, **skw):
+                processed.append(query)
+                return real_single(*sa, **skw)
 
-            result.consume = consume
+            result.single = single
             return result
 
         session.run = run
@@ -264,8 +271,10 @@ def test_writes_are_consumed(driver, tiny_frames, monkeypatch):
 
     monkeypatch.setattr(drv, "session", tracking_session)
     neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
-    assert any("MERGE (n:Compound" in q for q in consumed)
-    assert any("MERGE (a)-[r:MMP_RULE_ENVIRONMENT" in q for q in consumed)
+    assert any("MERGE (n:Compound" in q for q in processed)
+    assert any("MERGE (a)-[r:MMP_RULE_ENVIRONMENT" in q for q in processed)
+    # and every write it processed asked the server for its own count
+    assert all("RETURN count(" in q for q in processed)
 
 
 def test_constraints_exist(driver, tiny_frames):
@@ -606,13 +615,18 @@ def test_parent_edges_are_idempotent(driver):
     assert written == 2
 
 
-def test_a_parent_row_with_a_missing_endpoint_is_dropped_silently(driver):
+def test_a_parent_row_with_a_missing_endpoint_is_refused_not_dropped(driver):
     """Why the export filters roots and unused parents itself.
 
     ``edge_query`` MATCHes both endpoints before the MERGE, so a row naming an
-    environment that is not a node writes nothing, raises nothing and is still
-    counted as sent. The loader's own number is therefore not evidence that the
-    hierarchy is complete.
+    environment that is not a node writes nothing. It used to raise nothing
+    either and still be counted as sent, which is why the loader's own number
+    was not evidence that the hierarchy was complete. It now raises, so the
+    number is evidence: this is the behaviour that changed, and the scenario is
+    the one this test has always covered.
+
+    No node is invented for the absent endpoint either way, and the rows that
+    did land stay -- the refusal is not a rollback.
     """
     drv, settings = driver
     _, _, leaf = HIERARCHY
@@ -621,7 +635,12 @@ def test_a_parent_row_with_a_missing_endpoint_is_dropped_silently(driver):
     frames = _hierarchy_frames(
         extra_parent_rows=[{"start_id": leaf, "end_id": absent}]
     )
-    sent = neo4j_loader.load_frames(frames, settings, driver=drv)
+    with pytest.raises(neo4j_loader.RowsNotWritten) as excinfo:
+        neo4j_loader.load_frames(frames, settings, driver=drv)
+
+    assert excinfo.value.expected == 3
+    assert excinfo.value.written == 2
+    assert "HAS_PARENT_ENVIRONMENT" in str(excinfo.value)
 
     with drv.session(database=settings.neo4j_database) as s:
         written = s.run(
@@ -632,8 +651,7 @@ def test_a_parent_row_with_a_missing_endpoint_is_dropped_silently(driver):
             "MATCH (e:Environment {smarts: $s}) RETURN count(e) AS c", s=absent
         ).single()["c"]
 
-    assert sent["get_environment_parent_edges"] == 3   # rows sent
-    assert written == 2                                 # rows written
+    assert written == 2                                 # the rows that matched
     assert created == 0                                 # no node was invented
 
 
@@ -1563,3 +1581,77 @@ def test_a_missing_documents_cell_does_not_clear_stored_provenance(driver):
         ).single()["d"]
 
     assert documents == ["A"], "a missing cell cleared the stored documents"
+
+
+def test_the_counting_query_returns_what_the_server_merged():
+    """The generated query carries its own ``RETURN``, so the loader never has
+    to assume that a row it sent became a row the server wrote."""
+    query = neo4j_loader.edge_query(
+        "IS_MMP_OF", "Compound", "Compound", ["start_id", "end_id"], [],
+    )
+    counting = neo4j_loader._counting_query(query, "r")
+    assert counting.startswith(query)
+    assert counting.endswith("RETURN count(r) AS written")
+    assert neo4j_loader._counting_query(
+        neo4j_loader.node_query("Compound", "public_id", ["public_id", "smiles"]), "n",
+    ).endswith("RETURN count(n) AS written")
+
+
+def test_a_load_whose_endpoints_are_missing_is_not_reported_as_written(driver):
+    """``load_frames`` counted the rows it submitted, so a batch whose MATCH
+    found no endpoint was reported as a complete load: the defect behind "do not
+    trust the loader's report". It now raises with the shortfall named.
+    """
+    drv, settings = driver
+    frame = pd.DataFrame([
+        {"start_id": f"{PREFIX}absent-1", "end_id": f"{PREFIX}absent-2",
+         "context_count": 3},
+    ])
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                 if i["query"] == "get_compound_compound_edges")
+
+    with pytest.raises(neo4j_loader.RowsNotWritten) as excinfo:
+        neo4j_loader.load_frames(
+            {"get_compound_compound_edges": frame}, settings, driver=drv, spec=spec,
+        )
+
+    message = str(excinfo.value)
+    assert "0 of 1 rows reached the graph" in message
+    assert "IS_MMP_OF" in message
+    assert excinfo.value.written == 0
+    assert excinfo.value.expected == 1
+    # The message points at the likely cause rather than only stating the count.
+    assert "endpoint is missing" in message
+    assert "start_id=" in message and "str" in message
+
+
+def test_a_load_that_lands_reports_the_server_s_count(driver):
+    """The happy path still reports every row, and reports it because the
+    server said so rather than because the loader sent it."""
+    drv, settings = driver
+    a, b = f"{PREFIX}count-a", f"{PREFIX}count-b"
+    nodes = pd.DataFrame([{"public_id": a, "smiles": "C", "input_smiles": "C",
+                           "num_heavies": 1},
+                          {"public_id": b, "smiles": "CC", "input_smiles": "CC",
+                           "num_heavies": 2}])
+    pairs = pd.DataFrame([{"start_id": a, "end_id": b, "context_count": 3}])
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                 if i["query"] in ("get_compound_nodes",
+                                   "get_compound_compound_edges"))
+    try:
+        written = neo4j_loader.load_frames(
+            {"get_compound_nodes": nodes, "get_compound_compound_edges": pairs},
+            settings, driver=drv, spec=spec,
+        )
+        assert written["get_compound_nodes"] == 2
+        assert written["get_compound_compound_edges"] == 1
+        # Idempotent: a reload merges onto what is there and still counts it.
+        again = neo4j_loader.load_frames(
+            {"get_compound_nodes": nodes, "get_compound_compound_edges": pairs},
+            settings, driver=drv, spec=spec,
+        )
+        assert again == written
+    finally:
+        with drv.session(database=settings.neo4j_database) as s:
+            s.run("MATCH (n:Compound) WHERE n.public_id IN $ids DETACH DELETE n",
+                  ids=[a, b]).consume()
