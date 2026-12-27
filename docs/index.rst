@@ -276,8 +276,9 @@ batch regardless, so a load that wrote nothing at all reported every row as
 loaded.
 
 Each query therefore unwinds its batch by index and ends with
-``RETURN count(DISTINCT input_index)`` -- one row per input row whose MATCH
-succeeded, which is exact and needs no second query. Counting the bound
+``RETURN count(DISTINCT input_index)``, an aggregate returning one record per
+batch that holds the number of input positions whose MATCH succeeded -- exact,
+and needing no second query. Counting the bound
 relationship would not be exact: ``MERGE`` binds an existing match as ``MATCH``
 does, so two parallel relationships already in the graph make one input row come
 back twice and can mask a missing endpoint in the same batch. A batch whose

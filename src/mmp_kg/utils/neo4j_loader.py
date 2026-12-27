@@ -348,9 +348,11 @@ def _counting_query(query: str, variable: str) -> str:
     Counting distinct indices also keeps two identical input rows distinct,
     where counting bindings would fold them together.
 
-    One row comes back per input row whose ``MATCH`` succeeded, at no extra
-    round trip -- unlike reading the rows back, which would double the round
-    trips on the largest frames to learn what the write itself can report. It is
+    Being an aggregate, the query returns one record per batch, holding the
+    number of input positions whose ``MATCH`` succeeded -- which is what
+    ``load_frames`` reads, with ``single()``. It costs no extra round trip,
+    unlike reading the rows back, which would double the round trips on the
+    largest frames to learn what the write itself can report. It is
     also exact where the result summary's counters are not: those cannot tell an
     idempotent reload from a total failure, reporting
     ``relationships_created=0`` either way and, for a query carrying no ``SET``,

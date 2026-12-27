@@ -14,9 +14,10 @@ A load reports what the server wrote
   of every row reported every row as written, raising nothing. The number was
   not evidence that anything had been written at all.
 - Each generated query now unwinds its batch **by index** and ends with
-  ``RETURN count(DISTINCT input_index)``, which yields one row per input row
-  whose MATCH succeeded. ``load_frames`` returns and logs that, so its number is
-  the server's. It costs no extra round trip.
+  ``RETURN count(DISTINCT input_index)``. Being an aggregate it returns one
+  record per batch, holding the number of input positions whose MATCH succeeded.
+  ``load_frames`` returns and logs that, so its number is the server's. It costs
+  no extra round trip.
 - Counting the bound node or relationship instead is not exact, and the
   difference hides exactly the loss this change exists to surface. ``MERGE``
   binds an existing match the way ``MATCH`` does, so where the graph already

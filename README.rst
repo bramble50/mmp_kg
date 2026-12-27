@@ -432,8 +432,9 @@ its tally anyway, and a load that wrote not one relationship reported every row
 as loaded.
 
 Each generated query now unwinds the batch **by index** and ends with
-``RETURN count(DISTINCT input_index)``, which yields one row per input row whose
-MATCH succeeded. That is exact and costs no extra round trip. A batch whose count
+``RETURN count(DISTINCT input_index)``. Being an aggregate, it returns **one
+record per batch**, holding the number of input positions whose MATCH succeeded.
+That is exact and costs no extra round trip. A batch whose count
 does not equal its length raises ``RowsNotWritten``, naming the element, the
 shortfall and the first row's key and type:
 
