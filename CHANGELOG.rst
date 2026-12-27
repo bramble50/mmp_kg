@@ -46,6 +46,16 @@ Matched pairs are undirected
   in a graph built from several documents it describes the build that last
   wrote the edge; the ``documents`` list is accumulated as before, so provenance
   stays complete. Both limits are stated in ``README.rst``.
+- **The one-relationship-per-pair guarantee is about a graph built by this
+  release.** Loading this export over a graph an earlier version built leaves
+  the stale reverse relationship beside the canonical one, because
+  ``edge_query()`` MERGEs a directed pattern and cannot match it: verified on a
+  live server, seeding ``b -> a`` and loading ``a -> b`` gave two relationships
+  for one partner, only one with a ``context_count``. ``README.rst`` and
+  ``docs/index.rst`` say so, recommend ``DISTINCT`` for partner lookups and
+  ``count(DISTINCT x)`` for degree, give the query that counts the affected
+  pairs, and say that exact counts and any aggregate over ``context_count``
+  need a build into an empty graph.
 - The collapse loses no document provenance: ``IS_MMP_OF`` is attributed from
   the union of its two endpoints' documents (``mmp_kg.utils.provenance``), and a
   union is symmetric, so the reciprocal rows contributed nothing the surviving

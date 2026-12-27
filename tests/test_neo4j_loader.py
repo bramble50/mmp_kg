@@ -753,21 +753,6 @@ def _load_pair_export(drv, settings, mmpdb_path):
     return neo4j_loader.load_frames(frames, settings, driver=drv, spec=spec)
 
 
-#: The graph as the loader left it before the ordering convention existed: one
-#: relationship per *ordered* pair, in mmpdb's own order, with no
-#: ``context_count``. ``p2 -> p1`` and ``p3 -> p1`` are both stored against the
-#: convention, the first as one half of a reciprocal pair and the second on its
-#: own, and the two compounds of the reciprocal pair were measured in different
-#: documents so that the union can be checked.
-_SEED_A_LEGACY_GRAPH = """
-MERGE (a:Compound {public_id: $p1})
-MERGE (b:Compound {public_id: $p2})
-MERGE (c:Compound {public_id: $p3})
-MERGE (a)-[r1:IS_MMP_OF]->(b) SET r1.documents = [$doc_a]
-MERGE (b)-[r2:IS_MMP_OF]->(a) SET r2.documents = [$doc_b]
-MERGE (c)-[r3:IS_MMP_OF]->(a) SET r3.documents = [$doc_a]
-"""
-
 
 
 

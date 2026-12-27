@@ -157,7 +157,9 @@ Matched pairs
 
 ``IS_MMP_OF`` says that two compounds are a matched molecular pair. The
 relation is **symmetric**, and a graph built by this release holds exactly one
-relationship per unordered pair of compounds.
+relationship per unordered pair of compounds. (Loading this export into a graph
+an *earlier* version built is a different matter -- see `Loading into a graph
+built before this convention`_.)
 
 **Read it undirected.** ``-[:IS_MMP_OF]-`` is the only correct form:
 
@@ -240,6 +242,51 @@ Two limits on it, stated plainly:
   sum. For the single-document graph the pipeline documents, it is exact. The
   ``documents`` list is accumulated, as it is on every structural relationship,
   so the provenance stays complete either way.
+
+Loading into a graph built before this convention
+--------------------------------------------------
+
+**A fresh build gets one relationship per unordered pair. Loading this export
+over a graph an earlier version built does not.**
+
+An earlier version stored the pairs in mmpdb's order, so some of them sit
+against the convention. ``edge_query()`` in ``mmp_kg.utils.neo4j_loader``
+MERGEs a *directed* pattern, which cannot match a relationship stored the other
+way round, so it creates the canonical one beside the stale one rather than
+finding it. Verified against a live server, seeding ``b -> a`` and then loading
+this export's ``a -> b``:
+
+.. code-block:: text
+
+    before: [('b', 'a', None)]                   1 relationship, 1 partner
+    after:  [('a', 'b', 3), ('b', 'a', None)]    2 relationships, 1 partner
+
+So the pair then has two relationships, only one of which carries a
+``context_count``, and the undirected lookup above returns that partner twice.
+
+Until such a graph has been rebuilt:
+
+.. code-block:: cypher
+
+    // Partner lookups: de-duplicate.
+    MATCH (c:Compound {public_id: '482192'})-[:IS_MMP_OF]-(x:Compound)
+    RETURN DISTINCT x.public_id, x.smiles
+
+    // Degree: count distinct partners, not relationships.
+    MATCH (c:Compound {public_id: '482192'})-[:IS_MMP_OF]-(x:Compound)
+    RETURN count(DISTINCT x) AS partners
+
+    // How many pairs are affected.
+    MATCH (a:Compound)-[:IS_MMP_OF]->(b:Compound)
+    WHERE (b)-[:IS_MMP_OF]->(a) AND a.public_id < b.public_id
+    RETURN count(*) AS pairs_with_two_relationships
+
+**For exact relationship counts, and for any aggregate over** ``context_count``,
+**build into an empty graph.** ``DISTINCT`` repairs a partner lookup, but
+nothing at query time repairs a count summed over a pair whose second
+relationship has no count at all. On a graph built by this release
+``pairs_with_two_relationships`` is 0 and ``context_count`` sums to the ``pair``
+row count.
 
 Indexing
 --------

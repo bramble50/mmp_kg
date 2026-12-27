@@ -71,8 +71,8 @@ Matched pairs
 -------------
 
 ``IS_MMP_OF`` records that two compounds are a matched molecular pair. The
-relation is symmetric and the graph holds exactly one relationship per
-*unordered* pair, so **the only correct form is undirected**:
+relation is symmetric and a graph built by this release holds exactly one
+relationship per *unordered* pair, so **the only correct form is undirected**:
 
 .. code-block:: cypher
 
@@ -93,6 +93,18 @@ so the export yields one row per unordered pair. The order is not numeric:
 to 0. Which compound lands at ``start_id`` has no chemical meaning; what matters
 is that the order is total and stable, so the loader's ``MERGE`` reaches the
 same relationship on every re-run.
+
+**Loading this export over a graph an earlier version built is a different
+matter.** Those pairs are stored in mmpdb's order, and
+:func:`mmp_kg.utils.neo4j_loader.edge_query` MERGEs a directed pattern, so it
+cannot match a relationship stored the other way round and creates the
+canonical one beside it: two relationships for one pair, only one of them
+carrying a ``context_count``, and the undirected lookup returning that partner
+twice. Use ``RETURN DISTINCT x.public_id`` for partner lookups and
+``count(DISTINCT x)`` for degree on such a graph, and build into an empty graph
+for exact relationship counts or any aggregate over ``context_count`` --
+``DISTINCT`` cannot repair a sum over a pair whose second relationship has no
+count. ``README.rst`` gives the query that counts the affected pairs.
 
 ``context_count`` is the number of ``pair`` rows the relationship stands for,
 summed over both collapsed directions, so the collapse is visible on the edge.
