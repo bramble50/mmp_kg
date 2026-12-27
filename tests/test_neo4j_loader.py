@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import os
+import uuid
 
 import pandas as pd
 import pytest
@@ -1430,59 +1431,108 @@ def test_a_repeated_index_names_one_cell_not_several():
     assert "of 2 such" in message
 
 
-#: Numeric-looking ids whose lexicographic and numeric orders disagree, as
-#: integers. Neo4j distinguishes ``9`` from ``'9'``, so these cannot collide
-#: with a real molregno-keyed Compound, which is a string; the cleanup matches
-#: the integers only, for the same reason.
-_NUMERIC_IDS = (9, 10, 100)
+#: A per-run numeric id namespace for the CSV-replay test below. That test needs
+#: integer ``Compound`` keys -- which a default ``pd.read_csv`` of an export
+#: produces, and which this change exists to keep working -- so it must not
+#: assume that an integer-keyed compound belongs to it. Ten digits put these well
+#: above any ChEMBL molregno and the random component keeps concurrent runs
+#: apart, but the test still checks before it writes and refuses to touch
+#: anything that is already there.
+_NUMERIC_BASE = 9_000_000_000 + (uuid.uuid4().int % 1_000_000) * 1_000
 
 
 def test_a_numeric_csv_replay_keeps_the_node_and_pair_keys_in_step(driver, tmp_path):
-    """Replaying both exports with a default ``pd.read_csv`` gives integer ids
-    in the node frame *and* the pair frame. Ordering the pair endpoints by
-    casting them to text retyped only those two columns, so the directed MATCH
-    looked up ``'10'`` against a node stored as ``10`` and found nothing: no
-    relationship was written and the load still reported every row as sent,
-    because ``load_frames`` counts the rows it submits.
+    """Replaying both exports with a default ``pd.read_csv`` gives integer ids in
+    the node frame *and* the pair frame. Ordering the pair endpoints by casting
+    them to text retyped only those two columns, so the directed MATCH looked up
+    ``'10'`` against a node stored as ``10`` and found nothing: no relationship
+    was written, and the load still reported every row as sent, because
+    ``load_frames`` counts the rows it submits.
+
+    Every node this test writes carries a marker property unique to the run, and
+    nothing is removed unless it carries that marker, so a graph that already
+    holds integer-keyed compounds -- the very state this test reproduces -- keeps
+    them. The bystander below is the check on that.
     """
     drv, settings = driver
-    a, b, c = _NUMERIC_IDS
+    marker = f"{PREFIX}{uuid.uuid4().hex}"
+    a, b, c = _NUMERIC_BASE + 9, _NUMERIC_BASE + 10, _NUMERIC_BASE + 100
+    near, far = _NUMERIC_BASE + 500, _NUMERIC_BASE + 501
+    mine = [a, b, c, near, far]
 
-    pd.DataFrame([{"public_id": a, "smiles": "C"},
-                  {"public_id": b, "smiles": "CC"},
-                  {"public_id": c, "smiles": "CCC"}]).to_csv(tmp_path / "n.csv", index=False)
-    pd.DataFrame([{"start_id": b, "end_id": a, "context_count": 3},
-                  {"start_id": c, "end_id": a, "context_count": 2}]).to_csv(
-                      tmp_path / "p.csv", index=False)
+    def session():
+        return drv.session(database=settings.neo4j_database)
 
-    nodes = pd.read_csv(tmp_path / "n.csv")
-    pairs = pd.read_csv(tmp_path / "p.csv")
-    assert nodes["public_id"].dtype == "int64"      # the premise of the test
-    assert pairs["start_id"].dtype == "int64"
+    with session() as s:
+        taken = s.run(
+            "MATCH (n:Compound) WHERE n.public_id IN $ids RETURN count(n) AS n", ids=mine,
+        ).single()["n"]
+    assert taken == 0, (
+        f"{taken} of this run's numeric ids are already in the graph; refusing to "
+        "touch them. Re-run to draw a different namespace."
+    )
 
-    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
-                 if i["query"] in ("get_compound_nodes", "get_compound_compound_edges"))
-    ids = list(_NUMERIC_IDS)
-    with drv.session(database=settings.neo4j_database) as s:
-        s.run("MATCH (n:Compound) WHERE n.public_id IN $ids DETACH DELETE n", ids=ids).consume()
     try:
+        # A bystander: an integer-keyed compound with a relationship of its own,
+        # of exactly the kind a previous default CSV replay would have left.
+        # CREATE, not MERGE, so the uniqueness constraint aborts on a collision
+        # rather than adopting someone else's node.
+        with session() as s:
+            s.run(
+                "CREATE (x:Compound {public_id: $near, marker: $m}) "
+                "CREATE (y:Compound {public_id: $far, marker: $m}) "
+                "CREATE (x)-[:IS_MMP_OF {marker: $m}]->(y)",
+                near=near, far=far, m=marker,
+            ).consume()
+
+        pd.DataFrame([{"public_id": a, "smiles": "C", "marker": marker},
+                      {"public_id": b, "smiles": "CC", "marker": marker},
+                      {"public_id": c, "smiles": "CCC", "marker": marker}]).to_csv(
+                          tmp_path / "n.csv", index=False)
+        pd.DataFrame([{"start_id": b, "end_id": a, "context_count": 3},
+                      {"start_id": c, "end_id": a, "context_count": 2}]).to_csv(
+                          tmp_path / "p.csv", index=False)
+
+        nodes = pd.read_csv(tmp_path / "n.csv")
+        pairs = pd.read_csv(tmp_path / "p.csv")
+        assert nodes["public_id"].dtype == "int64"      # the premise of the test
+        assert pairs["start_id"].dtype == "int64"
+
+        spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                     if i["query"] in ("get_compound_nodes",
+                                       "get_compound_compound_edges"))
         neo4j_loader.load_frames(
             {"get_compound_nodes": nodes, "get_compound_compound_edges": pairs},
             settings, driver=drv, spec=spec,
         )
-        with drv.session(database=settings.neo4j_database) as s:
+
+        with session() as s:
             written = s.run(
                 "MATCH (x:Compound)-[r:IS_MMP_OF]->(y:Compound) "
                 "WHERE x.public_id IN $ids AND y.public_id IN $ids "
-                "RETURN count(r) AS n", ids=ids,
+                "RETURN count(r) AS n", ids=[a, b, c],
             ).single()["n"]
+            survived = s.run(
+                "MATCH (x:Compound {public_id: $near})-[r:IS_MMP_OF]->"
+                "(y:Compound {public_id: $far}) RETURN count(r) AS n",
+                near=near, far=far,
+            ).single()["n"]
+
         assert written == len(pairs), (
             f"{written} of {len(pairs)} pairs reached the graph; the node keys and "
             "the pair endpoints are not the same type"
         )
+        assert survived == 1, "the load disturbed an unrelated integer-keyed compound"
     finally:
-        with drv.session(database=settings.neo4j_database) as s:
-            s.run("MATCH (n:Compound) WHERE n.public_id IN $ids DETACH DELETE n", ids=ids).consume()
+        with session() as s:
+            # Only what this run marked. An integer-keyed compound that was
+            # already here carries no marker and is left alone.
+            s.run(
+                "MATCH (n:Compound) WHERE n.public_id IN $ids AND n.marker = $m "
+                "DETACH DELETE n", ids=mine, m=marker,
+            ).consume()
+
+
 def test_a_missing_documents_cell_does_not_clear_stored_provenance(driver):
     """``[d IN null WHERE ...]`` is null and ``[] + null`` is null, so the
     accumulation ``SET`` removed the list the relationship already held.
