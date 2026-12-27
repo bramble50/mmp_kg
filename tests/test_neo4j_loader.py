@@ -16,7 +16,7 @@ import pandas as pd
 import pytest
 
 from mmp_kg.settings import Settings
-from mmp_kg.utils import mmpdb_utils, neo4j_loader
+from mmp_kg.utils import mmpdb_utils, neo4j_loader, provenance
 
 PREFIX = "mmpkg-test-"
 TEST_COMPOUNDS = (f"{PREFIX}c1", f"{PREFIX}c2")
@@ -2080,6 +2080,51 @@ def test_an_unattributed_delta_cannot_overwrite_an_attributed_one(driver):
         ("(unattributed)", DELTA_PROPERTY, 99.0),
         (DOC_A, DELTA_PROPERTY, -1.0),
     ]
+
+
+def test_an_aliased_unattributed_delta_cannot_overwrite_either_build(driver):
+    """``load_frames(spec=...)`` takes a frame under any name the caller likes.
+
+    The fallback is keyed on the relationship *type* rather than the query name
+    for exactly this case: an aliased frame writing ``PROPERTY_DELTA`` is the
+    same relationship in the graph, so merged on its endpoints alone it would
+    match every attributed copy at once and one ``SET`` would replace both
+    builds' deltas. Two attributed builds first, so the test fails if the
+    aliased load reaches either.
+    """
+    drv, settings = driver
+    neo4j_loader.load_frames(
+        _delta_frames([DOC_A], [(DELTA_PROPERTY, -1.0)]), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _delta_frames([DOC_A, DOC_B], [(DELTA_PROPERTY, 2.5)]), settings, driver=drv)
+
+    frame = _delta_frames([DOC_A], [(DELTA_PROPERTY, 99.0)])[
+        mmpdb_utils.PAIR_DELTA_QUERY
+    ].drop(columns=["document_key", "documents"])
+    spec = (
+        {"kind": "edges", "type": "PROPERTY_DELTA", "query": "custom_deltas",
+         "start": "Compound", "end": "Compound",
+         "merge_keys": ("property_name", provenance.DOCUMENT_KEY)},
+    )
+    neo4j_loader.load_frames(
+        {"custom_deltas": frame}, settings, driver=drv, spec=spec)
+
+    assert _delta_rows(drv, settings) == [
+        ("(unattributed)", DELTA_PROPERTY, 99.0),
+        (DOC_A, DELTA_PROPERTY, -1.0),
+        (f"{DOC_A}+{DOC_B}", DELTA_PROPERTY, 2.5),
+    ]
+
+
+def test_deltas_are_declared_document_keyed():
+    """Declared, not inferred from a ``rule_key`` column: by query name for the
+    export's own provenance, and by relationship type for the loader's
+    ``UNATTRIBUTED`` fallback, which must also hold for an aliased frame."""
+    assert mmpdb_utils.PAIR_DELTA_QUERY in provenance.DOCUMENT_KEYED_QUERIES
+    assert "get_fragment_fragment_edges" in provenance.DOCUMENT_KEYED_QUERIES
+    assert provenance.DOCUMENT_KEYED_TYPES == {
+        "PROPERTY_DELTA", "MMP_RULE_ENVIRONMENT",
+    }
 
 
 def test_the_delta_is_not_written_to_measured_pair(driver):

@@ -951,22 +951,30 @@ def load_frames(
                 # UNATTRIBUTED makes it its own relationship instead.
                 #
                 # Which relationships that applies to is declared in
-                # ``provenance.DOCUMENT_KEYED_QUERIES`` rather than inferred
-                # from a column: a pair delta is keyed on the document set for
-                # the same reason a statistic is -- the values it is computed
-                # from are a function of the build -- but it carries no
-                # ``rule_key`` to be recognised by, so the old test let an
-                # unattributed delta overwrite an attributed one.
-                if (item["query"] in provenance.DOCUMENT_KEYED_QUERIES
+                # ``provenance.DOCUMENT_KEYED_TYPES`` rather than inferred from
+                # a column: a pair delta is keyed on the document set for the
+                # same reason a statistic is -- the values it is computed from
+                # are a function of the build -- but it carries no ``rule_key``
+                # to be recognised by, so the old test let an unattributed delta
+                # overwrite an attributed one.
+                #
+                # Keyed on the relationship *type*, not the query name, because
+                # ``load_frames(spec=...)`` takes a frame under any name the
+                # caller likes: an aliased frame writing MMP_RULE_ENVIRONMENT or
+                # PROPERTY_DELTA is the same relationship in the graph and needs
+                # the same protection. The ``rule_key`` test is kept beside it,
+                # so a caller's own type carrying rule_key is still covered.
+                if ((item["type"] in provenance.DOCUMENT_KEYED_TYPES
+                     or "rule_key" in properties)
                         and provenance.DOCUMENT_KEY not in properties):
                     frame = frame.assign(
                         **{provenance.DOCUMENT_KEY: provenance.UNATTRIBUTED}
                     )
                     properties = list(frame.columns)
                     _logger.warning(
-                        "%s carries no document provenance; its statistics are "
+                        "%s carries no document provenance; its %s rows are "
                         "keyed as %r so they cannot overwrite attributed ones",
-                        item["query"], provenance.UNATTRIBUTED,
+                        item["query"], item["type"], provenance.UNATTRIBUTED,
                     )
                 # A spec entry may name its own keys. PROPERTY_DELTA does,
                 # because ``property_name`` is part of its identity and is not

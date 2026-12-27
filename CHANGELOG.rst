@@ -561,6 +561,19 @@ Property deltas: what the transformation did to the measurement
   a value rather than adding a second. The merge key comes from the spec entry
   rather than the loader's global ``MERGE_KEY_PROPERTIES``, which would have
   changed ``MMP_RULE_ENVIRONMENT``'s key as well.
+- A delta carrying no provenance at all takes the reserved ``(unattributed)``
+  key, as a statistic does, so it cannot merge into an attributed one. Which
+  relationships that applies to is declared rather than inferred from a
+  ``rule_key`` column, which a delta does not have:
+  ``provenance.DOCUMENT_KEYED_QUERIES`` for the export's own provenance, and
+  ``provenance.DOCUMENT_KEYED_TYPES`` for the loader's fallback. The loader
+  keys that fallback on the relationship **type**, with the old ``rule_key``
+  test kept beside it, because ``load_frames(spec=...)`` takes a frame under
+  any query name the caller likes -- an aliased frame writing ``PROPERTY_DELTA``
+  or ``MMP_RULE_ENVIRONMENT`` is the same relationship in the graph, and keyed
+  on its endpoints alone an unattributed row of it replaced both builds' values
+  (verified: two attributed builds came back as one relationship holding the
+  unattributed number).
 - 4,392 of the 21,481 matched pairs (20.4%) share no measured property and so
   carry no delta. ``report_pairs_without_deltas`` logs that count on every
   export rather than letting it pass unremarked.
