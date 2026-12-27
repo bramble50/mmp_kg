@@ -57,6 +57,12 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     {"kind": "nodes", "label": "Compound", "query": "get_compound_nodes", "key": "public_id"},
     {"kind": "nodes", "label": "Fragment", "query": "get_fragment_nodes", "key": "smiles"},
     {"kind": "nodes", "label": "Environment", "query": "get_environment_nodes", "key": "smarts"},
+    # One node per ``property_name`` row. ``scale_column`` names the column
+    # ``property_scaling.annotate_property_scale`` splits into
+    # ``base_property`` and ``scale``; this frame's property name is its key,
+    # where every other frame carries it as ``property_name``.
+    {"kind": "nodes", "label": "Property", "query": "get_property_nodes",
+     "key": "name", "scale_column": "name"},
     {"kind": "edges", "type": "IS_MMP_OF", "query": "get_compound_compound_edges",
      "start": "Compound", "end": "Compound"},
     # One per ``pair`` row, against IS_MMP_OF's one per unordered pair. Directed,
@@ -64,6 +70,10 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     # after the Compound nodes above, so both endpoints exist.
     {"kind": "edges", "type": "MEASURED_PAIR", "query": "get_compound_measured_pair_edges",
      "start": "Compound", "end": "Compound"},
+    # The measurements themselves, one per ``compound_property`` row. Loaded
+    # after the Compound and Property nodes above, so both endpoints exist.
+    {"kind": "edges", "type": "HAS_PROPERTY", "query": "get_compound_property_edges",
+     "start": "Compound", "end": "Property"},
     {"kind": "edges", "type": "IS_FRAGMENT_OF", "query": "get_compound_fragment_edges",
      "start": "Compound", "end": "Fragment"},
     {"kind": "edges", "type": "IS_IN_ENVIRONMENT", "query": "get_fragment_environment_edges",
@@ -869,10 +879,14 @@ def export_graph_elements(
         query = item["query"]
         _logger.info("Exporting %s ...", query)
         df = mmpdb.make_query(query)
-        # Statistics carry the written property name, which encodes the scale;
-        # splitting it here means the graph can be filtered on ``scale``
-        # instead of matching suffixes in Cypher.
-        df = property_scaling.annotate_property_scale(df)
+        # Statistics and measurements carry the written property name, which
+        # encodes the scale; splitting it here means the graph can be filtered
+        # on ``scale`` instead of matching suffixes in Cypher. ``scale_column``
+        # says which column holds the name where it is not ``property_name``:
+        # the Property nodes carry it as their key, ``name``.
+        df = property_scaling.annotate_property_scale(
+            df, item.get("scale_column", "property_name")
+        )
         frames[query] = df
 
     if PARENT_EDGE_QUERY in frames:

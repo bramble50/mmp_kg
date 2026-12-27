@@ -36,6 +36,7 @@ CONSTRAINTS = (
     ("compound_public_id_unique", "Compound", "public_id"),
     ("fragment_smiles_unique", "Fragment", "smiles"),
     ("environment_smarts_unique", "Environment", "smarts"),
+    ("property_name_unique", "Property", "name"),
     ("document_chembl_id_unique", provenance.DOCUMENT_LABEL,
      provenance.DOCUMENT_KEY_PROPERTY),
 )
@@ -44,6 +45,7 @@ _KEY_PROPERTY = {
     "Compound": "public_id",
     "Fragment": "smiles",
     "Environment": "smarts",
+    "Property": "name",
     provenance.DOCUMENT_LABEL: provenance.DOCUMENT_KEY_PROPERTY,
 }
 
@@ -299,6 +301,33 @@ def create_constraints(driver: Driver, settings: Settings | None = None) -> None
         session.run(
             "CREATE INDEX measured_pair_rule_environment IF NOT EXISTS "
             "FOR ()-[r:MEASURED_PAIR]-() ON (r.rule_environment_key)"
+        ).consume()
+        # HAS_PROPERTY gets one composite index, on the property, the scale and
+        # the value, in that order.
+        #
+        # It serves the selection a reader of this graph actually makes --
+        # "which compounds measure above x for this property, on this scale" --
+        # without anchoring on either end. Measured on the CHEMBL3301361 build,
+        # 19,284 relationships: ``MATCH ()-[r:HAS_PROPERTY]->() WHERE
+        # r.base_property = $p AND r.scale = 'raw' AND r.value > 3.0`` took
+        # 47,947 dbHits as a DirectedRelationshipTypeScan over every
+        # relationship, against 864 as a DirectedRelationshipIndexSeek with this
+        # index, which built in 0.2 s.
+        #
+        # Nothing else is indexed, on the same evidence:
+        #
+        # - "a named compound's measured values" is anchored on
+        #   ``Compound.public_id`` and served by its constraint: 111 dbHits,
+        #   unchanged by this index.
+        # - "which compounds have a value for this property" is anchored on
+        #   ``Property.name`` and served by its constraint: 9,382 dbHits for
+        #   3,126 measurements, likewise unchanged.
+        # - ``scale`` alone holds three values, so an index on it returns a
+        #   third of the relationships; a composite cannot serve its second
+        #   component alone in any case.
+        session.run(
+            "CREATE INDEX has_property_base_scale_value IF NOT EXISTS "
+            "FOR ()-[r:HAS_PROPERTY]-() ON (r.base_property, r.scale, r.value)"
         ).consume()
     _logger.info("Constraints and indexes are in place")
 
@@ -923,7 +952,15 @@ def load_frames(
                 # the rule at once and one SET replaces all their statistics
                 # while leaving the document labels in place. Giving it
                 # UNATTRIBUTED makes it its own relationship instead.
-                if "rule_key" in properties and provenance.DOCUMENT_KEY not in properties:
+                #
+                # Which relationships that applies to is declared in
+                # ``provenance.DOCUMENT_KEYED_QUERIES`` rather than inferred
+                # from a column: a measurement is keyed on the document set for
+                # the same reason a statistic is -- its value is a function of
+                # the build -- but it carries no ``rule_key`` to be recognised
+                # by.
+                if (item["query"] in provenance.DOCUMENT_KEYED_QUERIES
+                        and provenance.DOCUMENT_KEY not in properties):
                     frame = frame.assign(
                         **{provenance.DOCUMENT_KEY: provenance.UNATTRIBUTED}
                     )

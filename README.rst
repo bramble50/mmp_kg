@@ -128,6 +128,8 @@ Element                Type               Notes
 Compound               node               ``public_id`` (key), ``smiles``
 Fragment               node               ``smiles`` (key), ``num_heavies``
 Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
+Property               node               ``name`` (key), ``base_property``, ``scale``; one per
+                                          property mmpdb indexed
 Document               node               ``chembl_id`` (key), the ChEMBL document
 IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds; read it
                                           undirected, ``-[:IS_MMP_OF]-``. A de-duplicated
@@ -141,6 +143,9 @@ MEASURED_PAIR          Compound->Compound one per mmpdb ``pair`` row -- one per
                                           ``rule_smiles``, ``environment_smarts``,
                                           ``environment_pseudosmiles``, ``radius``; see
                                           `What changed between two compounds`_
+HAS_PROPERTY           Compound->Property one per measured value: ``value``,
+                                          ``base_property``, ``scale``, ``documents``,
+                                          ``document_key``; see `Compound property values`_
 IS_FRAGMENT_OF         Compound->Fragment
 IS_IN_ENVIRONMENT      Fragment->Env
 HAS_PARENT_ENVIRONMENT Env->Env           child (specific) -> parent (general); see
@@ -601,10 +606,13 @@ What MEASURED_PAIR does not carry
 ---------------------------------
 
 The per-pair property **deltas** -- how much the measured property actually
-changed between the two compounds. Those come from mmpdb's
-``compound_property`` table, which this pipeline does not query at all, and are
-separately planned work. ``MEASURED_PAIR`` is the relationship those deltas will
-live on; it does not have them yet.
+changed between the two compounds. The values themselves are now in the graph,
+as ``HAS_PROPERTY`` (see `Compound property values`_), but the per-pair
+difference between them is not, and is separately planned work. It will not go
+on ``MEASURED_PAIR``: a delta is a function of (compound pair, property) and has
+nothing to do with the rule environment or the radius, so putting it here would
+duplicate each value about twelve times over -- 264,432 ``MEASURED_PAIR``
+relationships against 21,481 unordered pairs -- and invite inconsistency.
 
 For aggregate statistics over a transformation -- mean, median, p-value --
 ``MMP_RULE_ENVIRONMENT`` already carries them, per rule environment per document
@@ -631,6 +639,148 @@ by the ``Compound.public_id`` constraint. The loader's ``MERGE`` is the same
 shape, which is why no composite index including ``constant`` is created either.
 ``radius`` is not indexed either -- six values over the whole set means an index
 on it returns a sixth of the graph -- so a radius-only filter scans, by choice.
+
+Compound property values
+========================
+
+The measurements themselves: 19,284 of them in the build from CHEMBL3301361,
+over all 4,190 compounds, every compound carrying at least two. They come from
+mmpdb's ``compound_property`` table -- one row per (compound, property) with the
+value ``mmpdb index`` was given -- which nothing read until now. The graph held
+the rule statistics computed *from* these values and not the values: you could
+read that a transformation lowers logD by 1.5 standard deviations on average,
+but not what either compound measured.
+
+Each value is a relationship to a ``Property`` node::
+
+    (:Compound {public_id})-[:HAS_PROPERTY {value, base_property, scale}]->(:Property {name})
+
+``Property`` is one node per ``property_name`` row -- 39 in this build -- keyed
+on the written name, which encodes the scale: ``3301363_LogD7.4_none_none`` and
+``3301363_LogD7.4_none_none__z`` are two properties, two nodes and two
+measurements per compound. ``base_property`` and ``scale`` are split out of the
+name by ``mmp_kg.utils.property_scaling.annotate_property_scale`` during the
+export, on the node and on each measurement, so a query can ask for one scale
+without matching suffixes in Cypher. The raw value is present and readable: it
+is the ChEMBL number, unchanged, on the relationship to the unsuffixed name.
+
+Two of the 39 properties carry no measurement at all in this build:
+``3301374_pKa_B3_none_none`` and its ``__z`` variant. The properties file holds
+that column for exactly two compounds (``280148`` and ``2144205``) and neither
+survives into mmpdb's ``compound`` table, so ``mmpdb index`` recorded the name
+and no values. Both are exported as nodes with no ``HAS_PROPERTY`` relationship,
+which says so where it can be read; filtering them out would leave the graph
+quietly disagreeing with the database about how many properties the build
+defined.
+
+Why a relationship and not a key on the compound
+------------------------------------------------
+
+The simpler shape is one key per property on each ``Compound`` node --
+``c.logD_raw``, ``c.logD_z`` and so on. It was rejected on three counts, the
+third decisive:
+
+* **Sparsity.** Up to 39 keys per node, of which the modes are 2 and 5. The
+  distribution is skewed: 1,450 compounds carry 2 values, 1,148 carry 5, and the
+  maximum is 26.
+* **It cannot be indexed usefully.** A property per key means a Neo4j index per
+  key to make "which compounds measure above x" anything but a label scan. One
+  relationship index serves every property instead; see `Indexing
+  HAS_PROPERTY`_.
+* **A scalar on a MERGEd node is overwritten by the next document.** This is the
+  one that settles it. ``create_graph`` accumulates documents into one graph,
+  and ``node_query`` emits ``SET n.<p> = row.<p>``, so a second document
+  measuring the same compound and property replaces the first document's number
+  with no trace that it ever held another. Two ChEMBL documents measuring the
+  same compound can calibrate or design their assays differently and report
+  drastically different values, so the replacement is a real loss, not a
+  refresh.
+
+A relationship can be keyed, and this one is keyed on the build's document set,
+exactly as a rule statistic is -- ``document_key``, declared in
+``mmp_kg.utils.provenance.DOCUMENT_KEYED_QUERIES``. Two builds measuring one
+compound for one property are then two relationships, side by side, and neither
+overwrites the other.
+
+That is not merely defensive. **The value is a function of the build**, in two
+ways that can be read off ``mmp_kg.utils.mmpdb_utils.write_properties_file``:
+the number indexed is the *mean* of that compound's measurements across the
+build's documents (``aggfunc="mean"``), and on the ``log`` and ``z`` scales it is
+transformed and standardised over every compound in the build. A second
+document's load does not correct the first value; it produces a different one,
+and both are true of their own build.
+
+An export made without provenance -- a reused database whose documents could not
+be verified, say -- carries no ``document_key``, and is written as
+``(unattributed)`` rather than merging into the attributed measurements, for the
+reason `Document provenance`_ gives for the rule statistics.
+
+What a measurement claims
+-------------------------
+
+``documents`` and ``document_key`` on one relationship answer different
+questions, and both are needed:
+
+* ``documents`` is the **compound's**: the ChEMBL documents that compound was
+  measured in. In a two-document build, a compound measured only in one carries
+  only that one.
+* ``document_key`` is the **build's** whole set, because that is what the number
+  is a function of.
+
+Reading the values back
+-----------------------
+
+A named compound's measurements, raw and scaled:
+
+.. code-block:: cypher
+
+    MATCH (c:Compound {public_id: '1916282'})-[r:HAS_PROPERTY]->(p:Property)
+    RETURN r.base_property AS property, r.scale AS scale, r.value AS value
+    ORDER BY property, scale
+
+One property on every scale it was written on, for one compound -- the raw
+ChEMBL number beside its standardised form:
+
+.. code-block:: cypher
+
+    MATCH (c:Compound {public_id: '10'})-[r:HAS_PROPERTY]->()
+    WHERE r.base_property = '3301363_LogD7.4_none_none'
+    RETURN r.scale AS scale, r.value AS value ORDER BY scale
+
+which on this build returns ``raw 3.34`` and ``z 0.9587313437026247``.
+
+Selecting compounds by what they measure, with no string matching on the
+property name:
+
+.. code-block:: cypher
+
+    MATCH (c:Compound)-[r:HAS_PROPERTY]->()
+    WHERE r.base_property = '3301363_LogD7.4_none_none'
+      AND r.scale = 'raw' AND r.value > 3.0
+    RETURN count(c)
+
+Indexing HAS_PROPERTY
+---------------------
+
+One composite index, on ``HAS_PROPERTY(base_property, scale, value)``, created by
+``create_constraints`` in ``mmp_kg.utils.neo4j_loader``, plus the
+``Property.name`` uniqueness constraint that ``MERGE`` needs. Measured on this
+build, 19,284 relationships:
+
+=========================================================== ========== ==========
+Query                                                       unindexed  indexed
+=========================================================== ========== ==========
+``base_property = $p AND scale = 'raw' AND value > 3.0``        47,947        864
+  its plan                                                   type scan  index seek
+``(c {public_id})-[r:HAS_PROPERTY]->(p:Property)``                 111        111
+``(c:Compound)-[r:HAS_PROPERTY]->(:Property {name: $n})``        9,382      9,382
+=========================================================== ========== ==========
+
+The figures are dbHits; the index built in 0.2 s. The two anchored queries are
+served by the node constraints already and the index does not touch them. A
+``scale``-only index is not created: three values over the whole set means it
+returns a third of the relationships, and a composite index cannot serve its
+second component alone in any case.
 
 The environment hierarchy
 =========================

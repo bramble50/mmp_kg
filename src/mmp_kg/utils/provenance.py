@@ -28,6 +28,17 @@ on the element:
     Derived the same way, through ``IS_IN_ENVIRONMENT`` from the fragments in
     it.
 
+``Property``
+    None. A ``Property`` node is the name of a column of the properties file,
+    not a measured element: it has no provenance of its own, and the
+    measurements hanging off it carry theirs. See ``HAS_PROPERTY`` below.
+
+``HAS_PROPERTY``
+    Both, and they mean different things. ``documents`` is the compound's --
+    the documents the compound was measured in -- and ``document_key`` is the
+    build's whole set, because the value is a function of the build; see
+    :data:`DOCUMENT_KEYED_QUERIES`.
+
 ``MMP_RULE_ENVIRONMENT``
     The build's whole document set, not a single document. A rule statistic is
     computed by ``mmpdb index`` over every pair in the build that has a value
@@ -76,6 +87,26 @@ KEY_SEPARATOR = "+"
 #: by digits.
 UNATTRIBUTED = "(unattributed)"
 
+#: Export queries whose relationship identity includes the build's document
+#: set, so each takes :data:`DOCUMENT_KEY` as part of its merge key and, where
+#: an export carries no provenance at all, :data:`UNATTRIBUTED` in its place.
+#:
+#: Two so far, for the same reason. A rule statistic is computed over every pair
+#: in the build. A measurement is the value ``mmpdb index`` was given, which is
+#: the mean of that compound's measurements across the build's documents, and
+#: on the ``log`` and ``z`` scales is transformed and standardised over the
+#: whole build as well -- so two builds covering different documents give the
+#: same compound and property different values, and one value is not a
+#: correction of the other.
+#:
+#: Declared here rather than inferred from a column in the loader: the
+#: measurements carry no ``rule_key``, which is what the loader used to
+#: recognise.
+DOCUMENT_KEYED_QUERIES: frozenset[str] = frozenset({
+    "get_fragment_fragment_edges",
+    "get_compound_property_edges",
+})
+
 #: Node label and key property for the document node.
 DOCUMENT_LABEL = "Document"
 DOCUMENT_KEY_PROPERTY = "chembl_id"
@@ -104,6 +135,10 @@ _EDGE_SOURCES: dict[str, tuple[str, str | None]] = {
     # behaves; the rule *statistics* differ because a statistic is computed over
     # a document set and so is a different value per set.
     "get_compound_measured_pair_edges": ("compounds", "compounds"),
+    # Compound -> Property: the compound decides. The Property node is a label
+    # for a column of the properties file, not a measured element, so there is
+    # nothing at the other end to union in.
+    "get_compound_property_edges": ("compounds", None),
     # Compound -> Fragment: the compound decides.
     "get_compound_fragment_edges": ("compounds", None),
     # Fragment -> Environment: the fragment decides.
@@ -289,6 +324,16 @@ def attach(
     if rules is not None and not rules.empty:
         rules[DOCUMENTS] = [list(documents.ids)] * len(rules)
         rules[DOCUMENT_KEY] = documents.key
+
+    # A measurement's *identity* is the build's document set too, for the
+    # reason given on DOCUMENT_KEYED_QUERIES, so it takes the same key. Its
+    # ``documents`` list is not overwritten: that was set above from the
+    # compound, and it says which documents the compound was measured in, which
+    # can be a subset of the build. The two answer different questions -- where
+    # the measurement came from, and which build's numbers these are.
+    measurements = frames.get("get_compound_property_edges")
+    if measurements is not None and not measurements.empty:
+        measurements[DOCUMENT_KEY] = documents.key
 
     _logger.info(
         "Attached provenance for %d document(s) (%s): %d compounds, "

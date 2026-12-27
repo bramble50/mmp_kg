@@ -603,3 +603,142 @@ def test_a_pair_whose_constant_was_deleted_is_refused_too(pair_mmpdb):
 
     with pytest.raises(mmpdb_utils.UnresolvableConstant, match="pair id 2"):
         mmpdb_utils.require_resolvable_constants(db)
+
+
+# -------------------------------------------------- compound property values
+#
+# mmpdb's ``compound_property`` table holds the values ``mmpdb index`` was
+# given, one row per (compound, property). Until this export existed the graph
+# held the rule statistics computed from those values and not the values
+# themselves.
+
+#: ``(public_ids, property_names, values)`` for :func:`property_mmpdb`.
+#: ``acid_pKa_none_none`` is measured for neither compound, which is the case a
+#: real build cannot be made to produce on demand.
+_PROPERTY_IDS = ("9", "10")
+_PROPERTY_NAMES = (
+    "1_logD_none_none",
+    "1_logD_none_none__z",
+    "acid_pKa_none_none",
+)
+_PROPERTY_VALUES = (
+    (1, 1, 2.5),      # '9'  logD raw
+    (1, 2, -0.75),    # '9'  logD z
+    (2, 1, 3.5),      # '10' logD raw
+    (2, 2, 0.75),     # '10' logD z
+)
+
+
+def test_property_nodes_cover_every_property_name(property_mmpdb):
+    """One node per ``property_name`` row, keyed on the name."""
+    db = get_dbase("mmpdb", db_path=property_mmpdb(
+        _PROPERTY_IDS, _PROPERTY_NAMES, _PROPERTY_VALUES))
+    nodes = db.make_query("get_property_nodes")
+
+    assert sorted(nodes["name"]) == sorted(_PROPERTY_NAMES)
+    assert nodes["name"].is_unique
+
+
+def test_a_property_with_no_measurement_is_still_a_node(property_mmpdb):
+    """A name no compound has a value for is exported, not filtered out.
+
+    In the database built from CHEMBL3301361 that is 2 of the 39 names. The
+    alternative -- exporting only the names in ``compound_property`` -- makes
+    the graph disagree with the database about how many properties the build
+    defined, and says nothing about the two it dropped.
+    """
+    db = get_dbase("mmpdb", db_path=property_mmpdb(
+        _PROPERTY_IDS, _PROPERTY_NAMES, _PROPERTY_VALUES))
+    nodes = db.make_query("get_property_nodes")
+    edges = db.make_query("get_compound_property_edges")
+
+    assert "acid_pKa_none_none" in set(nodes["name"])
+    assert "acid_pKa_none_none" not in set(edges["end_id"])
+
+
+def test_property_nodes_carry_the_base_property_and_scale(property_mmpdb):
+    """Split from the key, so a query can ask for one scale without matching
+    suffixes in Cypher. The node's name is its key, where every other frame
+    carries the property name as ``property_name``; the spec says which column
+    to split."""
+    from mmp_kg.utils import property_scaling
+
+    db = get_dbase("mmpdb", db_path=property_mmpdb(
+        _PROPERTY_IDS, _PROPERTY_NAMES, _PROPERTY_VALUES))
+    nodes = property_scaling.annotate_property_scale(
+        db.make_query("get_property_nodes"), "name"
+    )
+    by_name = dict(zip(nodes["name"], zip(
+        nodes["base_property"], nodes["scale"], strict=True), strict=True))
+    assert by_name["1_logD_none_none"] == ("1_logD_none_none", "raw")
+    assert by_name["1_logD_none_none__z"] == ("1_logD_none_none", "z")
+
+    spec = {item["query"]: item for item in mmpdb_utils.NODE_EDGE_SPEC}
+    assert spec["get_property_nodes"]["scale_column"] == "name"
+
+
+def test_measurements_are_one_relationship_per_value(property_mmpdb):
+    """One row per ``compound_property`` row, carrying the value itself."""
+    db = get_dbase("mmpdb", db_path=property_mmpdb(
+        _PROPERTY_IDS, _PROPERTY_NAMES, _PROPERTY_VALUES))
+    edges = db.make_query("get_compound_property_edges")
+
+    assert len(edges) == len(_PROPERTY_VALUES) == 4
+    measured = {
+        (start, end): value for start, end, value in zip(
+            edges["start_id"], edges["end_id"], edges["value"], strict=True)
+    }
+    assert measured == {
+        ("9", "1_logD_none_none"): 2.5,
+        ("9", "1_logD_none_none__z"): -0.75,
+        ("10", "1_logD_none_none"): 3.5,
+        ("10", "1_logD_none_none__z"): 0.75,
+    }
+    # (compound, property) is the identity, so the loader needs no merge key
+    # beyond the two endpoints and the document set.
+    assert len(measured) == len(edges)
+
+
+def test_measurements_carry_the_raw_value_unchanged(built_mmpdb):
+    """Against a database mmpdb built for itself.
+
+    The raw scale must stay readable: it is the ChEMBL number, and the
+    ``__log`` and ``__z`` names are transforms of it. Checked against
+    ``compound_property`` rather than against the export's own other rows.
+    """
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    edges = frames["get_compound_property_edges"]
+    assert not edges.empty
+
+    with sqlite3.connect(f"file:{built_mmpdb}?mode=ro", uri=True) as db:
+        rows = db.execute(
+            "SELECT c.public_id, pn.name, cp.value FROM compound_property cp "
+            "JOIN compound c ON c.id = cp.compound_id "
+            "JOIN property_name pn ON pn.id = cp.property_name_id"
+        ).fetchall()
+        names = db.execute("SELECT COUNT(*) FROM property_name").fetchone()[0]
+
+    assert len(edges) == len(rows)
+    assert len(frames["get_property_nodes"]) == names
+    exported = {
+        (start, end): value for start, end, value in zip(
+            edges["start_id"], edges["end_id"], edges["value"], strict=True)
+    }
+    assert exported == {(str(pid), name): value for pid, name, value in rows}
+
+    raw = edges[edges["scale"] == "raw"]
+    assert not raw.empty
+    # The raw rows are the plain names, with no scale suffix on them.
+    assert set(raw["property_name"]) == set(raw["base_property"])
+
+
+def test_measurements_are_annotated_with_their_scale(built_mmpdb):
+    """``base_property`` and ``scale`` reach the frame through the export."""
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    edges = frames["get_compound_property_edges"]
+
+    assert {"base_property", "scale", "value"} <= set(edges.columns)
+    assert set(edges["scale"]) == {"raw", "log", "z"}
+    assert set(edges["base_property"]) <= {"1_logD_none_none", "2_SOL_none_none"}
+    # Every measurement has a value; the column is NOT NULL in mmpdb's schema.
+    assert edges["value"].notna().all()

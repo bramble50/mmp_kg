@@ -5,6 +5,56 @@ Changelog
 Unreleased
 ==========
 
+Compound property values: the measurements themselves
+-----------------------------------------------------
+
+- New node ``Property``, one per mmpdb ``property_name`` row, and new
+  relationship ``(:Compound)-[:HAS_PROPERTY]->(:Property)``, one per
+  ``compound_property`` row, carrying ``value``, ``base_property``, ``scale``,
+  ``documents`` and ``document_key``. In the database built from CHEMBL3301361
+  that is 39 nodes and 19,284 relationships, over all 4,190 compounds.
+- ``compound_property`` and ``property_name`` were in the database and nothing
+  read them. The graph held ``MMP_RULE_ENVIRONMENT``'s aggregate statistics --
+  ``avg``, ``median``, ``count``, ``p_value`` over a rule's pairs -- but not the
+  per-compound values those were computed from.
+- Two of the 39 properties carry no measurement: ``3301374_pKa_B3_none_none``
+  and its ``__z`` variant. The properties file holds that column for exactly two
+  compounds and neither survives into mmpdb's ``compound`` table, so
+  ``mmpdb index`` recorded the name and no values. Both are exported as nodes
+  with no relationship rather than filtered out, so the graph does not quietly
+  disagree with the database about how many properties the build defined.
+- **A key per property on the ``Compound`` node was rejected.** Up to 39 sparse
+  keys per node (the modes are 2 and 5, the maximum 26), no useful index, and --
+  decisively -- ``node_query`` emits ``SET n.<p> = row.<p>``, so a second
+  document measuring the same compound and property would replace the first
+  document's number with nothing to say it ever held another. Two ChEMBL
+  documents measuring one compound can calibrate their assays differently and
+  report very different values.
+- The relationship is keyed on ``document_key``, as the rule statistics are,
+  because the value is a function of the build: it is the mean of that
+  compound's measurements across the build's documents
+  (``write_properties_file``, ``aggfunc="mean"``), and on the ``log`` and ``z``
+  scales it is transformed and standardised over every compound in the build. A
+  second build does not correct the first value, it produces a different one.
+  Which relationships take the key is now declared in
+  ``provenance.DOCUMENT_KEYED_QUERIES`` rather than inferred from a ``rule_key``
+  column, which a measurement does not have.
+- ``documents`` on the same relationship stays the *compound's* -- the documents
+  it was measured in, which can be a subset of the build's set. The two answer
+  different questions and both are kept.
+- ``base_property`` and ``scale`` are carried on the measurement and on the
+  ``Property`` node, split from the written name by
+  ``property_scaling.annotate_property_scale`` during the export, so a query can
+  ask for one scale without matching suffixes in Cypher. The raw value is
+  present and unchanged: verified against ``compound_property`` for all 19,284
+  rows after a load.
+- One composite index, ``HAS_PROPERTY(base_property, scale, value)``, and the
+  ``Property.name`` uniqueness constraint. Measured on this build: selecting
+  compounds by a property's value took 47,947 dbHits as a relationship type scan
+  and 864 as an index seek; the index built in 0.2 s. The compound-anchored and
+  property-anchored lookups are served by the node constraints already (111 and
+  9,382 dbHits) and are unaffected.
+
 A load reports what the server wrote
 ------------------------------------
 
