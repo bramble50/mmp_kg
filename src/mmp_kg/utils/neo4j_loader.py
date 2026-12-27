@@ -105,10 +105,19 @@ def _accumulate(prop: str) -> str:
 
     Only the ids not already recorded are appended, so re-running a document is
     still idempotent, and the ids already there keep their position.
+
+    ``row.<prop>`` is coalesced because a missing cell is an absence, not an
+    instruction. Without it a null cell made the whole expression null --
+    ``[d IN null WHERE ...]`` is null and ``[] + null`` is null -- so the
+    ``SET`` removed the list the relationship already held. Verified against a
+    live server: a relationship holding ``['A']`` came back with no documents
+    at all after one row with a null cell. That is reachable whenever an
+    attributed frame is concatenated with an unattributed one, and it applies
+    to every accumulating property on every relationship type.
     """
     return (
         f"    SET r.{prop} = coalesce(r.{prop}, []) + "
-        f"[d IN row.{prop} WHERE NOT d IN coalesce(r.{prop}, [])]"
+        f"[d IN coalesce(row.{prop}, []) WHERE NOT d IN coalesce(r.{prop}, [])]"
     )
 
 

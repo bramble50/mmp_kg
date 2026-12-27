@@ -689,3 +689,35 @@ def test_a_missing_parent_is_not_a_root(driver):
     assert roots == {root}              # only the empty parent is a root
     assert stranded == {orphan}         # and the other one is reported as a gap
     assert mid not in no_edge and leaf not in no_edge
+
+
+def test_a_missing_documents_cell_does_not_clear_stored_provenance(driver):
+    """``[d IN null WHERE ...]`` is null and ``[] + null`` is null, so the
+    accumulation ``SET`` removed the list the relationship already held.
+
+    Reachable whenever an attributed frame is concatenated with an unattributed
+    one -- ``load_frames`` has a branch for exports without provenance -- and it
+    applies to every accumulating property on every relationship type.
+    """
+    drv, settings = driver
+    a, b = f"{PREFIX}acc1", f"{PREFIX}acc2"
+
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run(
+            "MERGE (x:Compound {public_id: $a}) MERGE (y:Compound {public_id: $b}) "
+            "MERGE (x)-[r:IS_MMP_OF]->(y) SET r.documents = ['A']",
+            a=a, b=b,
+        ).consume()
+
+    query = neo4j_loader.edge_query(
+        "IS_MMP_OF", "Compound", "Compound",
+        ["start_id", "end_id", "documents"], [],
+    )
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run(query, rows=[{"start_id": a, "end_id": b, "documents": None}]).consume()
+        documents = s.run(
+            "MATCH (x:Compound {public_id: $a})-[r:IS_MMP_OF]->() "
+            "RETURN r.documents AS d", a=a,
+        ).single()["d"]
+
+    assert documents == ["A"], "a missing cell cleared the stored documents"
