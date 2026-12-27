@@ -714,6 +714,25 @@ def test_the_constant_export_is_guarded_too(pair_mmpdb, settings):
         mmpdb_utils.export_graph_elements(path, settings, spec=spec)
 
 
+def test_the_scaffold_node_export_alone_is_guarded_too(pair_mmpdb, settings):
+    """A spec holding only the scaffold nodes is guarded as well.
+
+    The node query filters a NULL ``smiles`` out before anything can see it, so
+    a caller exporting just the scaffold list would otherwise get a list short
+    by exactly the unkeyable rows, with nothing said -- where the same database
+    exported as links raises. Both now raise.
+    """
+    path = pair_mmpdb(("A", "B"), [(1, 1, 2, 1), (2, 1, 2, 2)])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE constant_smiles SET smiles = NULL WHERE id = 2")
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                 if i["query"] == mmpdb_utils.CONSTANT_NODE_QUERY)
+    assert len(spec) == 1
+
+    with pytest.raises(mmpdb_utils.UnresolvableConstant, match="pair id 2"):
+        mmpdb_utils.export_graph_elements(path, settings, spec=spec)
+
+
 def test_the_scaffold_links_match_the_database(built_mmpdb):
     """Against a database mmpdb built for itself, checked against ``pair``."""
     frames = mmpdb_utils.export_graph_elements(built_mmpdb)

@@ -37,19 +37,33 @@ Scaffolds: the part of a matched pair that does not change
   ``IS_MMP_OF`` lookup -- but expanding a hub is quadratic in its degree: the
   benzene node alone yields 10,712 ordered compound pairs, and the whole-graph
   two-hop takes about 105 ms.
-- **It adds no adjacency, and the documentation says so.** On this build the
-  unordered compound pairs sharing a scaffold are exactly the ``IS_MMP_OF``
-  pairs -- 21,481 either way, and 0 share a scaffold without being a matched
-  pair -- which follows from a ``pair`` row being two compounds over one
-  constant. What it adds is the scaffold itself as a node: which scaffold two
-  compounds share, which compounds sit on one, and something to group, rank or
-  project on.
+- **Within one build it adds no adjacency, and the documentation says so --
+  with the limit of that claim.** On this build the unordered compound pairs
+  sharing a scaffold are exactly the ``IS_MMP_OF`` pairs -- 21,481 either way,
+  and 0 share a scaffold without being a matched pair -- because ``mmpdb index``
+  enumerates every pair inside a constant group. The equality does **not**
+  survive accumulation: ``Constant`` nodes merge across builds while pairs are
+  enumerated per build, so A--B on one scaffold in one document and C--D on the
+  same scaffold in another leave four compounds on the node, offering six
+  unordered two-hop combinations against two measured pairs. README, the docs
+  and a regression test now say so, and give the query for "observed as a
+  matched pair on this scaffold" -- an undirected ``MEASURED_PAIR`` with
+  ``m.constant`` equal to the scaffold's SMILES, ``IS_MMP_OF`` alone being able
+  to record a pair measured on a different scaffold. What the node adds is the
+  scaffold itself: which scaffold two compounds share, which compounds sit on
+  one, and something to group, rank or project on.
 - ``get_pairs_with_unresolvable_constants`` now also refuses a ``pair`` row whose
   constant resolves but whose ``smiles`` is NULL, which mmpdb's schema allows
   (``smiles VARCHAR(255)``, no NOT NULL). It would put a null in
   ``MEASURED_PAIR``'s merge key and ask for a node keyed on nothing, which
   Neo4j's uniqueness constraint does not constrain. The refusal now reports
-  which of the three cases each row is.
+  which of the three cases each row is, and names the offending ``constant_id``
+  as a plain integer.
+- The check also guards an export of the ``Constant`` nodes alone. The node
+  query filters a NULL ``smiles`` out before anything can see it, so a spec
+  holding only ``get_constant_nodes`` returned a scaffold list short by exactly
+  the unkeyable rows with nothing said, where the same database exported as
+  ``HAS_CONSTANT`` raised. Reproduced and covered by a regression test.
 - ``tests/conftest.py``'s ``constant_smiles`` fixture declared ``smiles NOT
   NULL``, which mmpdb does not; corrected, verified against a database built by
   mmpdb 3.1.6.

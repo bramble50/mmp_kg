@@ -54,6 +54,11 @@ MEASURED_PAIR_QUERY = "get_compound_measured_pair_edges"
 #: as the value's type, and nitpick mode then fails the build on the
 #: class it cannot find.
 CONSTANT_EDGE_QUERY = "get_compound_constant_edges"
+#: The scaffold nodes. Guarded by the same check, because the node query filters
+#: a NULL ``smiles`` out before it can be seen -- an export of the scaffold list
+#: alone would otherwise be short by exactly the unkeyable rows, with nothing
+#: said about them.
+CONSTANT_NODE_QUERY = "get_constant_nodes"
 
 # Graph elements exported from the mmpdb database, in load order.
 # ``query`` names a template in mmp_kg.connectors.mmpdb_sql.QUERIES.
@@ -65,7 +70,7 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     {"kind": "nodes", "label": "Environment", "query": "get_environment_nodes", "key": "smarts"},
     # The scaffold each matched pair holds constant. One node per
     # ``constant_smiles`` row some ``pair`` row uses.
-    {"kind": "nodes", "label": "Constant", "query": "get_constant_nodes", "key": "smiles"},
+    {"kind": "nodes", "label": "Constant", "query": CONSTANT_NODE_QUERY, "key": "smiles"},
     {"kind": "edges", "type": "IS_MMP_OF", "query": "get_compound_compound_edges",
      "start": "Compound", "end": "Compound"},
     # One per ``pair`` row, against IS_MMP_OF's one per unordered pair. Directed,
@@ -852,6 +857,10 @@ def require_resolvable_constants(mmpdb) -> None:
     first = gaps.iloc[0]
     unheld = int((gaps["resolves"] == 0).sum()) if "resolves" in gaps else len(gaps)
     blank = len(gaps) - unheld
+    # pandas reads the column as numpy int64 where no row is null, and repr of
+    # one is "np.int64(2)" -- not what a reader fixing the database wants.
+    named = first["constant_id"]
+    named = None if pd.isna(named) else int(named)
     raise UnresolvableConstant(
         f"{len(gaps)} pair row(s) name a constant this database cannot give a "
         f"SMILES for ({unheld} naming no constant_smiles row, {blank} naming "
@@ -860,7 +869,7 @@ def require_resolvable_constants(mmpdb) -> None:
         f"whose end node is keyed on the SMILES. First: pair id "
         f"{first['pair_id']} "
         f"({first['compound1']} -> {first['compound2']}) names constant_id "
-        f"{first['constant_id']!r}. Pair ids: "
+        f"{named!r}. Pair ids: "
         f"{', '.join(str(i) for i in gaps['pair_id'].head(20))}"
         f"{' ...' if len(gaps) > 20 else ''}. "
         f"IS_MMP_OF would still count these contexts, so the graph would claim "
@@ -902,7 +911,8 @@ def export_graph_elements(
     if PARENT_EDGE_QUERY in frames:
         report_environment_parent_gaps(mmpdb)
 
-    if MEASURED_PAIR_QUERY in frames or CONSTANT_EDGE_QUERY in frames:
+    if (MEASURED_PAIR_QUERY in frames or CONSTANT_EDGE_QUERY in frames
+            or CONSTANT_NODE_QUERY in frames):
         require_resolvable_constants(mmpdb)
 
     if documents is not None:

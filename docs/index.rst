@@ -264,11 +264,20 @@ expanding a hub is quadratic in its degree (the benzene node alone yields 10,712
 ordered compound pairs), so a query meaning "pairs on one series" should name
 the scaffold rather than expand every hub.
 
-It adds no *adjacency*: the compound pairs that share a scaffold are exactly the
-``IS_MMP_OF`` pairs, 21,481 either way with none sharing a scaffold without
-being a matched pair, which follows from a ``pair`` row being two compounds over
-one constant. What it adds is the scaffold itself — which scaffold two compounds
-share, which compounds sit on one, and a node to group, rank or project on.
+Within one build it adds no *adjacency*: the compound pairs that share a
+scaffold are exactly the ``IS_MMP_OF`` pairs, 21,481 either way with none
+sharing a scaffold without being a matched pair, because ``mmpdb index``
+enumerates every pair inside a constant group. **That equality does not survive
+accumulation.** ``Constant`` nodes merge across builds while pairs are
+enumerated per build, so A--B on scaffold K from one document and C--D on the
+same K from another leave four compounds on the node: six unordered two-hop
+combinations against two measured pairs. A query meaning "observed as a matched
+pair on this scaffold" must say so, with an undirected ``MEASURED_PAIR`` whose
+``constant`` equals the scaffold's SMILES — ``IS_MMP_OF`` alone may record a
+pair measured on a different scaffold.
+
+What the node adds is the scaffold itself — which scaffold two compounds share,
+which compounds sit on one, and a node to group, rank or project on.
 
 Document provenance
 -------------------

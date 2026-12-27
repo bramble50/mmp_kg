@@ -1997,7 +1997,7 @@ def test_compounds_are_linked_through_the_scaffolds_they_share(driver):
             r["other"] for r in s.run(
                 "MATCH (c:Compound {public_id: $id})-[:HAS_CONSTANT]->"
                 "(k:Constant)<-[:HAS_CONSTANT]-(o:Compound) "
-                "WHERE o <> c RETURN DISTINCT o.public_id AS other", 
+                "WHERE o <> c RETURN DISTINCT o.public_id AS other",
                 id=TEST_COMPOUNDS[0],
             )
         ]
@@ -2007,6 +2007,81 @@ def test_compounds_are_linked_through_the_scaffolds_they_share(driver):
         ).single()["n"]
     assert shared == [TEST_COMPOUNDS[1]]
     assert constants == 2
+
+
+def test_a_shared_scaffold_does_not_imply_a_recorded_pair_across_builds(driver):
+    """Two hops over one scaffold are *not* the recorded pairs, once the graph
+    accumulates.
+
+    Within a single build they coincide, because ``mmpdb index`` enumerates
+    every pair inside a constant group. Across builds it breaks: A-B recorded on
+    scaffold K in one build and C-D on the same K in another leave the shared
+    node holding four compounds, so the two-hop offers all six unordered
+    combinations while only two pairs were ever measured. A reader who needs an
+    observed pair on this scaffold has to say so -- an undirected
+    ``MEASURED_PAIR`` carrying ``constant = k.smiles``, because ``IS_MMP_OF``
+    alone could have been recorded on a different scaffold entirely.
+    """
+    drv, settings = driver
+    marker = f"{PREFIX}{uuid.uuid4().hex}"
+    constant = f"{marker}[*:1]shared"
+    builds = (
+        (f"{marker}a", f"{marker}b", DOC_A),
+        (f"{marker}c", f"{marker}d", DOC_B),
+    )
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC if i["query"] in (
+        "get_compound_nodes", "get_constant_nodes",
+        mmpdb_utils.CONSTANT_EDGE_QUERY, "get_compound_compound_edges",
+        "get_compound_measured_pair_edges",
+    ))
+    for first, second, document in builds:
+        nodes = pd.DataFrame([
+            {"public_id": c, "smiles": "CCO", "input_smiles": "CCO",
+             "num_heavies": 3} for c in (first, second)
+        ])
+        neo4j_loader.load_frames({
+            "get_compound_nodes": nodes,
+            "get_constant_nodes": pd.DataFrame([{"smiles": constant}]),
+            mmpdb_utils.CONSTANT_EDGE_QUERY: pd.DataFrame([
+                {"start_id": c, "end_id": constant, "documents": [document]}
+                for c in (first, second)
+            ]),
+            "get_compound_compound_edges": pd.DataFrame(
+                [{"start_id": first, "end_id": second, "documents": [document]}]),
+            "get_compound_measured_pair_edges": pd.DataFrame([{
+                "start_id": first, "end_id": second,
+                "rule_environment_key": f"{marker}|[#0]|0",
+                "constant": constant, "rule_smiles": f"{marker}>>{marker}",
+                "environment_smarts": "[#0]",
+                "environment_pseudosmiles": "[*:1]", "radius": 0,
+                "documents": [document],
+            }]),
+        }, settings, driver=drv, spec=spec)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        two_hop = s.run(
+            "MATCH (c:Compound)-[:HAS_CONSTANT]->(k:Constant {smiles: $k})"
+            "<-[:HAS_CONSTANT]-(o:Compound) WHERE c.public_id < o.public_id "
+            "RETURN count(*) AS n", k=constant,
+        ).single()["n"]
+        recorded = s.run(
+            "MATCH (c:Compound)-[:IS_MMP_OF]-(o:Compound) "
+            "WHERE c.public_id STARTS WITH $m AND c.public_id < o.public_id "
+            "RETURN count(*) AS n", m=marker,
+        ).single()["n"]
+        on_this_scaffold = sorted(
+            (r["a"], r["b"]) for r in s.run(
+                "MATCH (a:Compound)-[m:MEASURED_PAIR]-(b:Compound) "
+                "WHERE m.constant = $k AND a.public_id < b.public_id "
+                "RETURN DISTINCT a.public_id AS a, b.public_id AS b", k=constant,
+            )
+        )
+
+    assert two_hop == 6
+    assert recorded == 2
+    assert on_this_scaffold == [
+        (f"{marker}a", f"{marker}b"), (f"{marker}c", f"{marker}d"),
+    ]
 
 
 def test_a_shared_scaffold_is_one_node_however_many_compounds_hold_it(driver):

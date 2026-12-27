@@ -708,12 +708,36 @@ Nineteen hubs out of 7,021. Whether that matters depends on the query:
 What it does not add
 --------------------
 
-**Adjacency.** Verified on this build: the unordered compound pairs that share a
-scaffold are *exactly* the ``IS_MMP_OF`` pairs -- 21,481 either way, and the
-count of pairs that share a scaffold without being matched pairs is **0**. That
-follows from how mmpdb indexes: a ``pair`` row *is* two compounds over one
-constant, so there is no way to share a constant and not be a pair. The
-equality is a useful cross-check between the two exports.
+**Adjacency**, *within one build*. Verified on this build: the unordered
+compound pairs that share a scaffold are exactly the ``IS_MMP_OF`` pairs --
+21,481 either way, and the count of pairs that share a scaffold without being
+matched pairs is **0**. That follows from how mmpdb indexes one build: it
+enumerates every pair inside a constant group, so within the build there is no
+way to share a constant and not be a pair.
+
+**The equality does not survive accumulation, and must not be relied on.**
+``Constant`` nodes are keyed on the SMILES and merge across builds, while the
+pairs are enumerated per build. Load A--B on scaffold K from one document and
+C--D on the same K from another, and the shared node holds four compounds: the
+two-hop offers all six unordered combinations where only two pairs were ever
+measured. Covered by
+``test_a_shared_scaffold_does_not_imply_a_recorded_pair_across_builds``, which
+asserts exactly that 6 against 2.
+
+So a query that means "compounds observed as a matched pair on *this* scaffold"
+has to say so, with an undirected ``MEASURED_PAIR`` carrying the scaffold as its
+constant -- ``IS_MMP_OF`` alone is not enough either, since the pair it records
+may have been measured on a different scaffold:
+
+.. code-block:: cypher
+
+    MATCH (k:Constant {smiles: $scaffold})
+    MATCH (a:Compound)-[m:MEASURED_PAIR]-(b:Compound)
+    WHERE m.constant = k.smiles AND a.public_id < b.public_id
+    RETURN DISTINCT a.public_id, b.public_id
+
+Read as a cross-check between the two exports, the equality holds for a
+single-build graph and is a statement about that build, not about the schema.
 
 What the scaffold node adds is the scaffold *itself*, which no relationship
 between two compounds can express: which scaffold two compounds share, which
