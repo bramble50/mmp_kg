@@ -757,15 +757,20 @@ built separately so each carries its own ``document_key``. This build holds
 19,284 ``compound_property`` rows and 19,284 distinct keys, so the guard is
 silent on a normal run.
 
-**A frame that cannot say which property it carries.** ``PROPERTY_DELTA`` is
-one relationship per (compound pair, property, document set), and the spec entry
-declares ``property_name`` and ``document_key`` as its merge keys.
-``load_frames`` requires both to be present and non-null before the first write
-(``MissingMergeKey`` in ``mmp_kg.utils.neo4j_loader``); it used to narrow the
-merge pattern to whatever columns the frame happened to hold, which for a frame
-without ``property_name`` merged every property of a pair into one relationship
-and still reported a complete load, each input row having matched its
-endpoints.
+**A frame or a spec that cannot say which property a delta carries.**
+``PROPERTY_DELTA`` is one relationship per (compound pair, property, document
+set), so ``property_name`` and ``document_key`` are required of every frame
+written as one -- present and non-null, checked before the first write
+(``MissingMergeKey`` in ``mmp_kg.utils.neo4j_loader``). The keys are resolved
+from the **relationship type** (``TYPE_MERGE_KEYS``) as well as from the spec
+entry, because either could narrow the identity: a frame without
+``property_name``, or a caller's spec that writes ``PROPERTY_DELTA`` without
+declaring ``merge_keys``, both fell back to a pattern keyed on ``document_key``
+and the endpoints alone, merging a pair's properties into one relationship and
+reporting a complete load, each input row having matched its endpoints. The
+type is what the graph sees, so a spec cannot route around it. The default
+``MERGE_KEY_PROPERTIES`` stays filtered by the frame's columns, being a list
+for every relationship type at once.
 
 Deltas and the rule statistics
 ------------------------------

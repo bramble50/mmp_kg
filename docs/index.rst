@@ -240,10 +240,12 @@ A delta is computed from one value of each compound, so the export refuses an
 ambiguous source before it writes: ``require_unique_measurements`` rejects a
 database holding two ``compound_property`` rows for one (compound, property),
 which would otherwise export two contradictory deltas for the same merge key
-and keep whichever landed last. ``load_frames`` likewise requires the merge keys
-a spec entry declares -- ``property_name`` and ``document_key`` here -- to be
+and keep whichever landed last. ``load_frames`` likewise requires the merge keys a
+delta cannot be written without -- ``property_name`` and ``document_key``,
+resolved from the relationship type as well as from the spec entry -- to be
 present and non-null before the first write, rather than narrowing the merge
-pattern to the columns the frame happens to hold. The README gives both cases.
+pattern to the columns the frame happens to hold or to what a caller's spec
+declared. The README gives both cases.
 
 One index is created, on ``PROPERTY_DELTA(base_property, scale, delta)``: an
 unanchored lookup by property and threshold takes 143,175 dbHits unindexed

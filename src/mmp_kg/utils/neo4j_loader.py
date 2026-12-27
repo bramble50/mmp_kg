@@ -52,11 +52,11 @@ _KEY_PROPERTY = {
 #: from the frame's own columns, so a frame carrying no document provenance is
 #: keyed exactly as it was before provenance existed.
 #:
-#: This is the default. An entry of ``NODE_EDGE_SPEC`` may give ``merge_keys``
-#: of its own where its identity is not covered here, as ``PROPERTY_DELTA``
-#: does: it is one relationship per (pair, property), and ``property_name`` is
-#: not a key for any other relationship -- ``MMP_RULE_ENVIRONMENT`` carries it
-#: too, but keyed on ``rule_key``, which already encodes it.
+#: This is the default, and it is filtered by the frame's columns because it
+#: lists the keys of every relationship type at once. Keys a type cannot do
+#: without belong in ``TYPE_MERGE_KEYS``, which is required rather than
+#: filtered; an entry of ``NODE_EDGE_SPEC`` may also give ``merge_keys`` of its
+#: own, and the two are combined.
 MERGE_KEY_PROPERTIES = (
     "rule_key",
     # MEASURED_PAIR's identity. The constant is part of it, not decoration: in
@@ -71,6 +71,23 @@ MERGE_KEY_PROPERTIES = (
     "constant",
     provenance.DOCUMENT_KEY,
 )
+
+#: Merge keys a relationship type cannot be written without, whatever spec
+#: names it. ``PROPERTY_DELTA`` is one relationship per (compound pair,
+#: property, document set): ``property_name`` is part of its identity and is in
+#: no other type's key -- ``MMP_RULE_ENVIRONMENT`` carries the column too, but
+#: keyed on ``rule_key``, which already encodes it.
+#:
+#: Keyed on the *type* rather than left to the spec entry, for the reason the
+#: document fallback is. ``load_frames(spec=...)`` takes a caller's own spec,
+#: and one writing ``PROPERTY_DELTA`` without ``merge_keys`` fell back to the
+#: filtered default, which for a delta frame is ``document_key`` alone: two
+#: properties of one pair merged into a single relationship, the second
+#: ``SET`` replacing the first, and both inputs counted as written. The type is
+#: what the graph sees, so a spec cannot route around it.
+TYPE_MERGE_KEYS: dict[str, tuple[str, ...]] = {
+    "PROPERTY_DELTA": ("property_name", provenance.DOCUMENT_KEY),
+}
 
 #: Relationship properties that accumulate rather than being replaced. A
 #: compound, fragment or environment is routinely shared between documents, so
@@ -343,9 +360,9 @@ class ConflictingPairProperties(RuntimeError):
 
 
 class MissingMergeKey(RuntimeError):
-    """A spec entry declares a merge key its frame does not carry.
+    """A frame cannot supply a merge key its relationship type requires.
 
-    ``merge_keys`` on a spec entry is a statement about identity, not a
+    A merge key is a statement about identity, not a
     suggestion: ``PROPERTY_DELTA`` is one relationship per (pair, property,
     document set), so a frame without ``property_name`` has no identity to
     merge on. The keys used to be filtered by what the frame happened to hold,
@@ -358,9 +375,11 @@ class MissingMergeKey(RuntimeError):
     check is: each batch is its own auto-commit transaction, so a refusal part
     way through would leave the graph half migrated.
 
-    Only *declared* keys are required. The default ``MERGE_KEY_PROPERTIES`` is
-    a list for every relationship type at once, and a frame carrying none of
-    them -- ``IS_FRAGMENT_OF``, say -- is keyed on its endpoints by design.
+    Which keys a type requires is :data:`TYPE_MERGE_KEYS`, combined with the
+    spec entry's own ``merge_keys``. The default ``MERGE_KEY_PROPERTIES`` is a
+    list for every relationship type at once, so it stays filtered by the
+    frame: a frame carrying none of them -- ``IS_FRAGMENT_OF``, say -- is keyed
+    on its endpoints by design.
     """
 
 
@@ -946,16 +965,32 @@ def _with_document_fallback(item: dict, frame: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(**{provenance.DOCUMENT_KEY: provenance.UNATTRIBUTED})
 
 
-def _require_declared_merge_keys(item: dict, frame: pd.DataFrame) -> None:
-    """Refuse a frame that cannot supply a merge key its spec entry declares.
+def _required_merge_keys(item: dict) -> tuple[str, ...]:
+    """The merge keys this edge must be written on, in pattern order.
+
+    The relationship type's own keys and the spec entry's declared ones, with
+    the type's taken whether or not the entry declares anything: an aliased
+    spec, or one that simply leaves ``merge_keys`` out, must not be able to
+    write a ``PROPERTY_DELTA`` on a narrower identity than the graph holds.
+    Empty for a type with no required keys, which is then keyed on the filtered
+    default as before.
+    """
+    return tuple(dict.fromkeys((
+        *TYPE_MERGE_KEYS.get(item["type"], ()),
+        *(item.get("merge_keys") or ()),
+    )))
+
+
+def _require_merge_keys(item: dict, frame: pd.DataFrame) -> None:
+    """Refuse a frame that cannot supply a merge key this edge requires.
 
     Presence *and* content: a column of nulls keys every row on ``null``, which
     merges them together as surely as a missing column narrows the pattern.
     Raises :class:`MissingMergeKey`, which says what the narrowed pattern would
     have done.
     """
-    declared = item.get("merge_keys")
-    if declared is None:
+    declared = _required_merge_keys(item)
+    if not declared:
         return
     absent = [key for key in declared if key not in frame.columns]
     null = [
@@ -1031,7 +1066,7 @@ def load_frames(
             if frame is None or frame.empty or item["kind"] != "edges":
                 continue
             frame = _with_document_fallback(item, frame)
-            _require_declared_merge_keys(item, frame)
+            _require_merge_keys(item, frame)
             prepared[item["query"]] = frame
 
         create_constraints(driver, settings)
@@ -1060,18 +1095,20 @@ def load_frames(
             else:
                 # The UNATTRIBUTED fallback was applied above, before any write.
                 #
-                # A spec entry may name its own keys. PROPERTY_DELTA does,
-                # because ``property_name`` is part of its identity and is not
-                # in the default list: without it every property's delta for one
-                # pair merges into a single relationship, and the loader's count
-                # -- of input rows whose endpoints matched, not of
-                # relationships written -- would report that as a complete load.
-                # Declared keys are all present, _require_declared_merge_keys
-                # having refused the load otherwise; the default list is still
-                # filtered by the frame, being a list for every type at once.
-                declared = item.get("merge_keys")
+                # The keys the type requires, plus any the spec entry
+                # declares -- the same list the preflight checked, so they are
+                # all present and non-null here. Taken by type as well as by
+                # entry because a spec that omits merge_keys must not fall back
+                # to the filtered default, which for a delta frame is
+                # document_key alone: every property of one pair would merge
+                # into a single relationship, and the loader's count -- of
+                # input rows whose endpoints matched, not of relationships
+                # written -- would report that as a complete load. The default
+                # list is still filtered by the frame, being a list for every
+                # relationship type at once.
+                declared = _required_merge_keys(item)
                 merge_keys = (
-                    list(declared) if declared is not None
+                    list(declared) if declared
                     else [k for k in MERGE_KEY_PROPERTIES if k in properties]
                 )
                 query = edge_query(

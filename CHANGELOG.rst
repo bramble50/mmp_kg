@@ -586,15 +586,23 @@ Property deltas: what the transformation did to the measurement
   nobody. It runs for the delta export as well as the measurement export,
   including a spec holding the deltas alone. This build: 19,284 rows, 19,284
   distinct keys.
-- **The merge keys a spec entry declares are now required**, present and
+- **A relationship's required merge keys are now required**, present and
   non-null, before the first write (``MissingMergeKey``). They used to be
   filtered by the frame's own columns, which silently narrowed the pattern: a
   delta frame with no ``property_name`` merged on ``document_key`` and the
   endpoints alone, collapsing a pair's properties into one relationship, and
   reported a complete load because every input row matched its endpoints
   (verified: 2 input rows reported written, 1 relationship in the graph holding
-  the later value). The default ``MERGE_KEY_PROPERTIES`` is still filtered,
-  being a list for every relationship type at once.
+  the later value).
+- Which keys those are is resolved from the **relationship type**
+  (``TYPE_MERGE_KEYS``) as well as from the spec entry's ``merge_keys``. A
+  caller's spec writing ``PROPERTY_DELTA`` without declaring any fell back to
+  the filtered default -- ``document_key`` alone for a delta frame -- so a
+  complete two-property frame lost one of them (verified: 2 reported written,
+  the second property's delta the only one held). The type is what the graph
+  sees, so a spec cannot route around it. The default
+  ``MERGE_KEY_PROPERTIES`` stays filtered by the frame's columns, being a list
+  for every relationship type at once.
 - The statistic-versus-delta headline counts **statistics, not categories**. One
   statistic differing in both ``count`` and ``avg`` was added twice, reporting
   "2 of 1 rule statistics do not agree"; the count is now the union of the two

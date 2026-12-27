@@ -2116,6 +2116,42 @@ def test_an_aliased_unattributed_delta_cannot_overwrite_either_build(driver):
     ]
 
 
+def test_a_spec_that_omits_merge_keys_still_gets_the_full_delta_identity(driver):
+    """A caller's spec cannot write a ``PROPERTY_DELTA`` on a narrower key.
+
+    Distinct from the missing-column case: the frame here is complete, two
+    properties for the same pair, and only the spec entry's optional
+    ``merge_keys`` is left out. The keys then fell back to the filtered default,
+    which for a delta frame is ``document_key`` alone, so the second property
+    replaced the first -- both counted as written, their endpoints having
+    matched. The required keys are resolved from the relationship type, which is
+    what the graph sees, so both properties survive.
+    """
+    drv, settings = driver
+    frames = _delta_frames(
+        [DOC_A], [(DELTA_PROPERTY, -1.0), (DELTA_PROPERTY_Z, -0.8)]
+    )
+    compound_nodes = next(
+        item for item in mmpdb_utils.NODE_EDGE_SPEC
+        if item["kind"] == "nodes" and item["label"] == "Compound"
+    )
+    spec = (
+        compound_nodes,                                # so the endpoints exist
+        {"kind": "edges", "type": "PROPERTY_DELTA", "query": "custom_deltas",
+         "start": "Compound", "end": "Compound"},      # no merge_keys at all
+    )
+    written = neo4j_loader.load_frames(
+        {"get_compound_nodes": frames["get_compound_nodes"],
+         "custom_deltas": frames[mmpdb_utils.PAIR_DELTA_QUERY]},
+        settings, driver=drv, spec=spec)
+
+    assert written["custom_deltas"] == 2
+    assert _delta_rows(drv, settings) == [
+        (DOC_A, DELTA_PROPERTY, -1.0),
+        (DOC_A, DELTA_PROPERTY_Z, -0.8),
+    ]
+
+
 def test_a_delta_frame_without_its_property_name_is_refused(driver):
     """A declared merge key is required, not filtered out when it is absent.
 
