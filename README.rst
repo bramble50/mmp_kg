@@ -192,34 +192,75 @@ Which way the arrow points
 A root has no outgoing ``HAS_PARENT_ENVIRONMENT``, and the hierarchy is a
 forest: one parent per environment, no cycles.
 
+**Test for a root on ``parent_smarts``, not on the absence of an edge.** The
+two are not the same thing. An environment also has no outgoing relationship
+when the parent mmpdb named is not in the graph — a fingerprint no rule
+environment uses, which `the gap`_ covers — and every environment in a graph
+loaded before this relationship existed has none either. Counting "no outgoing
+edge" as "root" would report those as radius-0 contexts, which they are not.
+
 .. code-block:: cypher
 
-    // The roots: the most general environments, with no parent to point at.
-    // These are the radius-0 contexts, one per number of attachment points.
+    // The roots: the most general environments, whose parent is the empty
+    // string. These are the radius-0 contexts, one per number of attachment
+    // points.
     MATCH (e:Environment)
-    WHERE NOT (e)-[:HAS_PARENT_ENVIRONMENT]->()
+    WHERE e.parent_smarts = ''
     RETURN count(e) AS roots
+
+    // Not roots, but with no parent edge: a parent mmpdb named that the graph
+    // does not hold, or an Environment loaded before the hierarchy existed.
+    // This should be 0; if it is not, the hierarchy is incomplete, not deeper.
+    MATCH (e:Environment)
+    WHERE e.parent_smarts <> '' AND NOT (e)-[:HAS_PARENT_ENVIRONMENT]->()
+    RETURN count(e) AS without_a_parent_edge
+
+    // Environments that cannot answer either way, having no parent_smarts at
+    // all. Nothing this pipeline writes is in this state.
+    MATCH (e:Environment) WHERE e.parent_smarts IS NULL RETURN count(e) AS unknown
 
 In a graph built from CHEMBL3301361 that is 3 roots out of 15,198
 environments — the radius-0 contexts for one, two and three attachment points
-— and so 15,195 relationships. The depth distribution is
+— with ``without_a_parent_edge`` and ``unknown`` both 0, and so 15,195
+relationships. The depth distribution is
 ``{0: 3, 1: 830, 2: 2035, 3: 3200, 4: 4342, 5: 4788}``: a forest of maximum
 depth 5, every chain terminating at a root.
 
 .. code-block:: cypher
 
     // The shape of the hierarchy: how far each environment is from its root.
+    // depth_to_root = -1 means the chain does not reach a root, which is a
+    // missing parent rather than a depth of zero. Only parent_smarts = ''
+    // makes an environment a root.
     MATCH (e:Environment)
     OPTIONAL MATCH path = (e)-[:HAS_PARENT_ENVIRONMENT*]->(root:Environment)
-    WHERE NOT (root)-[:HAS_PARENT_ENVIRONMENT]->()
+    WHERE root.parent_smarts = ''
     WITH e, count(path) AS routes_to_a_root, max(length(path)) AS depth
-    RETURN coalesce(depth, 0) AS depth_to_root,
-           count(e)           AS environments,
+    RETURN coalesce(depth,
+                    CASE WHEN e.parent_smarts = '' THEN 0 ELSE -1 END)
+                                 AS depth_to_root,
+           count(e)              AS environments,
            max(routes_to_a_root) AS most_routes_to_a_root
     ORDER BY depth_to_root
 
 ``most_routes_to_a_root`` is 1 for every depth but 0: one parent, one route,
-no cycles.
+no cycles. And the relationship count is the environments that have a parent
+in the graph, which is every environment less the roots less any gap:
+
+.. code-block:: cypher
+
+    // Counted in one pass over the environments, so that a zero stays a zero:
+    // a separate MATCH that finds nothing returns no row at all, not a count
+    // of 0, and the check would then silently return nothing.
+    MATCH (e:Environment)
+    WITH count(e) AS environments,
+         count(CASE WHEN e.parent_smarts = '' THEN 1 END) AS roots,
+         count(CASE WHEN e.parent_smarts <> ''
+                     AND NOT (e)-[:HAS_PARENT_ENVIRONMENT]->() THEN 1 END) AS missing
+    RETURN environments, roots, missing,
+           count { ()-[:HAS_PARENT_ENVIRONMENT]->() } AS parent_edges,
+           count { ()-[:HAS_PARENT_ENVIRONMENT]->() }
+             = environments - roots - missing AS matches
 
 Radius back-off
 ---------------
@@ -233,38 +274,56 @@ environment and watch the statistic's support rise as the context generalises.
 A statistic is a ``MMP_RULE_ENVIRONMENT`` relationship between two fragments
 carrying ``environment_smarts``, so backing off means walking outwards from
 that environment and picking up the same rule's statistic in each enclosing
-context. ``*0..`` starts at the environment itself, so the first row is the
-statistic you asked for.
+context. ``*0..`` starts at the environment itself.
+
+Three things have to be pinned down, or the query answers a different question
+from the one asked. The graph accumulates builds, so **a document must be
+named** on both the starting statistic and the backed-off ones: with two
+documents loaded that cover the same transformation, every step returns one row
+per document and the first row is whichever the planner happened to emit.
+**Step zero must be pinned to the starting relationship itself**, because an
+environment used at several radii matches its own ``environment_smarts`` at
+every one of them: in CHEMBL3301361 the hydroxyl environment
+``[#0;X1;H0;+0;!R:1]-[O;X2;H1;+0;!R]`` serves radii 1 to 5 for a single
+transformation, so without ``backed_off = start`` step zero returns five rows
+in arbitrary radius order. And **ties at later steps need an explicit order**,
+for the same reason: one enclosing environment can carry statistics at several
+radii. Ordering by descending radius puts the most specific first.
 
 .. code-block:: cypher
 
-    // Radius back-off: one transformation and property, from its least
-    // supported radius-5 context outwards. ``pairs`` is the number of matched
-    // pairs the statistic was computed from.
+    // Radius back-off: one transformation, property and document, from its
+    // least supported radius-5 context outwards. ``pairs`` is the number of
+    // matched pairs the statistic was computed from.
     MATCH (from:Fragment {smiles: $from})
           -[start:MMP_RULE_ENVIRONMENT]->(to:Fragment {smiles: $to})
     WHERE start.base_property = $property
-      AND start.scale  = 'raw'
-      AND start.radius = 5
+      AND start.scale         = 'raw'
+      AND start.document_key  = $document_key
+      AND start.radius        = 5
     WITH from, to, start
-    ORDER BY start.count
+    ORDER BY start.count, start.rule_key   // rule_key breaks a tie on count
     LIMIT 1
     MATCH path = (:Environment {smarts: start.environment_smarts})
                  -[:HAS_PARENT_ENVIRONMENT*0..]->(general:Environment)
     MATCH (from)-[backed_off:MMP_RULE_ENVIRONMENT]->(to)
     WHERE backed_off.environment_smarts = general.smarts
-      AND backed_off.property_name     = start.property_name
+      AND backed_off.property_name      = start.property_name
+      AND backed_off.document_key       = start.document_key
+      // At step zero, the starting statistic itself and not merely something
+      // in the same environment at another radius.
+      AND (length(path) > 0 OR backed_off = start)
     RETURN length(path)                 AS steps_out,
            backed_off.radius            AS radius,
            backed_off.count             AS pairs,
            round(backed_off.avg, 3)     AS mean_logd_change,
            round(backed_off.p_value, 4) AS p_value
-    ORDER BY steps_out
+    ORDER BY steps_out, backed_off.radius DESC
 
 Run against a graph built from CHEMBL3301361, with ``$from`` =
-``[*:1]Nc1ncc(F)c([*:2])n1``, ``$to`` = ``[*:1]Nc1nccc([*:2])n1`` and
-``$property`` = ``3301363_LogD7.4_none_none`` (defluorination on a
-pyrimidine):
+``[*:1]Nc1ncc(F)c([*:2])n1``, ``$to`` = ``[*:1]Nc1nccc([*:2])n1``,
+``$property`` = ``3301363_LogD7.4_none_none`` and ``$document_key`` =
+``CHEMBL3301361`` (defluorination on a pyrimidine):
 
 .. code-block:: text
 
@@ -281,7 +340,27 @@ at all; three steps out the same effect rests on eleven pairs at *p* < 0.001.
 The estimate barely moves, so here the specific context adds nothing the
 general one does not already say — which is what makes the general one a usable
 fall-back, and what a model has to improve on. Note that ``steps_out`` and
-``radius`` move together in this example but need not: see below.
+``radius`` move together in this example but need not: see below. On the
+hydroxyl example above they do not, the query giving ``steps_out`` 0 at radius 5
+and ``steps_out`` 1 at radius 0, because that environment's parent is already a
+root.
+
+.. _the gap:
+
+A parent the graph does not hold
+--------------------------------
+
+``get_environment_nodes`` keeps only the fingerprints some ``rule_environment``
+uses, and nothing in mmpdb's schema says a parent must be among them. Where one
+is not, no relationship can be written: ``edge_query()`` would drop the row
+without an error. The export therefore filters those rows itself and
+``report_environment_parent_gaps()`` logs how many it filtered, so the gap is
+counted on every export rather than assumed to be zero. On a build from
+CHEMBL3301361 it is zero, and the log says so.
+
+Such an environment keeps its ``parent_smarts`` and has no outgoing
+relationship, which is why the root test above is on ``parent_smarts`` rather
+than on the absence of an edge.
 
 Two things the hierarchy deliberately does *not* say
 ----------------------------------------------------

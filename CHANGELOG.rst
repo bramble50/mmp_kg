@@ -19,7 +19,11 @@ The environment hierarchy
   The direction is documented in ``README.rst`` with the Cypher for walking it
   both ways, and with a worked radius back-off -- the fall-back from a specific
   environment to a more general one that ``mmpdb predict`` performs, and the
-  baseline a model trained on this graph has to beat.
+  baseline a model trained on this graph has to beat. That query names a
+  ``document_key`` on both the starting statistic and the backed-off ones, so
+  that an accumulated graph does not mix two builds' statistics, and pins step
+  zero to the starting relationship itself, because an environment used at
+  several radii matches its own ``environment_smarts`` at every one of them.
 - ``parent_smarts`` stays on the node. The relationship is additional, not a
   replacement.
 - New ``get_environment_parent_edges`` query, which exports an edge only where
@@ -36,6 +40,25 @@ The environment hierarchy
   used by a rule environment, so the gap is counted on every export rather than
   assumed to be zero. A build from one ChEMBL document has produced none so
   far.
+- Both hierarchy queries filter the used fingerprints once, in a shared
+  ``WITH`` clause, rather than testing membership inside the join. SQLite
+  re-checks such a test for every candidate parent of every child, which is
+  quadratic: on the 15,198-environment database built from CHEMBL3301361 the
+  edge export took 7.2 s against 0.1 s for the present form, for identical
+  rows, and the gap query 3.2 s against 0.06 s. The gap query is also DISTINCT
+  on the pair, so a SMARTS mmpdb records twice counts as one missing edge
+  rather than two.
+- ``_required_tables()`` subtracts the names a query binds in its own ``WITH``
+  clause. It derives the validation list by scraping ``FROM`` and ``JOIN``,
+  which cannot otherwise tell a table from a name the query just defined, and a
+  common table expression counted as a table is one no mmpdb database has --
+  every build would then fail validation as "not an mmpdb one".
+- **Test for a root on ``parent_smarts = ''``, not on the absence of an
+  outgoing relationship.** The two differ: an environment whose parent is not
+  in the graph has no outgoing relationship either, and nor does any
+  ``Environment`` loaded before this release. Counting those as roots reports
+  them as radius-0 contexts and, in a depth query, as depth 0. ``README.rst``
+  gives the corrected root, gap and depth queries.
 - ``graph_summary()`` counts ``HAS_PARENT_ENVIRONMENT``, so the run summary
   reports it beside the other relationship types.
 - ``HAS_PARENT_ENVIRONMENT`` carries no ``documents`` list. Containment is a

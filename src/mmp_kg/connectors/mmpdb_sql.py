@@ -32,6 +32,31 @@ _RULE_KEY = (
     " || '|' || CAST(re.radius AS TEXT) || '|' || pn.name AS rule_key"
 )
 
+# The environments the graph holds, as ``get_environment_nodes`` defines them,
+# with the parent each names. Shared by the two hierarchy queries below.
+#
+# It is a CTE, and the membership test is applied once inside it, because
+# writing the test into a join condition instead is quadratic: SQLite then
+# re-checks "is this parent used?" for every candidate parent of every child,
+# which EXPLAIN QUERY PLAN shows as a SEARCH on (smarts=? AND rowid=?) with the
+# rule_environment subquery inside it. Measured on a tree of 500/1,000/2,000/
+# 4,000 used fingerprints that was 20/92/354/1,439 ms against 0.8/1.4/3.1/7.7 ms
+# for this form, and on the 15,198-environment database built from CHEMBL3301361
+# 7,178 ms against 100 ms, for identical rows.
+#
+# DISTINCT on the pair, not on the fingerprint row: ``smarts`` carries no UNIQUE
+# constraint in mmpdb's schema, and two rows with the same SMARTS are one
+# Environment node, so they must not count or export twice.
+_USED_ENVIRONMENTS = """
+        WITH used AS (
+            SELECT DISTINCT ef.smarts        AS smarts,
+                            ef.parent_smarts AS parent_smarts
+            FROM environment_fingerprint ef
+            WHERE ef.id IN (SELECT environment_fingerprint_id
+                            FROM rule_environment)
+        )
+""".strip()
+
 QUERIES: dict[str, str] = {
     # ---------------------------------------------------------------- nodes
     "get_compound_nodes": """
@@ -75,24 +100,22 @@ QUERIES: dict[str, str] = {
     #     mmpdb's schema and holds the empty string where there is no parent,
     #     so a root would otherwise export a row pointing at an environment
     #     that cannot exist.
-    #   * both ids must be used by some ``rule_environment``, because that is
-    #     what ``get_environment_nodes`` filters on. A fingerprint that no
-    #     rule environment uses is not a node, so an edge naming it would be
+    #   * both ends must be in ``_USED_ENVIRONMENTS``, because that is what
+    #     ``get_environment_nodes`` filters on. A fingerprint that no rule
+    #     environment uses is not a node, so an edge naming it would be
     #     discarded. ``get_environment_parent_gaps`` counts the children lost
     #     that way, so the loss is reported rather than silent.
     #
-    # DISTINCT because ``smarts`` carries no UNIQUE constraint in mmpdb's
-    # schema: two fingerprint rows sharing a SMARTS are one Environment node,
-    # and would otherwise yield the same edge twice.
-    "get_environment_parent_edges": """
+    # The outer DISTINCT is belt and braces over the CTE's: a SMARTS recorded
+    # twice with *different* parents contributes a row per parent, and those
+    # are different edges rather than a duplicate.
+    "get_environment_parent_edges": f"""
+        {_USED_ENVIRONMENTS}
         SELECT DISTINCT child.smarts  AS start_id,
                         parent.smarts AS end_id
-        FROM environment_fingerprint child
-        JOIN environment_fingerprint parent
-             ON parent.smarts = child.parent_smarts
+        FROM used child
+        JOIN used parent ON parent.smarts = child.parent_smarts
         WHERE child.parent_smarts <> ''
-          AND child.id IN (SELECT environment_fingerprint_id FROM rule_environment)
-          AND parent.id IN (SELECT environment_fingerprint_id FROM rule_environment)
     """,
     # Fragment -> Environment : IS_IN_ENVIRONMENT
     "get_fragment_environment_edges": """
@@ -186,19 +209,17 @@ QUERIES: dict[str, str] = {
     # ``rule_environment`` uses, and nothing in mmpdb's schema says a parent
     # must be among them. Where every fingerprint is used -- as in a build
     # from a single ChEMBL document -- this returns nothing.
-    "get_environment_parent_gaps": """
+    # One row per missing edge, not per fingerprint row: the CTE is DISTINCT
+    # on the pair, so a SMARTS recorded twice with the same missing parent is
+    # one gap, as it is one absent edge between two nodes.
+    "get_environment_parent_gaps": f"""
+        {_USED_ENVIRONMENTS}
         SELECT child.smarts        AS smarts,
                child.parent_smarts AS parent_smarts
-        FROM environment_fingerprint child
+        FROM used child
         WHERE child.parent_smarts <> ''
-          AND child.id IN (SELECT environment_fingerprint_id FROM rule_environment)
-          AND NOT EXISTS (
-              SELECT 1
-              FROM environment_fingerprint parent
-              WHERE parent.smarts = child.parent_smarts
-                AND parent.id IN (SELECT environment_fingerprint_id
-                                  FROM rule_environment)
-          )
+          AND NOT EXISTS (SELECT 1 FROM used parent
+                          WHERE parent.smarts = child.parent_smarts)
     """,
     "get_dataset": """
         SELECT d.id, d.mmpdb_version, d.title, d.num_compounds, d.num_rules,

@@ -640,3 +640,52 @@ def test_graph_summary_counts_the_hierarchy(driver):
     neo4j_loader.load_frames(_hierarchy_frames(), settings, driver=drv)
     summary = neo4j_loader.graph_summary(drv, settings)
     assert summary["HAS_PARENT_ENVIRONMENT"] >= 2
+
+
+def test_a_missing_parent_is_not_a_root(driver):
+    """"No outgoing parent edge" is not the same question as "is a root".
+
+    An environment whose parent is not in the graph has no outgoing
+    relationship either, and so does every environment in a graph loaded before
+    the hierarchy existed. Only ``parent_smarts = ''`` makes one a root, which
+    is what the README's queries test on.
+    """
+    drv, settings = driver
+    root, mid, leaf = HIERARCHY
+    orphan = f"{PREFIX}env-orphan"
+    absent = f"{PREFIX}env-not-a-node"
+
+    frames = _hierarchy_frames()
+    # The orphan names a parent that is not a node, as a fingerprint no rule
+    # environment uses would, so no edge can be written for it.
+    frames["get_environment_nodes"] = pd.concat([
+        frames["get_environment_nodes"],
+        pd.DataFrame([{"smarts": orphan, "pseudosmiles": "[*:1]CCC",
+                       "parent_smarts": absent}]),
+    ], ignore_index=True)
+    neo4j_loader.load_frames(frames, settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        no_edge = {
+            r["smarts"] for r in s.run(
+                "MATCH (e:Environment) WHERE e.smarts STARTS WITH $p "
+                "AND NOT (e)-[:HAS_PARENT_ENVIRONMENT]->() "
+                "RETURN e.smarts AS smarts", p=PREFIX)
+        }
+        roots = {
+            r["smarts"] for r in s.run(
+                "MATCH (e:Environment) WHERE e.smarts STARTS WITH $p "
+                "AND e.parent_smarts = '' RETURN e.smarts AS smarts", p=PREFIX)
+        }
+        stranded = {
+            r["smarts"] for r in s.run(
+                "MATCH (e:Environment) WHERE e.smarts STARTS WITH $p "
+                "AND e.parent_smarts <> '' "
+                "AND NOT (e)-[:HAS_PARENT_ENVIRONMENT]->() "
+                "RETURN e.smarts AS smarts", p=PREFIX)
+        }
+
+    assert no_edge == {root, orphan}    # the naive test conflates the two
+    assert roots == {root}              # only the empty parent is a root
+    assert stranded == {orphan}         # and the other one is reported as a gap
+    assert mid not in no_edge and leaf not in no_edge

@@ -266,13 +266,20 @@ INSERT INTO environment_fingerprint VALUES
     (1, 'root',   '[*:1]',   ''),
     (2, 'child',  '[*:1]C',  'root'),
     (3, 'orphan', '[*:1]CC', 'unused'),
-    (4, 'unused', '[*:1]N',  'root');
+    (4, 'unused', '[*:1]N',  'root'),
+    -- The same two pairs again. mmpdb puts no UNIQUE constraint on smarts, and
+    -- the graph keys an Environment by it, so these are the same two nodes and
+    -- must not export an edge twice or count as two gaps.
+    (5, 'child',  '[*:1]C',  'root'),
+    (6, 'orphan', '[*:1]CC', 'unused');
 -- Every fingerprint but 'unused' is used by a rule environment, so 'unused'
 -- is not a node and 'orphan' has a parent the graph does not hold.
 INSERT INTO rule_environment VALUES
     (1, 1, 1, 0, 1),
     (2, 1, 2, 1, 1),
-    (3, 1, 3, 2, 1);
+    (3, 1, 3, 2, 1),
+    (4, 1, 5, 1, 1),
+    (5, 1, 6, 2, 1);
 """
 
 
@@ -287,7 +294,12 @@ def mmpdb_with_an_unused_parent(tmp_path):
 
 
 def test_an_unused_parent_is_left_out_rather_than_dropped(mmpdb_with_an_unused_parent):
-    """The query omits the edge, and the gap query says how many it omitted."""
+    """The query omits the edge, and the gap query says how many it omitted.
+
+    Each is counted once per *edge*, not once per fingerprint row: the fixture
+    records both pairs twice, which the graph would merge into the same two
+    nodes.
+    """
     db = get_dbase("mmpdb", db_path=mmpdb_with_an_unused_parent)
 
     nodes = set(db.make_query("get_environment_nodes")["smarts"])

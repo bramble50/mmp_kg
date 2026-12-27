@@ -599,18 +599,30 @@ def read_provenance(mmpdb_file: Path) -> dict[str, str]:
     return parse_title(info.iloc[0]["title"])
 
 
+#: A name a query binds in a ``WITH`` clause: ``WITH x AS (`` or ``, y AS (``.
+#: The trailing parenthesis is what distinguishes it from a column alias,
+#: which is ``AS name`` with no bracket after it.
+_CTE_NAME = re.compile(r"(?:WITH|,)\s+([a-z_]+)\s+AS\s*\(", re.IGNORECASE)
+
+
 def _required_tables() -> frozenset[str]:
     """Tables the export queries read, taken from the queries themselves.
 
     Derived rather than hand-listed: an earlier hand-written list omitted
     ``rule_environment_statistics``, which every rule statistic comes from, so
     a database missing it validated and then failed at export.
+
+    A query's own ``WITH`` names are subtracted. Without that, a CTE reads as
+    a table that no mmpdb database has, and every build fails validation
+    saying the database is "not an mmpdb one" -- a scrape of ``FROM``/``JOIN``
+    cannot tell a real table from a name the query just defined.
     """
     from mmp_kg.connectors.mmpdb_sql import QUERIES
 
     tables: set[str] = set()
     for query in QUERIES.values():
-        tables.update(re.findall(r"(?:FROM|JOIN)\s+([a-z_]+)", query))
+        named = set(re.findall(r"(?:FROM|JOIN)\s+([a-z_]+)", query))
+        tables.update(named - set(_CTE_NAME.findall(query)))
     return frozenset(tables)
 
 

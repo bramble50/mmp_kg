@@ -79,9 +79,14 @@ relationship is additional.
 **The arrow points from the specific environment to the general one** — child
 → parent, outwards. Walk it as written for the enclosing contexts,
 ``<-[:HAS_PARENT_ENVIRONMENT*]-`` for the more specific ones. A root has no
-outgoing relationship, every other environment has exactly one, and the
-chains form a forest. The README gives the queries, including a worked radius
-back-off.
+outgoing relationship, every other environment whose parent is in the graph has
+exactly one, and the chains form a forest. Test for a root on
+``parent_smarts = ''`` rather than on the absence of an edge: an environment
+whose parent is not in the graph has none either, as does every environment
+loaded before this relationship existed, and neither is a radius-0 context.
+:func:`mmp_kg.utils.mmpdb_utils.report_environment_parent_gaps` counts the
+first case on every export. The README gives the queries, including a worked
+radius back-off.
 
 The ``QUERIES`` entry in :mod:`mmp_kg.connectors.mmpdb_sql` exports only the
 edges whose *both* endpoints are ``Environment`` nodes, because
