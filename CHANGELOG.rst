@@ -66,6 +66,20 @@ Matched pairs are undirected
   union is symmetric, so the reciprocal rows contributed nothing the surviving
   row does not.
 
+Fixed
+-----
+
+- **A missing cell of an accumulating property no longer clears the stored
+  list.** ``_accumulate()`` now coalesces ``row.<prop>`` as well as
+  ``r.<prop>``. Without it a null cell made the whole expression null --
+  ``[d IN null WHERE ...]`` is null and ``[] + null`` is null -- so the ``SET``
+  removed the documents the relationship already held. Verified on a live
+  server: a relationship holding ``['A']`` came back with none. Reachable
+  wherever an attributed frame is concatenated with an unattributed one, and it
+  affected every accumulating property on every relationship type:
+  ``IS_MMP_OF``, ``IS_FRAGMENT_OF``, ``IS_IN_ENVIRONMENT`` and
+  ``MMP_RULE_ENVIRONMENT`` all carry ``documents``.
+
 The environment hierarchy
 -------------------------
 
