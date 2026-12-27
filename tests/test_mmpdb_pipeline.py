@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pandas as pd
 import pytest
 
@@ -578,3 +580,26 @@ def test_a_complete_export_passes_the_constant_check(pair_mmpdb):
     db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
     mmpdb_utils.require_resolvable_constants(db)   # must not raise
     assert len(db.make_query("get_compound_measured_pair_edges")) == len(_PAIR_ROWS)
+
+
+def test_a_pair_whose_constant_was_deleted_is_refused_too(pair_mmpdb):
+    """A dangling constant id is caught as well as a null one.
+
+    The two are different faults -- a null means mmpdb recorded no constant, a
+    dangling id means the ``constant_smiles`` row is gone -- but both make the
+    export's inner join drop the row, so both must be refused. The guard catches
+    them together because it LEFT JOINs and asks for ``cs.id IS NULL``, which is
+    true in either case. Pinned here so that narrowing the check to
+    ``p.constant_id IS NULL`` would fail rather than quietly stop catching this
+    one.
+    """
+    path = pair_mmpdb(("A", "B"), [(1, 1, 2, 1), (2, 1, 2, 2)])
+    with sqlite3.connect(path) as conn:          # leave pair 2 pointing at nothing
+        conn.execute("DELETE FROM constant_smiles WHERE id = 2")
+    db = get_dbase("mmpdb", db_path=path)
+
+    assert list(db.make_query("get_pairs_with_unresolvable_constants")["pair_id"]) == [2]
+    assert len(db.make_query("get_compound_measured_pair_edges")) == 1   # dropped
+
+    with pytest.raises(mmpdb_utils.UnresolvableConstant, match="pair id 2"):
+        mmpdb_utils.require_resolvable_constants(db)
