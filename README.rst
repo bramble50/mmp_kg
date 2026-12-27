@@ -122,30 +122,138 @@ What the pipeline does
 The graph
 =========
 
-==================== ================== ===================================================
-Element              Type               Notes
-==================== ================== ===================================================
-Compound             node               ``public_id`` (key), ``smiles``
-Fragment             node               ``smiles`` (key), ``num_heavies``
-Environment          node               ``smarts`` (key), ``pseudosmiles``
-Document             node               ``chembl_id`` (key), the ChEMBL document
-IS_MMP_OF            Compound->Compound the pair relationship
-IS_FRAGMENT_OF       Compound->Fragment
-IS_IN_ENVIRONMENT    Fragment->Env
-MMP_RULE_ENVIRONMENT Fragment->Fragment one per rule statistic *per document set*:
-                                        ``avg``, ``median``, ``std``, ``count``,
-                                        ``p_value``, ``paired_t``, ``radius``,
-                                        ``property_name``, ``base_property``,
-                                        ``scale``, ``document_key`` ...
-MEASURED_IN          Compound->Document the documents a compound was measured in
-DERIVED_FROM         Fragment->Document the documents a fragment or environment came
-                     Environment->Doc   from
-==================== ================== ===================================================
+====================== ================== =====================================================
+Element                Type               Notes
+====================== ================== =====================================================
+Compound               node               ``public_id`` (key), ``smiles``
+Fragment               node               ``smiles`` (key), ``num_heavies``
+Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
+Document               node               ``chembl_id`` (key), the ChEMBL document
+IS_MMP_OF              Compound->Compound the pair relationship
+IS_FRAGMENT_OF         Compound->Fragment
+IS_IN_ENVIRONMENT      Fragment->Env
+HAS_PARENT_ENVIRONMENT Env->Env           child (specific) -> parent (general); see
+                                          `The environment hierarchy`_
+MMP_RULE_ENVIRONMENT   Fragment->Fragment one per rule statistic *per document set*:
+                                          ``avg``, ``median``, ``std``, ``count``,
+                                          ``p_value``, ``paired_t``, ``radius``,
+                                          ``property_name``, ``base_property``,
+                                          ``scale``, ``document_key`` ...
+MEASURED_IN            Compound->Document the documents a compound was measured in
+DERIVED_FROM           Fragment->Document the documents a fragment or environment came
+                       Environment->Doc   from
+====================== ================== =====================================================
 
-Every relationship between graph elements also carries ``documents``, the list
-of ChEMBL document ids it came from; the two provenance relationships above
-need none, their endpoint being the document itself. See
-`Document provenance`_.
+Every relationship derived from measurements also carries ``documents``, the
+list of ChEMBL document ids it came from. Three carry none: the two provenance
+relationships, whose endpoint is the document itself, and
+``HAS_PARENT_ENVIRONMENT``, which records mmpdb's containment hierarchy and
+holds whatever document the build covered. See `Document provenance`_.
+
+The environment hierarchy
+=========================
+
+mmpdb describes each matched pair in a chemical *environment* — the atoms
+around the attachment point, at radii 0 to 5. A radius-3 environment is a more
+specific context than the radius-2 environment that contains it, and mmpdb
+records that containment in ``environment_fingerprint.parent_smarts``, which
+names the next environment outwards (the empty string at a root).
+
+``parent_smarts`` is carried on the ``Environment`` node as it always was.
+``HAS_PARENT_ENVIRONMENT`` makes it traversable, so asking for an
+environment's more general context is one hop in Cypher instead of a string
+comparison in application code.
+
+Which way the arrow points
+--------------------------
+
+**From the specific environment to the general one: child → parent, outwards.**
+
+.. code-block:: cypher
+
+    // Outwards: the contexts this environment sits inside, most specific
+    // first. Follow the arrow.
+    MATCH path = (e:Environment {smarts: $smarts})
+                 -[:HAS_PARENT_ENVIRONMENT*]->(general:Environment)
+    RETURN length(path) AS steps_out, general.smarts AS smarts
+    ORDER BY steps_out
+
+    // Inwards: the more specific environments contained in this one.
+    // Reverse the arrow; do not reverse the relationship.
+    MATCH path = (e:Environment {smarts: $smarts})
+                 <-[:HAS_PARENT_ENVIRONMENT*]-(specific:Environment)
+    RETURN length(path) AS steps_in, specific.smarts AS smarts
+    ORDER BY steps_in
+
+    // One step out, which is what radius back-off needs.
+    MATCH (e:Environment {smarts: $smarts})-[:HAS_PARENT_ENVIRONMENT]->(p:Environment)
+    RETURN p.smarts AS parent
+
+A root has no outgoing ``HAS_PARENT_ENVIRONMENT``, and the hierarchy is a
+forest: one parent per environment, no cycles.
+
+.. code-block:: cypher
+
+    // The roots: the radius-0 environments nothing encloses.
+    MATCH (e:Environment)
+    WHERE NOT (e)-[:HAS_PARENT_ENVIRONMENT]->()
+    RETURN count(e) AS roots
+
+Radius back-off
+---------------
+
+``mmpdb predict`` falls back from a specific environment to a more general one
+when the specific one has too few pairs, and that is the baseline any model
+built on this graph has to beat. With the hierarchy in the graph it is a
+traversal rather than a script: walk outwards from a transformation's
+environment and watch the statistic's support rise as the context generalises.
+
+.. code-block:: cypher
+
+    // Radius back-off for one transformation: the same rule, seen in
+    // successively more general contexts. ``count`` is the number of pairs
+    // the statistic was computed from, and it rises as the context loosens.
+    MATCH (from:Fragment)-[specific:MMP_RULE_ENVIRONMENT]->(to:Fragment)
+    WHERE specific.scale = 'z' AND specific.radius = 5
+    WITH from, to, specific
+    ORDER BY specific.count
+    LIMIT 1
+    MATCH (e:Environment {smarts: specific.environment_smarts})
+    MATCH path = (e)-[:HAS_PARENT_ENVIRONMENT*0..]->(general:Environment)
+    MATCH (from)-[backed_off:MMP_RULE_ENVIRONMENT]->(to)
+    WHERE backed_off.environment_smarts = general.smarts
+      AND backed_off.property_name     = specific.property_name
+    RETURN length(path)          AS steps_out,
+           backed_off.radius     AS radius,
+           backed_off.count      AS pairs,
+           round(backed_off.avg, 3) AS mean_change
+    ORDER BY steps_out
+
+Two things the hierarchy deliberately does *not* say
+----------------------------------------------------
+
+**Radius is not a property of the environment.** A fingerprint can be reached
+at several radii — a bromine substituent has nothing further to enclose, so
+its environment stops growing and the same SMARTS serves radii 1 to 5. Radius
+is therefore a property of the *rule environment* and stays on
+``MMP_RULE_ENVIRONMENT``; putting it on the node would be a lie for every such
+fingerprint.
+
+**A parent is not "one radius smaller".** It is one step out in the containment
+hierarchy, which for a fingerprint used at several radii is not a step in
+radius at all. Depth in the parent chain is the sound invariant; a query that
+assumes ``parent.radius = child.radius - 1`` is wrong.
+
+Indexing
+--------
+
+A variable-length traversal needs no index or constraint of its own. The
+anchor — ``(:Environment {smarts: ...})`` — is served by the existing
+``environment_smarts_unique`` uniqueness constraint, which is backed by an
+index; the expansion itself walks the relationship store from node to node and
+is not something a Neo4j index participates in. The chains are at most five
+steps and each node has one parent, so the whole of an environment's ancestry
+is five pointer hops. No index was added.
 
 Document provenance
 ===================

@@ -259,7 +259,8 @@ def graph_summary(driver: Driver, settings: Settings | None = None) -> dict[str,
                 f"MATCH (n:{label}) RETURN count(n) AS c"
             ).single()["c"]
         for rel in ("IS_MMP_OF", "IS_FRAGMENT_OF", "IS_IN_ENVIRONMENT",
-                    "MMP_RULE_ENVIRONMENT", "MEASURED_IN", "DERIVED_FROM"):
+                    "HAS_PARENT_ENVIRONMENT", "MMP_RULE_ENVIRONMENT",
+                    "MEASURED_IN", "DERIVED_FROM"):
             out[rel] = session.run(
                 f"MATCH ()-[r:{rel}]->() RETURN count(r) AS c"
             ).single()["c"]

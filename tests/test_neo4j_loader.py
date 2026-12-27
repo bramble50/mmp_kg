@@ -523,3 +523,120 @@ def test_graph_summary_counts_documents(driver):
     drv, settings = driver
     summary = neo4j_loader.graph_summary(drv, settings)
     assert {"Document", "MEASURED_IN", "DERIVED_FROM"} <= set(summary)
+
+
+# --------------------------------------------- the environment hierarchy
+# Three environments in one chain: the leaf sits inside the middle one, which
+# sits inside the root. The root's parent is '' in mmpdb, so it has no edge.
+HIERARCHY = (f"{PREFIX}env-root", f"{PREFIX}env-mid", f"{PREFIX}env-leaf")
+
+
+def _hierarchy_frames(extra_parent_rows=()):
+    """Environment nodes and their parent edges, as the export writes them."""
+    root, mid, leaf = HIERARCHY
+    return {
+        "get_environment_nodes": pd.DataFrame([
+            {"smarts": root, "pseudosmiles": "[*:1]", "parent_smarts": ""},
+            {"smarts": mid, "pseudosmiles": "[*:1]C", "parent_smarts": root},
+            {"smarts": leaf, "pseudosmiles": "[*:1]CC", "parent_smarts": mid},
+        ]),
+        "get_environment_parent_edges": pd.DataFrame(
+            [{"start_id": leaf, "end_id": mid},
+             {"start_id": mid, "end_id": root},
+             *extra_parent_rows]
+        ),
+    }
+
+
+def test_parent_edges_are_written_child_to_parent(driver):
+    """Child -> parent, one per non-root environment, verified in the graph."""
+    drv, settings = driver
+    root, mid, leaf = HIERARCHY
+
+    sent = neo4j_loader.load_frames(_hierarchy_frames(), settings, driver=drv)
+    assert sent["get_environment_parent_edges"] == 2
+
+    with drv.session(database=settings.neo4j_database) as s:
+        # Counted in Neo4j, not taken from the loader's report: the loader
+        # counts rows sent, and edge_query drops a row whose endpoint is
+        # missing without raising.
+        written = s.run(
+            "MATCH (a:Environment)-[r:HAS_PARENT_ENVIRONMENT]->(b:Environment) "
+            "WHERE a.smarts STARTS WITH $p RETURN count(r) AS c", p=PREFIX
+        ).single()["c"]
+        # Outwards, towards the general context.
+        outwards = [
+            r["smarts"] for r in s.run(
+                "MATCH (:Environment {smarts: $leaf})"
+                "-[:HAS_PARENT_ENVIRONMENT*]->(e:Environment) "
+                "RETURN e.smarts AS smarts", leaf=leaf
+            )
+        ]
+        # Inwards, towards the specific ones, by reversing the arrow.
+        inwards = [
+            r["smarts"] for r in s.run(
+                "MATCH (:Environment {smarts: $root})"
+                "<-[:HAS_PARENT_ENVIRONMENT*]-(e:Environment) "
+                "RETURN e.smarts AS smarts", root=root
+            )
+        ]
+        root_edges = s.run(
+            "MATCH (:Environment {smarts: $root})-[r:HAS_PARENT_ENVIRONMENT]->() "
+            "RETURN count(r) AS c", root=root
+        ).single()["c"]
+
+    assert written == 2
+    assert sorted(outwards) == sorted([mid, root])
+    assert sorted(inwards) == sorted([mid, leaf])
+    assert root_edges == 0          # a root has no parent to point at
+
+
+def test_parent_edges_are_idempotent(driver):
+    """Re-running a document must not duplicate the hierarchy."""
+    drv, settings = driver
+    neo4j_loader.load_frames(_hierarchy_frames(), settings, driver=drv)
+    neo4j_loader.load_frames(_hierarchy_frames(), settings, driver=drv)
+    with drv.session(database=settings.neo4j_database) as s:
+        written = s.run(
+            "MATCH (a:Environment)-[r:HAS_PARENT_ENVIRONMENT]->() "
+            "WHERE a.smarts STARTS WITH $p RETURN count(r) AS c", p=PREFIX
+        ).single()["c"]
+    assert written == 2
+
+
+def test_a_parent_row_with_a_missing_endpoint_is_dropped_silently(driver):
+    """Why the export filters roots and unused parents itself.
+
+    ``edge_query`` MATCHes both endpoints before the MERGE, so a row naming an
+    environment that is not a node writes nothing, raises nothing and is still
+    counted as sent. The loader's own number is therefore not evidence that the
+    hierarchy is complete.
+    """
+    drv, settings = driver
+    _, _, leaf = HIERARCHY
+    absent = f"{PREFIX}env-not-a-node"
+
+    frames = _hierarchy_frames(
+        extra_parent_rows=[{"start_id": leaf, "end_id": absent}]
+    )
+    sent = neo4j_loader.load_frames(frames, settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        written = s.run(
+            "MATCH (a:Environment)-[r:HAS_PARENT_ENVIRONMENT]->() "
+            "WHERE a.smarts STARTS WITH $p RETURN count(r) AS c", p=PREFIX
+        ).single()["c"]
+        created = s.run(
+            "MATCH (e:Environment {smarts: $s}) RETURN count(e) AS c", s=absent
+        ).single()["c"]
+
+    assert sent["get_environment_parent_edges"] == 3   # rows sent
+    assert written == 2                                 # rows written
+    assert created == 0                                 # no node was invented
+
+
+def test_graph_summary_counts_the_hierarchy(driver):
+    drv, settings = driver
+    neo4j_loader.load_frames(_hierarchy_frames(), settings, driver=drv)
+    summary = neo4j_loader.graph_summary(drv, settings)
+    assert summary["HAS_PARENT_ENVIRONMENT"] >= 2

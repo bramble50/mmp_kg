@@ -100,6 +100,12 @@ _EDGE_SOURCES: dict[str, tuple[str, str | None]] = {
     "get_compound_fragment_edges": ("compounds", None),
     # Fragment -> Environment: the fragment decides.
     "get_fragment_environment_edges": ("fragments", None),
+    # ``get_environment_parent_edges`` is deliberately absent. An environment's
+    # parent is a fact about mmpdb's containment hierarchy -- which environment
+    # encloses which -- and holds whatever document the build covered, so no
+    # document produced it and attributing it to one would be an invention.
+    # Document-scoped analysis reaches the hierarchy through the Environment
+    # nodes at its ends, which do carry provenance.
 }
 
 

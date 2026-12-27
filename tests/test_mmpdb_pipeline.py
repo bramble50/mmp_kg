@@ -129,3 +129,197 @@ def test_dataset_metadata(built_mmpdb):
     info = db.make_query("get_dataset")
     assert len(info) == 1
     assert info.iloc[0]["num_compounds"] > 0
+
+
+# ------------------------------------------------- the environment hierarchy
+def _environment_hierarchy(mmpdb_file):
+    """The node set and each node's parent, straight from the mmpdb file.
+
+    Read with sqlite3 rather than through the export queries, so the tests
+    below check the queries against the database instead of against
+    themselves.
+    """
+    import sqlite3
+
+    with sqlite3.connect(f"file:{mmpdb_file}?mode=ro", uri=True) as db:
+        rows = db.execute(
+            "SELECT ef.smarts, ef.parent_smarts FROM environment_fingerprint ef "
+            "WHERE ef.id IN (SELECT environment_fingerprint_id FROM rule_environment)"
+        ).fetchall()
+    return {smarts: parent for smarts, parent in rows}
+
+
+def test_environment_parent_edges_run_from_child_to_parent(built_mmpdb):
+    """The arrow points at the more general context, not away from it."""
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    edges = frames["get_environment_parent_edges"]
+    assert not edges.empty
+
+    parent_of = _environment_hierarchy(built_mmpdb)
+    for start, end in zip(edges["start_id"], edges["end_id"], strict=True):
+        # start_id is the child, so its own parent_smarts names end_id.
+        assert parent_of[start] == end
+        # The reverse does not hold, which is what makes the direction a
+        # convention worth documenting rather than an accident.
+        assert parent_of[end] != start
+
+
+def test_environment_parent_edges_exclude_the_roots(built_mmpdb):
+    """mmpdb stores a root's parent as '', which is no environment at all.
+
+    Exported, those rows would be dropped by the loader without an error --
+    ``edge_query`` MATCHes both endpoints -- so they are filtered in the query.
+    """
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    edges = frames["get_environment_parent_edges"]
+    parent_of = _environment_hierarchy(built_mmpdb)
+    roots = [s for s, parent in parent_of.items() if parent == ""]
+
+    assert roots, "the hierarchy has to have at least one root to test this"
+    assert "" not in set(edges["end_id"])
+    assert not set(edges["start_id"]) & set(roots)
+    assert len(edges) == len(parent_of) - len(roots)
+
+
+def test_environment_parent_edges_name_only_environment_nodes(built_mmpdb):
+    """Every endpoint exists as a node, so no row can be silently discarded."""
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    nodes = set(frames["get_environment_nodes"]["smarts"])
+    edges = frames["get_environment_parent_edges"]
+    assert set(edges["start_id"]) <= nodes
+    assert set(edges["end_id"]) <= nodes
+
+
+def test_environment_hierarchy_is_a_forest(built_mmpdb):
+    """One parent each, no cycles, and every chain ends at a root.
+
+    Depth in the parent chain is the invariant, not a step in radius: a
+    fingerprint can be used at several radii, so a parent is one step out in
+    containment and not necessarily one radius smaller.
+    """
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    edges = frames["get_environment_parent_edges"]
+
+    parents = {}
+    for start, end in zip(edges["start_id"], edges["end_id"], strict=True):
+        assert start not in parents, f"{start!r} has more than one parent"
+        parents[start] = end
+
+    depths = []
+    for child in parents:
+        seen, node = set(), child
+        while node in parents:
+            assert node not in seen, f"cycle through {node!r}"
+            seen.add(node)
+            node = parents[node]
+        # node is now outside the edge set: a root, which has no parent edge.
+        assert node not in parents
+        depths.append(len(seen))
+    assert depths and min(depths) >= 1
+
+
+def test_environment_node_keeps_parent_smarts_and_gains_no_radius(built_mmpdb):
+    """The edge is additional; the string stays, and radius stays off the node.
+
+    A fingerprint is reachable at several radii, so radius is not a function
+    of the environment and belongs on ``MMP_RULE_ENVIRONMENT``.
+    """
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    nodes = frames["get_environment_nodes"]
+    assert "parent_smarts" in nodes.columns
+    assert "radius" not in nodes.columns
+    assert "radius" in frames["get_fragment_fragment_edges"].columns
+
+
+def test_a_fingerprint_is_used_at_more_than_one_radius(built_mmpdb):
+    """Why radius cannot move onto the node, checked rather than asserted."""
+    import sqlite3
+
+    with sqlite3.connect(f"file:{built_mmpdb}?mode=ro", uri=True) as db:
+        shared = db.execute(
+            "SELECT count(*) FROM (SELECT environment_fingerprint_id "
+            "FROM rule_environment GROUP BY environment_fingerprint_id "
+            "HAVING count(DISTINCT radius) > 1)"
+        ).fetchone()[0]
+    assert shared > 0
+
+
+# A parent that no rule environment uses is not an Environment node, so an
+# edge naming it would be dropped by the loader without an error. mmpdb's own
+# builds have not produced one, so the case is made here: the two tables the
+# hierarchy queries read, and nothing else.
+_GAP_SCHEMA = """
+CREATE TABLE environment_fingerprint (
+    id INTEGER PRIMARY KEY,
+    smarts VARCHAR(1024) NOT NULL,
+    pseudosmiles VARCHAR(400) NOT NULL,
+    parent_smarts VARCHAR(1024) NOT NULL
+);
+CREATE TABLE rule_environment (
+    id INTEGER PRIMARY KEY,
+    rule_id INTEGER,
+    environment_fingerprint_id INTEGER,
+    radius INTEGER,
+    num_pairs INTEGER
+);
+INSERT INTO environment_fingerprint VALUES
+    (1, 'root',   '[*:1]',   ''),
+    (2, 'child',  '[*:1]C',  'root'),
+    (3, 'orphan', '[*:1]CC', 'unused'),
+    (4, 'unused', '[*:1]N',  'root');
+-- Every fingerprint but 'unused' is used by a rule environment, so 'unused'
+-- is not a node and 'orphan' has a parent the graph does not hold.
+INSERT INTO rule_environment VALUES
+    (1, 1, 1, 0, 1),
+    (2, 1, 2, 1, 1),
+    (3, 1, 3, 2, 1);
+"""
+
+
+@pytest.fixture
+def mmpdb_with_an_unused_parent(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "gap.mmpdb"
+    with sqlite3.connect(path) as db:
+        db.executescript(_GAP_SCHEMA)
+    return path
+
+
+def test_an_unused_parent_is_left_out_rather_than_dropped(mmpdb_with_an_unused_parent):
+    """The query omits the edge, and the gap query says how many it omitted."""
+    db = get_dbase("mmpdb", db_path=mmpdb_with_an_unused_parent)
+
+    nodes = set(db.make_query("get_environment_nodes")["smarts"])
+    assert nodes == {"root", "child", "orphan"}      # 'unused' is not a node
+
+    edges = db.make_query("get_environment_parent_edges")
+    assert list(zip(edges["start_id"], edges["end_id"], strict=True)) == [
+        ("child", "root")
+    ]
+    assert set(edges["end_id"]) <= nodes
+
+    gaps = db.make_query("get_environment_parent_gaps")
+    assert list(zip(gaps["smarts"], gaps["parent_smarts"], strict=True)) == [
+        ("orphan", "unused")
+    ]
+
+
+def test_the_gap_is_reported_when_the_export_runs(
+    mmpdb_with_an_unused_parent, caplog, tmp_path
+):
+    """The loader counts rows sent, so a silent omission has to be logged."""
+    import logging
+
+    from mmp_kg.settings import Settings
+
+    settings = Settings(temp_dir=tmp_path / "work")
+    spec = tuple(
+        item for item in mmpdb_utils.NODE_EDGE_SPEC
+        if item["query"] in {"get_environment_nodes", "get_environment_parent_edges"}
+    )
+    with caplog.at_level(logging.WARNING, logger="mmp_kg.utils.mmpdb_utils"):
+        mmpdb_utils.export_graph_elements(
+            mmpdb_with_an_unused_parent, settings, spec=spec
+        )
+    assert "1 environment(s) name a parent" in caplog.text

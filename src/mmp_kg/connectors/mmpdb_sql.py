@@ -59,6 +59,41 @@ QUERIES: dict[str, str] = {
         WHERE ef.id IN (SELECT environment_fingerprint_id FROM rule_environment)
     """,
     # ---------------------------------------------------------------- edges
+    # Environment -> Environment : HAS_PARENT_ENVIRONMENT
+    #
+    # mmpdb's ``environment_fingerprint.parent_smarts`` names the next
+    # environment outwards in the containment hierarchy -- the more general
+    # context that this one sits inside. The direction is therefore
+    # child (specific) -> parent (general); see README.rst, "The environment
+    # hierarchy".
+    #
+    # Both filters matter, because mmp_kg.utils.neo4j_loader.edge_query()
+    # MATCHes each endpoint before the MERGE and a row whose endpoint is
+    # missing is dropped without an error:
+    #
+    #   * ``parent_smarts <> ''`` drops the roots. The column is NOT NULL in
+    #     mmpdb's schema and holds the empty string where there is no parent,
+    #     so a root would otherwise export a row pointing at an environment
+    #     that cannot exist.
+    #   * both ids must be used by some ``rule_environment``, because that is
+    #     what ``get_environment_nodes`` filters on. A fingerprint that no
+    #     rule environment uses is not a node, so an edge naming it would be
+    #     discarded. ``get_environment_parent_gaps`` counts the children lost
+    #     that way, so the loss is reported rather than silent.
+    #
+    # DISTINCT because ``smarts`` carries no UNIQUE constraint in mmpdb's
+    # schema: two fingerprint rows sharing a SMARTS are one Environment node,
+    # and would otherwise yield the same edge twice.
+    "get_environment_parent_edges": """
+        SELECT DISTINCT child.smarts  AS start_id,
+                        parent.smarts AS end_id
+        FROM environment_fingerprint child
+        JOIN environment_fingerprint parent
+             ON parent.smarts = child.parent_smarts
+        WHERE child.parent_smarts <> ''
+          AND child.id IN (SELECT environment_fingerprint_id FROM rule_environment)
+          AND parent.id IN (SELECT environment_fingerprint_id FROM rule_environment)
+    """,
     # Fragment -> Environment : IS_IN_ENVIRONMENT
     "get_fragment_environment_edges": """
         SELECT DISTINCT t.smiles AS start_id,
@@ -142,6 +177,29 @@ QUERIES: dict[str, str] = {
         ) t
     """,
     # ------------------------------------------------------------- metadata
+    # Children of the hierarchy that ``get_environment_parent_edges`` cannot
+    # export, because the parent they name is not itself an Environment node.
+    #
+    # Not a graph element, so it is not in NODE_EDGE_SPEC; it exists so that
+    # the gap is counted rather than assumed away.
+    # ``get_environment_nodes`` keeps only the fingerprints some
+    # ``rule_environment`` uses, and nothing in mmpdb's schema says a parent
+    # must be among them. Where every fingerprint is used -- as in a build
+    # from a single ChEMBL document -- this returns nothing.
+    "get_environment_parent_gaps": """
+        SELECT child.smarts        AS smarts,
+               child.parent_smarts AS parent_smarts
+        FROM environment_fingerprint child
+        WHERE child.parent_smarts <> ''
+          AND child.id IN (SELECT environment_fingerprint_id FROM rule_environment)
+          AND NOT EXISTS (
+              SELECT 1
+              FROM environment_fingerprint parent
+              WHERE parent.smarts = child.parent_smarts
+                AND parent.id IN (SELECT environment_fingerprint_id
+                                  FROM rule_environment)
+          )
+    """,
     "get_dataset": """
         SELECT d.id, d.mmpdb_version, d.title, d.num_compounds, d.num_rules,
                d.num_pairs, d.num_rule_environments, d.num_rule_environment_stats
