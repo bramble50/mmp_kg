@@ -1926,3 +1926,190 @@ def test_measured_pair_is_not_canonicalised_like_is_mmp_of(driver):
                 if i.get("type") == "MEASURED_PAIR"]
     assert len(measured) == 1
     assert measured[0]["type"] != neo4j_loader.PAIR_RELATIONSHIP
+
+
+# ------------------------------------------------------- per-pair deltas
+#
+# ``(:Compound)-[:PROPERTY_DELTA {property_name, base_property, scale, delta}]
+# ->(:Compound)``, one per (unordered pair, shared property), running the way
+# the IS_MMP_OF ordering convention says and signed end minus start.
+
+DELTA_PROPERTY = f"{PREFIX}1_logD_none_none"
+DELTA_PROPERTY_Z = f"{PREFIX}1_logD_none_none__z"
+
+
+def _delta_frames(documents, deltas, *, document_key=None):
+    """``_document_frames`` plus one PROPERTY_DELTA row per entry of *deltas*.
+
+    Each entry is ``(property_name, delta)``; the pair is always
+    ``TEST_COMPOUNDS[0] -> TEST_COMPOUNDS[1]``, which is already in
+    lexicographic order.
+    """
+    frames = _document_frames(documents, 0.5, document_key=document_key)
+    key = (document_key if document_key is not None
+           else "+".join(sorted(documents)))
+    frames["get_compound_nodes"] = pd.DataFrame([
+        {"public_id": compound, "smiles": "CCO", "input_smiles": "CCO",
+         "num_heavies": 3} for compound in TEST_COMPOUNDS
+    ])
+    frames[mmpdb_utils.PAIR_DELTA_QUERY] = pd.DataFrame([
+        {"start_id": TEST_COMPOUNDS[0], "end_id": TEST_COMPOUNDS[1],
+         "property_name": name, "base_property": DELTA_PROPERTY,
+         "scale": "z" if name.endswith("__z") else "raw", "delta": delta,
+         "documents": list(documents), "document_key": key}
+        for name, delta in deltas
+    ])
+    return frames
+
+
+def _delta_rows(drv, settings):
+    """Every test delta as a sorted ``(document_key, property, delta)`` list."""
+    with drv.session(database=settings.neo4j_database) as s:
+        return sorted(
+            (r["document_key"], r["property_name"], r["delta"])
+            for r in s.run(
+                "MATCH (:Compound)-[r:PROPERTY_DELTA]->(:Compound) "
+                "WHERE r.property_name STARTS WITH $p "
+                "RETURN r.document_key AS document_key, "
+                "       r.property_name AS property_name, r.delta AS delta",
+                p=PREFIX,
+            )
+        )
+
+
+def test_a_delta_is_keyed_on_the_property_and_the_document_set():
+    """Its identity is (pair, property, build). ``property_name`` is not in the
+    default key list, so the spec entry names its own keys."""
+    spec = {item["query"]: item for item in mmpdb_utils.NODE_EDGE_SPEC}
+    assert spec[mmpdb_utils.PAIR_DELTA_QUERY]["merge_keys"] == (
+        "property_name", "document_key",
+    )
+    q = neo4j_loader.edge_query(
+        "PROPERTY_DELTA", "Compound", "Compound",
+        ["start_id", "end_id", "property_name", "delta", "document_key"],
+        ("property_name", "document_key"),
+    )
+    assert ("MERGE (a)-[r:PROPERTY_DELTA {property_name: row.property_name, "
+            "document_key: row.document_key}]->(b)") in q
+    assert "SET r.delta = row.delta" in q
+    assert "SET r.property_name" not in q
+
+
+def test_two_properties_for_one_pair_are_two_relationships(driver):
+    """The hazard the merge key exists for.
+
+    Keyed on the two endpoints alone, every property's delta for one pair merges
+    into a single relationship and each load overwrites the last. The loader
+    counts the input rows whose endpoints matched, not the relationships
+    written, so it would report both rows as loaded and the graph would hold
+    one.
+    """
+    drv, settings = driver
+    frames = _delta_frames([DOC_A], [(DELTA_PROPERTY, -1.0), (DELTA_PROPERTY_Z, -0.8)])
+    written = neo4j_loader.load_frames(frames, settings, driver=drv)
+    assert written[mmpdb_utils.PAIR_DELTA_QUERY] == 2
+
+    assert _delta_rows(drv, settings) == [
+        (DOC_A, DELTA_PROPERTY, -1.0),
+        (DOC_A, DELTA_PROPERTY_Z, -0.8),
+    ]
+
+
+def test_a_delta_round_trips_with_its_sign(driver):
+    """Read back from the graph: the arrow runs from the first public_id and
+    the delta is the second compound's value minus the first's."""
+    drv, settings = driver
+    neo4j_loader.load_frames(
+        _delta_frames([DOC_A], [(DELTA_PROPERTY, -1.0)]), settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = s.run(
+            "MATCH (a:Compound)-[r:PROPERTY_DELTA]->(b:Compound) "
+            "WHERE r.property_name = $name "
+            "RETURN a.public_id AS from_compound, b.public_id AS to_compound, "
+            "       r.delta AS delta, r.base_property AS base_property, "
+            "       r.scale AS scale, r.documents AS documents",
+            name=DELTA_PROPERTY,
+        ).single()
+    assert row["from_compound"] == TEST_COMPOUNDS[0]
+    assert row["to_compound"] == TEST_COMPOUNDS[1]
+    assert row["from_compound"] <= row["to_compound"]
+    assert row["delta"] == -1.0
+    assert row["base_property"] == DELTA_PROPERTY
+    assert row["scale"] == "raw"
+    assert row["documents"] == [DOC_A]
+
+
+def test_a_reloaded_delta_is_not_duplicated(driver):
+    drv, settings = driver
+    for _ in range(2):
+        neo4j_loader.load_frames(
+            _delta_frames([DOC_A], [(DELTA_PROPERTY, -1.0)]), settings, driver=drv)
+
+    assert _delta_rows(drv, settings) == [(DOC_A, DELTA_PROPERTY, -1.0)]
+
+
+def test_two_document_sets_keep_both_deltas(driver):
+    """A delta is the difference of two values mmpdb was given, and those are
+    means over the build's documents, standardised over the build on the scaled
+    properties. A second build produces a different delta, not a correction."""
+    drv, settings = driver
+    neo4j_loader.load_frames(
+        _delta_frames([DOC_A], [(DELTA_PROPERTY, -1.0)]), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _delta_frames([DOC_A, DOC_B], [(DELTA_PROPERTY, -0.4)]), settings, driver=drv)
+
+    assert _delta_rows(drv, settings) == [
+        (DOC_A, DELTA_PROPERTY, -1.0),
+        (f"{DOC_A}+{DOC_B}", DELTA_PROPERTY, -0.4),
+    ]
+
+
+def test_an_unattributed_delta_cannot_overwrite_an_attributed_one(driver):
+    drv, settings = driver
+    neo4j_loader.load_frames(
+        _delta_frames([DOC_A], [(DELTA_PROPERTY, -1.0)]), settings, driver=drv)
+
+    legacy = _delta_frames([DOC_A], [(DELTA_PROPERTY, 99.0)])
+    legacy[mmpdb_utils.PAIR_DELTA_QUERY] = legacy[
+        mmpdb_utils.PAIR_DELTA_QUERY
+    ].drop(columns=["document_key", "documents"])
+    neo4j_loader.load_frames(legacy, settings, driver=drv)
+
+    assert _delta_rows(drv, settings) == [
+        ("(unattributed)", DELTA_PROPERTY, 99.0),
+        (DOC_A, DELTA_PROPERTY, -1.0),
+    ]
+
+
+def test_the_delta_is_not_written_to_measured_pair(driver):
+    """Where it must not go, checked on the graph itself."""
+    drv, settings = driver
+    neo4j_loader.load_frames(
+        _delta_frames([DOC_A], [(DELTA_PROPERTY, -1.0)]), settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        carriers = [
+            r["type"] for r in s.run(
+                "MATCH ()-[r]->() WHERE r.delta IS NOT NULL "
+                "RETURN DISTINCT type(r) AS type"
+            )
+        ]
+    assert carriers == ["PROPERTY_DELTA"]
+
+
+def test_the_delta_index_is_created(driver):
+    """The unanchored delta query is served by an index, not a type scan."""
+    drv, settings = driver
+    neo4j_loader.create_constraints(drv, settings)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        index = s.run(
+            "SHOW INDEXES YIELD name, entityType, labelsOrTypes, properties "
+            "WHERE name = 'property_delta_base_scale_value' "
+            "RETURN entityType, labelsOrTypes, properties"
+        ).single()
+    assert index is not None
+    assert index["entityType"] == "RELATIONSHIP"
+    assert index["labelsOrTypes"] == ["PROPERTY_DELTA"]
+    assert index["properties"] == ["base_property", "scale", "delta"]

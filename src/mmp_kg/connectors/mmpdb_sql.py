@@ -303,6 +303,141 @@ QUERIES: dict[str, str] = {
         WHERE cs.id IS NULL
         ORDER BY p.id
     """,
+    # Compound -> Compound : PROPERTY_DELTA (how much the property changed)
+    #
+    # One relationship per (unordered compound pair, property both compounds
+    # have a value for): 53,599 in the database built from CHEMBL3301361, over
+    # 17,089 of the 21,481 unordered pairs. The remaining 4,392 pairs -- 20% --
+    # share no property at all and get none; see README.rst, "Pairs with no
+    # delta".
+    #
+    # **Direction and sign follow the IS_MMP_OF ordering convention.** The two
+    # public_ids are ordered lexicographically by the CASE expressions below,
+    # exactly as ``get_compound_compound_edges`` orders them, and the delta is
+    # then
+    #
+    #     delta = value(end_id) - value(start_id)
+    #
+    # i.e. measured *from* the compound at the tail of the arrow *to* the
+    # compound at its head. A reader has to know which compound it is measured
+    # from, so that is stated in README.rst as well as here.
+    #
+    # The ordering is on ``compound.public_id``, lexicographic, for the reasons
+    # ``get_compound_compound_edges`` gives; the CTE then groups on the
+    # ``compound.id`` values it selected, which is equivalent because
+    # ``public_id`` is UNIQUE, and keeps the property join on an indexed integer
+    # column.
+    #
+    # Deliberately *not* on MEASURED_PAIR. A delta is a function of (compound
+    # pair, property) and has nothing to do with the rule environment or the
+    # radius, so putting it there would duplicate each value about twelve times
+    # over -- 264,432 MEASURED_PAIR rows against 21,481 unordered pairs -- and
+    # invite inconsistency between copies. MEASURED_PAIR carries the context;
+    # the delta belongs to the pair.
+    #
+    # These deltas are not derived from the rule statistics and the statistics
+    # are not recomputed from them: both come from the same measurements. That
+    # they agree is therefore a check and not a tautology -- see
+    # ``mmp_kg.utils.mmpdb_utils.report_statistic_delta_agreement``.
+    #
+    # ``compound_property.value`` is NOT NULL in mmpdb's schema, so a row
+    # exists only where both compounds really have a value; a missing delta is a
+    # missing measurement, with the censoring caveat README.rst states.
+    "get_compound_property_delta_edges": """
+        WITH ordered AS (
+            SELECT DISTINCT
+                CASE WHEN cp1.public_id <= cp2.public_id THEN p.compound1_id
+                     ELSE p.compound2_id END AS first_id,
+                CASE WHEN cp1.public_id <= cp2.public_id THEN p.compound2_id
+                     ELSE p.compound1_id END AS second_id
+            FROM pair p
+            JOIN compound cp1 ON cp1.id = p.compound1_id
+            JOIN compound cp2 ON cp2.id = p.compound2_id
+        )
+        SELECT c_first.public_id            AS start_id,
+               c_second.public_id           AS end_id,
+               pn.name                      AS property_name,
+               v_second.value - v_first.value AS delta
+        FROM ordered
+        JOIN compound c_first ON c_first.id = ordered.first_id
+        JOIN compound c_second ON c_second.id = ordered.second_id
+        JOIN compound_property v_first ON v_first.compound_id = ordered.first_id
+        JOIN compound_property v_second
+             ON v_second.compound_id = ordered.second_id
+            AND v_second.property_name_id = v_first.property_name_id
+        JOIN property_name pn ON pn.id = v_first.property_name_id
+    """,
+    # Matched pairs that share no property, so no delta can be computed for
+    # them. Not a graph element: it exists so that the gap is counted and
+    # reported rather than inferred from a count that came up short. See
+    # ``mmp_kg.utils.mmpdb_utils.report_pairs_without_deltas``.
+    "get_pairs_without_shared_properties": """
+        WITH ordered AS (
+            SELECT DISTINCT
+                CASE WHEN cp1.public_id <= cp2.public_id THEN p.compound1_id
+                     ELSE p.compound2_id END AS first_id,
+                CASE WHEN cp1.public_id <= cp2.public_id THEN p.compound2_id
+                     ELSE p.compound1_id END AS second_id
+            FROM pair p
+            JOIN compound cp1 ON cp1.id = p.compound1_id
+            JOIN compound cp2 ON cp2.id = p.compound2_id
+        )
+        SELECT c_first.public_id  AS start_id,
+               c_second.public_id AS end_id
+        FROM ordered
+        JOIN compound c_first ON c_first.id = ordered.first_id
+        JOIN compound c_second ON c_second.id = ordered.second_id
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM compound_property v_first
+            JOIN compound_property v_second
+                 ON v_second.compound_id = ordered.second_id
+                AND v_second.property_name_id = v_first.property_name_id
+            WHERE v_first.compound_id = ordered.first_id
+        )
+    """,
+    # The agreement check between a rule's statistics and the pair deltas those
+    # statistics are computed over. One row per rule environment statistic,
+    # carrying mmpdb's recorded ``count`` and ``avg`` beside the number and mean
+    # of the deltas for the same (rule environment, property).
+    #
+    # The deltas here are in **mmpdb's own direction** -- compound1 to
+    # compound2, which is the rule's from-fragment to its to-fragment -- because
+    # that is the direction mmpdb computed its statistics in. The exported
+    # relationship is in the lexicographic direction instead, so a check run
+    # against the graph has to re-sign each delta to the arrow it is comparing
+    # against; README.rst shows that query.
+    #
+    # Neither side is derived from the other. A disagreement is a finding.
+    "get_statistic_delta_agreement": """
+        WITH deltas AS (
+            SELECT p.rule_environment_id   AS rule_environment_id,
+                   v1.property_name_id     AS property_name_id,
+                   v2.value - v1.value     AS delta
+            FROM pair p
+            JOIN compound_property v1 ON v1.compound_id = p.compound1_id
+            JOIN compound_property v2
+                 ON v2.compound_id = p.compound2_id
+                AND v2.property_name_id = v1.property_name_id
+        ),
+        summed AS (
+            SELECT rule_environment_id, property_name_id,
+                   COUNT(*) AS delta_count, AVG(delta) AS delta_mean
+            FROM deltas
+            GROUP BY rule_environment_id, property_name_id
+        )
+        SELECT res.rule_environment_id AS rule_environment_id,
+               pn.name                 AS property_name,
+               res.count               AS stat_count,
+               res.avg                 AS stat_avg,
+               summed.delta_count      AS delta_count,
+               summed.delta_mean       AS delta_mean
+        FROM rule_environment_statistics res
+        JOIN property_name pn ON pn.id = res.property_name_id
+        LEFT JOIN summed
+               ON summed.rule_environment_id = res.rule_environment_id
+              AND summed.property_name_id = res.property_name_id
+    """,
     # Compound -> Fragment : IS_FRAGMENT_OF
     # NB: the direction is Compound -> Fragment, as in mmp_kg 0.1, because the
     # NODES 2020 notebook projects IS_FRAGMENT_OF in both orientations.

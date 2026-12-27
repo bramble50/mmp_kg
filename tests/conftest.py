@@ -174,6 +174,68 @@ def pair_mmpdb(tmp_path):
     return build
 
 
+#: The two property tables the delta export reads, beside :data:`_PAIR_SCHEMA`,
+#: as mmpdb declares them (mmpdblib/schema.sql). ``compound_property.value`` is
+#: NOT NULL there, which is why a missing delta can only mean a missing row.
+_PROPERTY_SCHEMA = """
+CREATE TABLE property_name (
+    id INTEGER PRIMARY KEY,
+    name VARCHAR(255) NOT NULL UNIQUE
+);
+CREATE TABLE compound_property (
+    id INTEGER PRIMARY KEY,
+    compound_id INTEGER NOT NULL REFERENCES compound (id),
+    property_name_id INTEGER NOT NULL REFERENCES property_name (id),
+    value REAL NOT NULL
+);
+CREATE TABLE rule_environment_statistics (
+    id INTEGER PRIMARY KEY,
+    rule_environment_id INTEGER NOT NULL REFERENCES rule_environment (id),
+    property_name_id INTEGER NOT NULL REFERENCES property_name (id),
+    count INTEGER NOT NULL,
+    avg FLOAT
+);
+"""
+
+
+@pytest.fixture
+def delta_mmpdb(pair_mmpdb, tmp_path):
+    """Build a minimal mmpdb holding pairs *and* the property values.
+
+    Call it with ``(public_ids, pairs, property_names, values)``, where
+    ``values`` are ``(compound_id, property_name_id, value)`` tuples and both
+    ids are 1-based positions in the two lists; ``statistics`` adds
+    ``(rule_environment_id, property_name_id, count, avg)`` rows for the
+    agreement check. Written directly rather than built by ``mmpdb index``,
+    because the point of these tests is to pin a chosen pair of values and the
+    sign of the difference between them, which a real build cannot be asked for.
+    """
+    import sqlite3
+
+    def build(public_ids, pairs, property_names, values, statistics=(),
+              name="deltas.mmpdb"):
+        path = pair_mmpdb(public_ids, pairs, name=name)
+        with sqlite3.connect(path) as db:
+            db.executescript(_PROPERTY_SCHEMA)
+            db.executemany(
+                "INSERT INTO property_name VALUES (?, ?)",
+                list(enumerate(property_names, start=1)),
+            )
+            db.executemany(
+                "INSERT INTO compound_property (compound_id, property_name_id, "
+                "value) VALUES (?, ?, ?)",
+                list(values),
+            )
+            db.executemany(
+                "INSERT INTO rule_environment_statistics (rule_environment_id, "
+                "property_name_id, count, avg) VALUES (?, ?, ?, ?)",
+                list(statistics),
+            )
+        return path
+
+    return build
+
+
 @pytest.fixture(scope="session")
 def chembl_db() -> Path:
     if not CHEMBL_FIXTURE.exists():

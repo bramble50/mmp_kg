@@ -47,6 +47,11 @@ Document               node               ``chembl_id`` (key), the ChEMBL docume
 IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds; read it
                                           undirected, ``-[:IS_MMP_OF]-``. Carries
                                           ``context_count``; see `Matched pairs`_
+PROPERTY_DELTA         Compound->Compound one per (matched pair, property, document set):
+                                          ``base_property``, ``scale``, ``delta``,
+                                          ``property_name``, ``document_key``; directed in
+                                          IS_MMP_OF's canonical order, which is what gives
+                                          the sign; see `Property deltas`_
 IS_FRAGMENT_OF         Compound->Fragment
 IS_IN_ENVIRONMENT      Fragment->Env
 HAS_PARENT_ENVIRONMENT Env->Env           child (specific) -> parent (general); see
@@ -186,9 +191,55 @@ this build, a lookup by rule environment takes 203 ms and 528,865 dbHits
 unindexed against 1.8 ms and 20 indexed. The anchored "what changed between a
 and b" query needs none, being served by the ``Compound.public_id`` constraint.
 
-The per-pair property **deltas** are not carried: they come from mmpdb's
-``compound_property`` table, which this pipeline does not query, and are
-separately planned. ``MEASURED_PAIR`` is the relationship they will live on.
+The per-pair property **deltas** are not carried here; see `Property deltas`_
+for where they are and why.
+
+Property deltas
+---------------
+
+``PROPERTY_DELTA`` carries what a transformation did to a measured property:
+one relationship per (matched pair, property, document set), 53,599 of them in
+the build from CHEMBL3301361, from mmpdb's ``compound_property`` table joined
+to itself over the two compounds of a pair.
+
+The arrow follows the same canonical ordering as ``IS_MMP_OF`` -- the two
+``public_id`` values compared as strings, lower first -- and ``delta`` is the
+head's value minus the tail's, so the sign reads off the arrow. Compound
+``211456`` was measured at -1.15 for ``3301363_LogD7.4_none_none`` and compound
+``89786`` at 4.0, giving ``(211456)-[{delta: 5.15}]->(89786)``. This is
+deliberately not mmpdb's direction, which ``MEASURED_PAIR`` keeps: a delta
+belongs to the unordered pair, not to one ``pair`` row.
+
+.. code-block:: cypher
+
+    MATCH (a:Compound {public_id: '211456'})-[r:PROPERTY_DELTA]->(b:Compound)
+    WHERE r.base_property = '3301363_LogD7.4_none_none' AND r.scale = 'raw'
+    RETURN b.public_id, r.delta ORDER BY r.delta DESC
+
+Matched undirected, a relationship whose *other* end is the anchor has to have
+its delta negated, the stored sign being relative to the canonical order rather
+than to the compound asked about; the README gives that query.
+
+The deltas are **not** on ``MEASURED_PAIR``, which exists per rule environment,
+constant and radius: a delta varies with none of those, and writing it there
+would store 753,054 values in place of 53,599.
+
+4,392 of the 21,481 matched pairs carry no delta, their compounds sharing no
+measured property; the export reports that count. Censored measurements are
+dropped before the properties file is written, so a missing delta can also mean
+a value that was measured only as a bound. That ambiguity is recorded, not
+resolved.
+
+The deltas and ``MMP_RULE_ENVIRONMENT``'s statistics are loaded independently,
+neither derived from the other, so they cross-check: on this build all 674,873
+statistics agree with the deltas they were computed over, to within 1e-9
+relative, with the largest difference exactly 0. Most are over a single delta
+(median ``count`` 1); the 165 over 20 or more agree exactly as well.
+
+One index is created, on ``PROPERTY_DELTA(base_property, scale, delta)``: an
+unanchored lookup by property and threshold takes 143,175 dbHits unindexed
+against 849 indexed, while the compound-anchored shape is 644 either way. The
+README gives the queries and the full measurements.
 
 The environment hierarchy
 -------------------------

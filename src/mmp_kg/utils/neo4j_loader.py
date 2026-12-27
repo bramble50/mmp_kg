@@ -51,6 +51,12 @@ _KEY_PROPERTY = {
 #: they appear in the merge pattern. Which of them a given frame uses is taken
 #: from the frame's own columns, so a frame carrying no document provenance is
 #: keyed exactly as it was before provenance existed.
+#:
+#: This is the default. An entry of ``NODE_EDGE_SPEC`` may give ``merge_keys``
+#: of its own where its identity is not covered here, as ``PROPERTY_DELTA``
+#: does: it is one relationship per (pair, property), and ``property_name`` is
+#: not a key for any other relationship -- ``MMP_RULE_ENVIRONMENT`` carries it
+#: too, but keyed on ``rule_key``, which already encodes it.
 MERGE_KEY_PROPERTIES = (
     "rule_key",
     # MEASURED_PAIR's identity. The constant is part of it, not decoration: in
@@ -299,6 +305,26 @@ def create_constraints(driver: Driver, settings: Settings | None = None) -> None
         session.run(
             "CREATE INDEX measured_pair_rule_environment IF NOT EXISTS "
             "FOR ()-[r:MEASURED_PAIR]-() ON (r.rule_environment_key)"
+        ).consume()
+        # PROPERTY_DELTA is read in two shapes. One is anchored on a compound
+        # ("what changed around A"), and the Compound.public_id constraint
+        # already serves it. The other asks the whole graph for the pairs whose
+        # delta in one property crosses a threshold, which is a relationship
+        # type scan without an index.
+        #
+        # Measured on the CHEMBL3301361 build, 53,599 relationships, for
+        # base_property = '3301363_LogD7.4_none_none', scale = 'raw',
+        # delta > 2.0 (848 matches):
+        #
+        # - unanchored: 143,175 dbHits scanning the type, 849 with this index
+        #   (DirectedRelationshipTypeScan becomes DirectedRelationshipIndexSeek)
+        # - compound-anchored: 644 dbHits either way, so the index neither helps
+        #   nor hurts that shape
+        #
+        # The index took 0.5 s to build over the whole set.
+        session.run(
+            "CREATE INDEX property_delta_base_scale_value IF NOT EXISTS "
+            "FOR ()-[r:PROPERTY_DELTA]-() ON (r.base_property, r.scale, r.delta)"
         ).consume()
     _logger.info("Constraints and indexes are in place")
 
@@ -923,7 +949,16 @@ def load_frames(
                 # the rule at once and one SET replaces all their statistics
                 # while leaving the document labels in place. Giving it
                 # UNATTRIBUTED makes it its own relationship instead.
-                if "rule_key" in properties and provenance.DOCUMENT_KEY not in properties:
+                #
+                # Which relationships that applies to is declared in
+                # ``provenance.DOCUMENT_KEYED_QUERIES`` rather than inferred
+                # from a column: a pair delta is keyed on the document set for
+                # the same reason a statistic is -- the values it is computed
+                # from are a function of the build -- but it carries no
+                # ``rule_key`` to be recognised by, so the old test let an
+                # unattributed delta overwrite an attributed one.
+                if (item["query"] in provenance.DOCUMENT_KEYED_QUERIES
+                        and provenance.DOCUMENT_KEY not in properties):
                     frame = frame.assign(
                         **{provenance.DOCUMENT_KEY: provenance.UNATTRIBUTED}
                     )
@@ -933,7 +968,16 @@ def load_frames(
                         "keyed as %r so they cannot overwrite attributed ones",
                         item["query"], provenance.UNATTRIBUTED,
                     )
-                merge_keys = [k for k in MERGE_KEY_PROPERTIES if k in properties]
+                # A spec entry may name its own keys. PROPERTY_DELTA does,
+                # because ``property_name`` is part of its identity and is not
+                # in the default list: without it every property's delta for one
+                # pair merges into a single relationship, and the loader's count
+                # -- of input rows whose endpoints matched, not of
+                # relationships written -- would report that as a complete load.
+                merge_keys = [
+                    k for k in item.get("merge_keys", MERGE_KEY_PROPERTIES)
+                    if k in properties
+                ]
                 query = edge_query(
                     item["type"], item["start"], item["end"], properties, merge_keys
                 )

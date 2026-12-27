@@ -48,6 +48,12 @@ PARENT_GAP_QUERY = "get_environment_parent_gaps"
 CONSTANT_GAP_QUERY = "get_pairs_with_unresolvable_constants"
 #: The per-``pair``-row export, which the constant check guards.
 MEASURED_PAIR_QUERY = "get_compound_measured_pair_edges"
+#: The per-(pair, property) deltas, and the two checks reported beside them:
+#: the pairs that share no property and so can have none, and the agreement
+#: between mmpdb's rule statistics and the deltas they were computed over.
+PAIR_DELTA_QUERY = "get_compound_property_delta_edges"
+DELTA_GAP_QUERY = "get_pairs_without_shared_properties"
+STATISTIC_AGREEMENT_QUERY = "get_statistic_delta_agreement"
 
 # Graph elements exported from the mmpdb database, in load order.
 # ``query`` names a template in mmp_kg.connectors.mmpdb_sql.QUERIES.
@@ -64,6 +70,15 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     # after the Compound nodes above, so both endpoints exist.
     {"kind": "edges", "type": "MEASURED_PAIR", "query": "get_compound_measured_pair_edges",
      "start": "Compound", "end": "Compound"},
+    # One per (unordered compound pair, shared property). ``merge_keys`` is
+    # given explicitly: without ``property_name`` in it every property's delta
+    # for one pair would merge into a single relationship, and because the
+    # loader counts the input rows whose endpoints matched -- not the
+    # relationships written -- that would be reported as a complete load.
+    # ``document_key`` is appended by the default list; see MERGE_KEY_PROPERTIES.
+    {"kind": "edges", "type": "PROPERTY_DELTA", "query": PAIR_DELTA_QUERY,
+     "start": "Compound", "end": "Compound",
+     "merge_keys": ("property_name", provenance.DOCUMENT_KEY)},
     {"kind": "edges", "type": "IS_FRAGMENT_OF", "query": "get_compound_fragment_edges",
      "start": "Compound", "end": "Fragment"},
     {"kind": "edges", "type": "IS_IN_ENVIRONMENT", "query": "get_fragment_environment_edges",
@@ -797,6 +812,94 @@ def report_environment_parent_gaps(mmpdb) -> int:
     return len(gaps)
 
 
+def report_pairs_without_deltas(mmpdb) -> int:
+    """Log how many matched pairs share no property, so have no delta.
+
+    A delta needs both compounds to have a value for the same property. Where
+    they share none there is nothing to compute, and the export is simply
+    shorter than the number of pairs -- which looks the same as rows going
+    missing. Counting the gap is what tells the two apart, and the number bounds
+    how much supervision the graph can offer.
+
+    Returns the number of pairs with no shared property.
+    """
+    gaps = mmpdb.make_query(DELTA_GAP_QUERY)
+    pairs = len(mmpdb.make_query("get_compound_compound_edges"))
+    if gaps.empty:
+        _logger.info(
+            "Pair deltas: every one of the %d matched pairs shares at least one "
+            "property, so every pair has a delta", pairs,
+        )
+        return 0
+    share = 100.0 * len(gaps) / pairs if pairs else 0.0
+    _logger.warning(
+        "Pair deltas: %d of %d matched pairs (%.1f%%) share no property at all, "
+        "so no delta exists for them in any property. They are structurally "
+        "matched pairs with nothing measured in common. Example: %s / %s",
+        len(gaps), pairs, share, gaps.iloc[0]["start_id"], gaps.iloc[0]["end_id"],
+    )
+    return len(gaps)
+
+
+def report_statistic_delta_agreement(mmpdb, rel_tol: float = 1e-9) -> dict:
+    """Check each rule statistic against the deltas it was computed over.
+
+    ``mmpdb index`` computes ``rule_environment_statistics`` from the same
+    measurements these deltas come from, so for a statistic with ``count = n``
+    the mean of the corresponding deltas must equal its ``avg``. Neither side is
+    derived from the other here -- the statistics are not recomputed and the
+    deltas are not read off the statistics -- so the agreement is evidence that
+    both describe the same data, and a disagreement is a finding rather than
+    something to reconcile silently.
+
+    The comparison is in mmpdb's own direction (compound1 to compound2, the
+    rule's from-fragment to its to-fragment), which is the direction mmpdb
+    computed in. The exported relationship runs in the lexicographic direction
+    instead, so a check against the graph must re-sign each delta; README.rst
+    carries that query.
+
+    Returns the counts, and never raises: a mismatch is reported, not acted on.
+    """
+    frame = mmpdb.make_query(STATISTIC_AGREEMENT_QUERY)
+    if frame.empty:
+        _logger.info("Pair deltas: no rule statistics to check against")
+        return {"statistics": 0, "count_mismatches": 0, "mean_mismatches": 0,
+                "missing": 0, "max_difference": 0.0}
+
+    missing = int(frame["delta_count"].isna().sum())
+    present = frame[frame["delta_count"].notna()]
+    count_mismatches = int((present["delta_count"] != present["stat_count"]).sum())
+    difference = (present["delta_mean"] - present["stat_avg"]).abs()
+    tolerance = present["stat_avg"].abs().clip(lower=1.0) * rel_tol
+    mean_mismatches = int((difference > tolerance).sum())
+    max_difference = float(difference.max()) if len(difference) else 0.0
+
+    result = {
+        "statistics": len(frame),
+        "count_mismatches": count_mismatches,
+        "mean_mismatches": mean_mismatches,
+        "missing": missing,
+        "max_difference": max_difference,
+    }
+    if count_mismatches or mean_mismatches or missing:
+        _logger.warning(
+            "Pair deltas: %d of %d rule statistics do not agree with the deltas "
+            "they were computed over (%d differ in count, %d in mean, %d have no "
+            "deltas at all; largest difference %g). They come from the same "
+            "measurements, so this is a finding and not a rounding artefact.",
+            count_mismatches + mean_mismatches + missing, len(frame),
+            count_mismatches, mean_mismatches, missing, max_difference,
+        )
+    else:
+        _logger.info(
+            "Pair deltas: all %d rule statistics agree with the deltas they were "
+            "computed over -- same count, and the mean of the deltas equals avg "
+            "to within %g relative (largest difference %g)",
+            len(frame), rel_tol, max_difference,
+        )
+    return result
+
+
 class UnresolvableConstant(ValueError):
     """A ``pair`` row names a constant the database does not hold.
 
@@ -880,6 +983,10 @@ def export_graph_elements(
 
     if MEASURED_PAIR_QUERY in frames:
         require_resolvable_constants(mmpdb)
+
+    if PAIR_DELTA_QUERY in frames:
+        report_pairs_without_deltas(mmpdb)
+        report_statistic_delta_agreement(mmpdb)
 
     if documents is not None:
         provenance.attach(frames, documents)
