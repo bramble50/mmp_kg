@@ -280,6 +280,97 @@ class ConflictingPairProperties(RuntimeError):
     """
 
 
+class RowsNotWritten(RuntimeError):
+    """Fewer rows reached the graph than the batch held.
+
+    ``load_frames`` used to count the rows it *sent*, so a batch whose endpoints
+    matched nothing was reported as a complete load. The generated query now
+    returns its own count, which is the number of rows whose endpoints were
+    found and whose node or relationship was merged, and a shortfall is this.
+
+    The usual cause is an endpoint missing from the graph: a key present in an
+    edge frame but not in the node frame it refers to, or the two frames
+    disagreeing on the key's *type*, which a CSV round trip does when one is
+    read with a default ``pd.read_csv``.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        query: str,
+        expected: int,
+        written: int,
+        batch: list[dict],
+    ) -> None:
+        self.name = name
+        self.query = query
+        self.expected = expected
+        self.written = written
+        missing = expected - written
+        example = ""
+        if batch:
+            row = batch[0]
+            keys = [k for k in ("start_id", "end_id") if k in row] or list(row)[:1]
+            shown = ", ".join(f"{k}={row[k]!r} ({type(row[k]).__name__})" for k in keys)
+            example = f" The batch's first row is {shown}."
+        super().__init__(
+            f"{name}: {written} of {expected} rows reached the graph from "
+            f"{query}, so {missing} did not. An endpoint is missing from the "
+            f"graph, or the node frame and this frame disagree on the key's "
+            f"type.{example} Nothing is rolled back: the rows that did land are "
+            f"written."
+        )
+
+
+#: The opening clause every generated query starts with, which
+#: :func:`_counting_query` rewrites so each input row keeps an identity.
+_UNWIND_ROWS = "UNWIND $rows AS row\n"
+
+
+def _counting_query(query: str, variable: str) -> str:
+    """``query`` rewritten to count the input rows that reached the graph.
+
+    The batch is unwound **by index**, and the count is of distinct indices
+    rather than of the bound node or relationship. Counting the binding is
+    wrong, because ``MERGE`` binds an existing match the way ``MATCH`` does: if
+    the graph already holds two parallel relationships between one pair of
+    nodes that satisfy the merge key, one input row yields two rows, and a batch
+    of (A, B) and (A, missing) returns 2 for 2 inputs -- the missing endpoint
+    masked by the duplicate. Verified against a live server on
+    ``HAS_PARENT_ENVIRONMENT``, whose merge key is empty, with two parallel
+    relationships planted: the binding count returned 2 of 2 and raised nothing,
+    and a single input row with two matches returned 2 for 1 row sent.
+
+    Parallel relationships are not hypothetical here: ``edge_query``'s own
+    docstring contemplates them, mmp_kg 0.1 loaded this graph with the bulk
+    importer, which does not de-duplicate, and a graph may predate any of this.
+
+    Counting distinct indices also keeps two identical input rows distinct,
+    where counting bindings would fold them together.
+
+    Being an aggregate, the query returns one record per batch, holding the
+    number of input positions whose ``MATCH`` succeeded -- which is what
+    ``load_frames`` reads, with ``single()``. It costs no extra round trip,
+    unlike reading the rows back, which would double the round trips on the
+    largest frames to learn what the write itself can report. It is
+    also exact where the result summary's counters are not: those cannot tell an
+    idempotent reload from a total failure, reporting
+    ``relationships_created=0`` either way and, for a query carrying no ``SET``,
+    ``properties_set=0`` as well.
+    """
+    if not query.startswith(_UNWIND_ROWS):
+        raise ValueError(
+            f"a generated query must start with {_UNWIND_ROWS!r} so its rows can "
+            f"be counted by input position; this one starts {query[:40]!r}"
+        )
+    indexed = (
+        "UNWIND range(0, size($rows) - 1) AS input_index\n"
+        "WITH input_index, $rows[input_index] AS row\n"
+        + query[len(_UNWIND_ROWS):]
+    )
+    return f"{indexed}\nRETURN count(DISTINCT input_index) AS written"
+
+
 class UnreadablePairFrame(ValueError):
     """A cell of a matched-pair frame cannot be read as the property it names.
 
@@ -813,15 +904,23 @@ def load_frames(
                 name = item["type"]
 
             count = 0
+            counting = _counting_query(query, "n" if item["kind"] == "nodes" else "r")
             with driver.session(database=settings.neo4j_database) as session:
                 for batch in _batches(frame, settings.batch_size):
-                    # consume() before counting: session.run() can return
-                    # before the implicit transaction has committed, and a
-                    # failure on an unprocessed result is suppressed when the
-                    # session closes, which would report a successful load
-                    # that never happened.
-                    session.run(query, rows=batch).consume()
-                    count += len(batch)
+                    # The query returns its own count, so this is what the
+                    # server wrote rather than what was sent, at no extra round
+                    # trip. Reading the value also consumes the result:
+                    # session.run() can return before the implicit transaction
+                    # has committed, and a failure on an unprocessed result is
+                    # suppressed when the session closes, which would report a
+                    # successful load that never happened.
+                    record = session.run(counting, rows=batch).single()
+                    landed = 0 if record is None else record["written"]
+                    if landed != len(batch):
+                        raise RowsNotWritten(
+                            name, item["query"], len(batch), landed, batch
+                        )
+                    count += landed
                     _logger.info("  %s: %d/%d", name, count, len(frame))
             written[item["query"]] = count
             _logger.info("Loaded %d %s", count, name)

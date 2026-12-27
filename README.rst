@@ -273,8 +273,10 @@ they arrived with. Retyping them would be worse than useless: the endpoints are
 looked up against ``Compound.public_id``, and the node frame keeps whatever type
 *it* has, so stringifying only the pair columns makes the directed ``MATCH``
 look for ``'10'`` where the node was stored as ``10``, match nothing, and write
-no relationship -- while the load still reports every row, because it counts the
-rows it submits rather than the ones the server wrote.
+no relationship. The load used to report every row regardless, because it
+counted the rows it submitted; it now counts what the server merged and refuses a
+short batch, so this mistake is reported rather than hidden -- see
+`What the loader's counts mean`_.
 
 **Read every export with an explicit string dtype**, so the node keys and the
 pair endpoints stay the same type and a leading zero survives the round trip:
@@ -418,6 +420,67 @@ and every query above are anchored on ``(:Compound {public_id: ...})``, which
 the existing ``compound_public_id_unique`` constraint already serves; the
 expansion from that node walks the relationship store, which no relationship
 index participates in.
+
+What the loader's counts mean
+=============================
+
+``load_frames`` returns, and logs, the number of rows **the server merged** for
+each element, not the number it sent. The two differ whenever a row's endpoints
+are not in the graph: ``edge_query`` MATCHes both endpoints before the MERGE, so
+such a row writes nothing. Until this changed the loader added the whole batch to
+its tally anyway, and a load that wrote not one relationship reported every row
+as loaded.
+
+Each generated query now unwinds the batch **by index** and ends with
+``RETURN count(DISTINCT input_index)``. Being an aggregate, it returns **one
+record per batch**, holding the number of input positions whose MATCH succeeded.
+That is exact and costs no extra round trip. A batch whose count
+does not equal its length raises ``RowsNotWritten``, naming the element, the
+shortfall and the first row's key and type:
+
+Counting the bound relationship instead would not be exact. ``MERGE`` binds an
+existing match the way ``MATCH`` does, so where the graph already holds two
+parallel relationships satisfying the merge key, one input row comes back twice
+-- and a batch of (A, B) and (A, missing) returns 2 for 2 inputs, the missing
+endpoint masked by the duplicate. Verified on a live server against
+``HAS_PARENT_ENVIRONMENT``, whose merge key is empty: with two parallel
+relationships planted, the binding count returned 2 of 2 and raised nothing,
+while the indexed count returns 1 of 2 and raises. Nothing in this loader creates
+a parallel relationship -- ``MERGE`` is precisely what cannot -- but mmp_kg 0.1
+loaded with the bulk importer, which does not de-duplicate, and a graph may
+predate all of this.
+
+.. code-block:: text
+
+    IS_MMP_OF: 0 of 1 rows reached the graph from get_compound_compound_edges,
+    so 1 did not. An endpoint is missing from the graph, or the node frame and
+    this frame disagree on the key's type. The batch's first row is
+    start_id='CHEMBL123' (str). Nothing is rolled back: the rows that did land
+    are written.
+
+Two things to know about that refusal:
+
+- **It is not a rollback.** Every batch is its own auto-commit transaction, so
+  the rows written before the short batch stay written. Fix the frames and load
+  again; the load is idempotent.
+- **The export already filters the rows that would trip it**, which is why a
+  normal run never does. Roots and unused parents are dropped from the
+  environment hierarchy before it reaches the loader. A shortfall therefore means
+  the frames are inconsistent -- most often an edge frame naming a key its node
+  frame does not contain, or the two disagreeing on the key's *type* after a CSV
+  round trip.
+
+The result summary's counters are not used for this. They cannot tell a complete
+failure from an idempotent reload: measured against a live server, a two-row
+batch reports ``relationships_created=1, properties_set=1`` on the first load and
+``0, 1`` on an identical reload, and for the three queries that carry no ``SET``
+at all -- ``IS_FRAGMENT_OF``, ``IS_IN_ENVIRONMENT`` and
+``HAS_PARENT_ENVIRONMENT`` -- a reload reports ``0, 0``, exactly what a batch
+matching nothing reports.
+
+Reading the written count back with a second query would also work, but it would
+double the round trips on the largest frames (``MMP_RULE_ENVIRONMENT`` is 674,873
+rows in the CHEMBL3301361 build) to learn what the write itself can report.
 
 The environment hierarchy
 =========================

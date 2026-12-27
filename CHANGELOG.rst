@@ -5,6 +5,48 @@ Changelog
 Unreleased
 ==========
 
+A load reports what the server wrote
+------------------------------------
+
+- ``load_frames`` counted the rows it *submitted* and reported them as loaded.
+  ``edge_query`` MATCHes both endpoints before the MERGE, so a row whose
+  endpoint is not in the graph writes nothing -- and a load where that was true
+  of every row reported every row as written, raising nothing. The number was
+  not evidence that anything had been written at all.
+- Each generated query now unwinds its batch **by index** and ends with
+  ``RETURN count(DISTINCT input_index)``. Being an aggregate it returns one
+  record per batch, holding the number of input positions whose MATCH succeeded.
+  ``load_frames`` returns and logs that, so its number is the server's. It costs
+  no extra round trip.
+- Counting the bound node or relationship instead is not exact, and the
+  difference hides exactly the loss this change exists to surface. ``MERGE``
+  binds an existing match the way ``MATCH`` does, so where the graph already
+  holds two parallel relationships satisfying the merge key, one input row comes
+  back twice: a batch of (A, B) and (A, missing) returns 2 for 2 inputs and
+  raises nothing. Verified on a live server against ``HAS_PARENT_ENVIRONMENT``,
+  whose merge key is empty. Nothing in this loader creates a parallel
+  relationship -- ``MERGE`` is what cannot -- but mmp_kg 0.1 loaded with the bulk
+  importer, which does not de-duplicate. Counting distinct input positions also
+  keeps two identical input rows distinct.
+- A batch that comes back short now raises ``RowsNotWritten``, naming the
+  element, the shortfall and the first row's key and its Python type -- the type
+  being the tell for the commonest cause, a node frame and an edge frame
+  disagreeing on the key's type after a CSV round trip. The refusal is not a
+  rollback: each batch is its own auto-commit transaction, so rows written
+  before the short batch stay written, and loading again once the frames are
+  fixed is safe.
+- The result summary's counters are not used for this: they cannot tell a total
+  failure from an idempotent reload. Measured on a live server, an identical
+  reload reports ``relationships_created=0, properties_set=1``, and for the three
+  queries carrying no ``SET`` -- ``IS_FRAGMENT_OF``, ``IS_IN_ENVIRONMENT``,
+  ``HAS_PARENT_ENVIRONMENT`` -- it reports ``0, 0``, which is exactly what a
+  batch matching nothing reports.
+- **A behaviour documented in the environment-hierarchy work changes.** A parent
+  row naming an environment that is not a node used to be dropped silently and
+  counted as sent; it is now refused. The test that pinned that behaviour has
+  been rewritten to assert the refusal, covering the same scenario. A normal run
+  is unaffected, the export filtering roots and unused parents itself.
+
 Matched pairs are undirected
 ----------------------------
 
