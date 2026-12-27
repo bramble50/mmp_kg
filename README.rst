@@ -536,10 +536,17 @@ CHEMBL3301361 build by heavy-atom arithmetic -- a compound is its constant plus
 its variable fragment, so if ``compound1`` is the from side then
 ``clean_num_heavies(c1) - num_heavies(from)`` and
 ``clean_num_heavies(c2) - num_heavies(to)`` are both the constant's size, and so
-equal. Of 264,432 rows, 264,426 satisfy that and **none** satisfies the opposite
-assignment. The 6 that satisfy neither are one compound pair under a hydrogen
-substitution (``[*:1][H]``, whose ``num_heavies`` is 0), where the arithmetic
-cannot settle it either way.
+equal. Of 264,432 rows, 264,426 satisfy that and **none satisfies only the
+opposite** assignment. The 6 that satisfy neither are one compound pair under a
+hydrogen substitution (``[*:1][H]``, whose ``num_heavies`` is 0), where the
+arithmetic cannot settle it either way.
+
+"Only" matters: where the from and to fragments have the same heavy-atom count,
+swapping them leaves the balance unchanged, so the row satisfies both
+assignments and distinguishes nothing. That is 66,798 rows here -- exactly the
+66,798 with equal from/to counts. The evidence is the remaining **197,628 rows
+(74.7%) that satisfy the from/to assignment and not its reverse**, against none
+the other way about.
 
 ``IS_MMP_OF``'s direction was an artefact *because the rule was discarded*: with
 nothing on the edge to say what changed, which compound came first carried no

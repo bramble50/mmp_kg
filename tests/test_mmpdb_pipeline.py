@@ -529,3 +529,52 @@ def test_measured_pair_keeps_every_radius(pair_mmpdb):
     assert len(edges) == 2
     assert sorted(edges["radius"]) == [0, 3]
     assert len(set(edges["rule_environment_key"])) == 2
+
+
+def test_a_pair_with_no_constant_is_refused_not_dropped(pair_mmpdb, tmp_path):
+    """A row the inner join would drop is named, not lost.
+
+    ``pair.constant_id`` is the one of the four columns mmpdb leaves nullable --
+    ``constant_id INTEGER REFERENCES constant_smiles(id)``, against NOT NULL on
+    the other three -- so a row can name no constant, or a constant the database
+    does not hold. ``MEASURED_PAIR`` is keyed on the constant, so such a row can
+    be neither exported nor written: the join drops it with nothing raised, and
+    a LEFT JOIN would write a null merge key.
+
+    Nothing downstream would show the loss. ``IS_MMP_OF``'s ``context_count``
+    comes from ``pair`` alone and still counts the missing context, so the graph
+    claims more contexts than it holds, and the loader cannot catch it either --
+    the row is gone before any batch is sent.
+    """
+    path = pair_mmpdb(("A", "B"), [(1, 1, 2, None)])
+    db = get_dbase("mmpdb", db_path=path)
+
+    # The export itself drops it, which is the whole problem.
+    assert len(db.make_query("get_compound_measured_pair_edges")) == 0
+    # while IS_MMP_OF still counts the context
+    assert list(db.make_query("get_compound_compound_edges")["context_count"]) == [1]
+
+    with pytest.raises(mmpdb_utils.UnresolvableConstant) as excinfo:
+        mmpdb_utils.require_resolvable_constants(db)
+
+    message = str(excinfo.value)
+    assert "pair id 1" in message            # the offending row is named
+    assert "A -> B" in message
+    assert "IS_MMP_OF would still count" in message
+
+
+def test_the_export_refuses_a_pair_with_no_constant(pair_mmpdb, settings):
+    """The check runs as part of the export, not only when called directly."""
+    path = pair_mmpdb(("A", "B"), [(1, 1, 2, 1), (2, 1, 2, None)])
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                 if i["query"] == mmpdb_utils.MEASURED_PAIR_QUERY)
+
+    with pytest.raises(mmpdb_utils.UnresolvableConstant, match="pair id 2"):
+        mmpdb_utils.export_graph_elements(path, settings, spec=spec)
+
+
+def test_a_complete_export_passes_the_constant_check(pair_mmpdb):
+    """The guard does not fire on rows that do resolve."""
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    mmpdb_utils.require_resolvable_constants(db)   # must not raise
+    assert len(db.make_query("get_compound_measured_pair_edges")) == len(_PAIR_ROWS)

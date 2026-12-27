@@ -67,8 +67,12 @@ A load reports what the server wrote
   rule's from-fragment and ``compound2_id`` its to-fragment, so the arrow is the
   direction the transformation applies in. Verified by heavy-atom arithmetic on
   this build: of 264,432 rows, 264,426 are consistent with that assignment and
-  none with the opposite; the 6 that fit neither are one compound pair under a
-  hydrogen substitution, where the arithmetic cannot settle it. ``IS_MMP_OF``'s
+  none with *only* the opposite. 66,798 are consistent with both, those being
+  the rows whose from and to fragments have equal heavy-atom counts, so swapping
+  them changes nothing; the evidence is the 197,628 (74.7%) consistent with the
+  from/to assignment and not its reverse, against none the other way about. The
+  6 that fit neither are one compound pair under a hydrogen substitution, where
+  the arithmetic cannot settle it. ``IS_MMP_OF``'s
   direction was an artefact *because the rule was discarded*; with the rule on
   the relationship the direction carries meaning, and discarding it would lose
   information.

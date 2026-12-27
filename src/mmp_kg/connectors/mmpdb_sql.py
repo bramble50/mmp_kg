@@ -238,6 +238,13 @@ QUERIES: dict[str, str] = {
     # substitution (``[*:1][H]``, whose ``num_heavies`` is 0), where the
     # arithmetic cannot settle it either way.
     #
+    # "only" is the load-bearing word. Where the from and to fragments have the
+    # same heavy-atom count, swapping them leaves the balance unchanged, so the
+    # row fits both assignments and discriminates nothing: 66,798 rows here,
+    # exactly those with equal from/to counts. The evidence is the other 197,628
+    # (74.7%), which fit the from/to assignment and not its reverse, against
+    # none the other way about.
+    #
     # This is why MEASURED_PAIR is directed where IS_MMP_OF is not. IS_MMP_OF's
     # direction was an artefact *because the rule was discarded*: with nothing
     # on the edge to say what changed, which compound came first carried no
@@ -271,6 +278,30 @@ QUERIES: dict[str, str] = {
         JOIN rule_smiles rs_from ON rs_from.id = r.from_smiles_id
         JOIN rule_smiles rs_to ON rs_to.id = r.to_smiles_id
         JOIN environment_fingerprint ef ON ef.id = re.environment_fingerprint_id
+    """,
+    # Pairs whose constant does not resolve, for validation before export.
+    #
+    # ``pair.constant_id`` is the one column of the four that mmpdb leaves
+    # nullable -- "constant_id INTEGER REFERENCES constant_smiles(id)", against
+    # NOT NULL on rule_environment_id, compound1_id and compound2_id -- and a
+    # dangling id is possible besides. Either way the inner join above drops the
+    # row, so the export would be short with nothing raised, and the loader
+    # cannot see it: the row is gone before any batch is sent.
+    #
+    # The constant is part of MEASURED_PAIR's merge key, so a LEFT JOIN is not
+    # the answer either; that would write a null key. There is nothing to do
+    # with such a row but refuse it and name it.
+    "get_pairs_with_unresolvable_constants": """
+        SELECT p.id          AS pair_id,
+               cp1.public_id AS compound1,
+               cp2.public_id AS compound2,
+               p.constant_id AS constant_id
+        FROM pair p
+        JOIN compound cp1 ON cp1.id = p.compound1_id
+        JOIN compound cp2 ON cp2.id = p.compound2_id
+        LEFT JOIN constant_smiles cs ON cs.id = p.constant_id
+        WHERE cs.id IS NULL
+        ORDER BY p.id
     """,
     # Compound -> Fragment : IS_FRAGMENT_OF
     # NB: the direction is Compound -> Fragment, as in mmp_kg 0.1, because the
