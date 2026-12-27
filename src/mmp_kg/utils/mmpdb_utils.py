@@ -48,8 +48,11 @@ PARENT_GAP_QUERY = "get_environment_parent_gaps"
 CONSTANT_GAP_QUERY = "get_pairs_with_unresolvable_constants"
 #: The per-``pair``-row export, which the constant check guards.
 MEASURED_PAIR_QUERY = "get_compound_measured_pair_edges"
-#: The compound-to-scaffold export, which the constant check guards too: its
-#: end node is keyed on the constant's SMILES.
+#: The compound-to-scaffold export, which the constant check guards too --
+#: its end node is keyed on the constant's SMILES. Kept free of colons,
+#: because Sphinx reads the text before a colon in one of these comments
+#: as the value's type, and nitpick mode then fails the build on the
+#: class it cannot find.
 CONSTANT_EDGE_QUERY = "get_compound_constant_edges"
 
 # Graph elements exported from the mmpdb database, in load order.
