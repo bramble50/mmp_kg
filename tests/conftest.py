@@ -78,7 +78,11 @@ CREATE TABLE pair (
     compound2_id INTEGER NOT NULL REFERENCES compound (id),
     constant_id INTEGER
 );
-CREATE TABLE constant_smiles (id INTEGER PRIMARY KEY, smiles VARCHAR(255) NOT NULL);
+-- ``smiles`` is nullable, as mmpdb declares it: "smiles VARCHAR(255)",
+-- with no NOT NULL. Verified against a database built by mmpdb 3.1.6. This
+-- fixture asserted NOT NULL until the scaffold work needed a row without a
+-- SMILES, which mmpdb's own schema allows and the export has to refuse.
+CREATE TABLE constant_smiles (id INTEGER PRIMARY KEY, smiles VARCHAR(255));
 CREATE TABLE rule_smiles (
     id INTEGER PRIMARY KEY,
     smiles VARCHAR(255) NOT NULL,

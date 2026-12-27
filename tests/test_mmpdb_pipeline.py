@@ -603,3 +603,138 @@ def test_a_pair_whose_constant_was_deleted_is_refused_too(pair_mmpdb):
 
     with pytest.raises(mmpdb_utils.UnresolvableConstant, match="pair id 2"):
         mmpdb_utils.require_resolvable_constants(db)
+
+
+# --------------------------------------------------- scaffolds (constants)
+#
+# mmpdb's ``constant_smiles`` table holds the part of each matched pair that
+# does *not* change -- the scaffold the two compounds share. The graph reached
+# it only as a string property on MEASURED_PAIR, which two compounds cannot be
+# joined on, so "compounds linked through the scaffolds they share" was not
+# true of the graph.
+
+
+def test_constant_nodes_are_the_constants_some_pair_uses(pair_mmpdb):
+    """One node per constant a pair holds, keyed on the SMILES."""
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    nodes = db.make_query("get_constant_nodes")
+
+    assert sorted(nodes["smiles"]) == ["[*:1]constant1", "[*:1]constant2"]
+    assert nodes["smiles"].is_unique
+
+
+def test_a_constant_no_pair_uses_is_not_a_node(pair_mmpdb):
+    """mmpdb writes ``constant_smiles`` during fragmentation, before indexing
+    decides which fragmentations become pairs, so the table can hold a constant
+    no pair uses. It would be a node with no compound attached to it."""
+    path = pair_mmpdb(_PAIR_IDS, _PAIR_ROWS)
+    with sqlite3.connect(path) as conn:
+        conn.execute("INSERT INTO constant_smiles VALUES (99, '[*:1]unused')")
+    db = get_dbase("mmpdb", db_path=path)
+
+    assert "[*:1]unused" not in set(db.make_query("get_constant_nodes")["smiles"])
+
+
+def test_both_compounds_of_a_pair_hold_its_constant(pair_mmpdb):
+    """That is what a matched pair is, so a ``pair`` row gives two links.
+
+    The export is a UNION of the two endpoints rather than a join on one; a
+    join on ``compound1_id`` alone would silently halve the links and leave
+    every compound that is only ever a ``compound2`` with none.
+    """
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    links = sorted(zip(
+        db.make_query("get_compound_constant_edges")["start_id"],
+        db.make_query("get_compound_constant_edges")["end_id"],
+        strict=True,
+    ))
+
+    # '9' and '10' are paired over constant 1; '9' and '100' over constants 1
+    # and 2. Five pair rows, six distinct (compound, scaffold) links.
+    assert links == [
+        ("10", "[*:1]constant1"),
+        ("100", "[*:1]constant1"),
+        ("100", "[*:1]constant2"),
+        ("9", "[*:1]constant1"),
+        ("9", "[*:1]constant2"),
+    ]
+
+
+def test_holding_a_scaffold_is_recorded_once_per_compound(pair_mmpdb):
+    """A compound holds one scaffold across however many pairs, environments
+    and partners, and "holds this scaffold" is one fact however many rows
+    record it. The per-context detail is MEASURED_PAIR's."""
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    links = db.make_query("get_compound_constant_edges")
+
+    assert len(links) == len(links.drop_duplicates(["start_id", "end_id"]))
+    # Constant 1 is held in four of the five pair rows, by three compounds.
+    held = links[links["end_id"] == "[*:1]constant1"]
+    assert sorted(held["start_id"]) == ["10", "100", "9"]
+
+
+def test_a_pair_whose_constant_has_no_smiles_is_refused(pair_mmpdb):
+    """The third case the guard has to catch now the constant is a node.
+
+    ``constant_smiles.smiles`` is nullable in mmpdb's schema -- "smiles
+    VARCHAR(255)", with no NOT NULL -- so a row can resolve and still give no
+    SMILES. ``MEASURED_PAIR`` would carry a null in its merge key and
+    ``get_constant_nodes`` would be asked for a node keyed on nothing, which
+    Neo4j's uniqueness constraint does not constrain.
+    """
+    path = pair_mmpdb(("A", "B"), [(1, 1, 2, 1), (2, 1, 2, 2)])
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE constant_smiles SET smiles = NULL WHERE id = 2")
+    db = get_dbase("mmpdb", db_path=path)
+
+    gaps = db.make_query("get_pairs_with_unresolvable_constants")
+    assert list(gaps["pair_id"]) == [2]
+    # It resolves -- the row is there -- which is what distinguishes this case
+    # from a dangling id, and the refusal says so.
+    assert list(gaps["resolves"]) == [1]
+
+    with pytest.raises(mmpdb_utils.UnresolvableConstant) as excinfo:
+        mmpdb_utils.require_resolvable_constants(db)
+    assert "whose smiles is NULL" in str(excinfo.value)
+
+    # And the node and link exports leave it out rather than keying on nothing.
+    assert list(db.make_query("get_constant_nodes")["smiles"]) == ["[*:1]constant1"]
+    assert set(db.make_query("get_compound_constant_edges")["end_id"]) == {
+        "[*:1]constant1"
+    }
+
+
+def test_the_constant_export_is_guarded_too(pair_mmpdb, settings):
+    """The check runs for the scaffold export, not only for MEASURED_PAIR."""
+    path = pair_mmpdb(("A", "B"), [(1, 1, 2, 1), (2, 1, 2, None)])
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                 if i["query"] == mmpdb_utils.CONSTANT_EDGE_QUERY)
+
+    with pytest.raises(mmpdb_utils.UnresolvableConstant, match="pair id 2"):
+        mmpdb_utils.export_graph_elements(path, settings, spec=spec)
+
+
+def test_the_scaffold_links_match_the_database(built_mmpdb):
+    """Against a database mmpdb built for itself, checked against ``pair``."""
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    nodes = frames["get_constant_nodes"]
+    links = frames["get_compound_constant_edges"]
+    assert not nodes.empty and not links.empty
+
+    with sqlite3.connect(f"file:{built_mmpdb}?mode=ro", uri=True) as db:
+        used = {row[0] for row in db.execute(
+            "SELECT DISTINCT cs.smiles FROM constant_smiles cs "
+            "WHERE cs.id IN (SELECT constant_id FROM pair)")}
+        expected = {tuple(row) for row in db.execute(
+            "SELECT c.public_id, cs.smiles FROM pair p "
+            "JOIN compound c ON c.id = p.compound1_id "
+            "JOIN constant_smiles cs ON cs.id = p.constant_id "
+            "UNION "
+            "SELECT c.public_id, cs.smiles FROM pair p "
+            "JOIN compound c ON c.id = p.compound2_id "
+            "JOIN constant_smiles cs ON cs.id = p.constant_id")}
+
+    assert set(nodes["smiles"]) == used
+    assert set(zip(links["start_id"], links["end_id"], strict=True)) == {
+        (str(pid), smiles) for pid, smiles in expected
+    }

@@ -48,6 +48,9 @@ PARENT_GAP_QUERY = "get_environment_parent_gaps"
 CONSTANT_GAP_QUERY = "get_pairs_with_unresolvable_constants"
 #: The per-``pair``-row export, which the constant check guards.
 MEASURED_PAIR_QUERY = "get_compound_measured_pair_edges"
+#: The compound-to-scaffold export, which the constant check guards too: its
+#: end node is keyed on the constant's SMILES.
+CONSTANT_EDGE_QUERY = "get_compound_constant_edges"
 
 # Graph elements exported from the mmpdb database, in load order.
 # ``query`` names a template in mmp_kg.connectors.mmpdb_sql.QUERIES.
@@ -57,6 +60,9 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     {"kind": "nodes", "label": "Compound", "query": "get_compound_nodes", "key": "public_id"},
     {"kind": "nodes", "label": "Fragment", "query": "get_fragment_nodes", "key": "smiles"},
     {"kind": "nodes", "label": "Environment", "query": "get_environment_nodes", "key": "smarts"},
+    # The scaffold each matched pair holds constant. One node per
+    # ``constant_smiles`` row some ``pair`` row uses.
+    {"kind": "nodes", "label": "Constant", "query": "get_constant_nodes", "key": "smiles"},
     {"kind": "edges", "type": "IS_MMP_OF", "query": "get_compound_compound_edges",
      "start": "Compound", "end": "Compound"},
     # One per ``pair`` row, against IS_MMP_OF's one per unordered pair. Directed,
@@ -64,6 +70,10 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     # after the Compound nodes above, so both endpoints exist.
     {"kind": "edges", "type": "MEASURED_PAIR", "query": "get_compound_measured_pair_edges",
      "start": "Compound", "end": "Compound"},
+    # What makes "compounds linked through the scaffolds they share" true of
+    # the graph. Loaded after the Compound and Constant nodes above.
+    {"kind": "edges", "type": "HAS_CONSTANT", "query": CONSTANT_EDGE_QUERY,
+     "start": "Compound", "end": "Constant"},
     {"kind": "edges", "type": "IS_FRAGMENT_OF", "query": "get_compound_fragment_edges",
      "start": "Compound", "end": "Fragment"},
     {"kind": "edges", "type": "IS_IN_ENVIRONMENT", "query": "get_fragment_environment_edges",
@@ -819,6 +829,11 @@ def require_resolvable_constants(mmpdb) -> None:
     it holds -- and the documented cross-check, ``count(MEASURED_PAIR)`` equal to
     ``sum(IS_MMP_OF.context_count)``, would quietly stop holding.
 
+    A constant that resolves but whose ``smiles`` is NULL is refused for the
+    same reason and by the same query: mmpdb's schema allows it, ``smiles``
+    being nullable, and it would put a null in MEASURED_PAIR's merge key and
+    ask for a ``Constant`` node keyed on nothing.
+
     No such row appears in a database built by ``mmpdb index`` from this
     pipeline's own fragmentation; this guards the schema's allowance, not an
     observed case.
@@ -826,15 +841,21 @@ def require_resolvable_constants(mmpdb) -> None:
     gaps = mmpdb.make_query(CONSTANT_GAP_QUERY)
     if gaps.empty:
         _logger.info(
-            "Matched pairs: every pair row resolves to a constant, so none is "
-            "dropped from the MEASURED_PAIR export"
+            "Matched pairs: every pair row resolves to a constant with a "
+            "SMILES, so none is dropped from the MEASURED_PAIR or HAS_CONSTANT "
+            "export"
         )
         return
     first = gaps.iloc[0]
+    unheld = int((gaps["resolves"] == 0).sum()) if "resolves" in gaps else len(gaps)
+    blank = len(gaps) - unheld
     raise UnresolvableConstant(
-        f"{len(gaps)} pair row(s) name a constant this database does not hold, "
-        f"so they cannot be exported as MEASURED_PAIR, which is keyed on the "
-        f"constant. First: pair id {first['pair_id']} "
+        f"{len(gaps)} pair row(s) name a constant this database cannot give a "
+        f"SMILES for ({unheld} naming no constant_smiles row, {blank} naming "
+        f"one whose smiles is NULL), so they cannot be exported as "
+        f"MEASURED_PAIR, which is keyed on the constant, or as HAS_CONSTANT, "
+        f"whose end node is keyed on the SMILES. First: pair id "
+        f"{first['pair_id']} "
         f"({first['compound1']} -> {first['compound2']}) names constant_id "
         f"{first['constant_id']!r}. Pair ids: "
         f"{', '.join(str(i) for i in gaps['pair_id'].head(20))}"
@@ -878,7 +899,7 @@ def export_graph_elements(
     if PARENT_EDGE_QUERY in frames:
         report_environment_parent_gaps(mmpdb)
 
-    if MEASURED_PAIR_QUERY in frames:
+    if MEASURED_PAIR_QUERY in frames or CONSTANT_EDGE_QUERY in frames:
         require_resolvable_constants(mmpdb)
 
     if documents is not None:

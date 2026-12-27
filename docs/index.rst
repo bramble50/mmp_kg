@@ -7,8 +7,9 @@ Create and analyse a matched molecular pair (MMP) knowledge graph in Neo4j.
 MMP_KG builds a Neo4j graph of chemical matched molecular pair data from
 ChEMBL, using `mmpdb <https://github.com/rdkit/mmpdb>`_ to find the pairs.
 MMP data is naturally a graph — compounds linked through the scaffolds they
-share and the fragments that are interchangeable between them — and putting it
-in Neo4j makes it possible to run graph algorithms over medicinal-chemistry
+share (``HAS_CONSTANT``, see `Scaffolds`_) and the fragments that are
+interchangeable between them (``IS_FRAGMENT_OF``) — and putting it in Neo4j
+makes it possible to run graph algorithms over medicinal-chemistry
 transformation rules.
 
 The pipeline
@@ -43,10 +44,15 @@ Element                Type               Notes
 Compound               node               ``public_id`` (key), ``smiles``
 Fragment               node               ``smiles`` (key), ``num_heavies``
 Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
+Constant               node               ``smiles`` (key), the scaffold a matched pair holds
+                                          constant; see `Scaffolds`_
 Document               node               ``chembl_id`` (key), the ChEMBL document
 IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds; read it
                                           undirected, ``-[:IS_MMP_OF]-``. Carries
                                           ``context_count``; see `Matched pairs`_
+HAS_CONSTANT           Compound->Constant one per (compound, scaffold): this compound
+                                          holds this scaffold constant in some matched
+                                          pair; see `Scaffolds`_
 IS_FRAGMENT_OF         Compound->Fragment
 IS_IN_ENVIRONMENT      Fragment->Env
 HAS_PARENT_ENVIRONMENT Env->Env           child (specific) -> parent (general); see
@@ -226,6 +232,43 @@ fingerprint can be used at several radii, so radius belongs to the *rule
 environment* and stays on ``MMP_RULE_ENVIRONMENT``. For the same reason a
 parent is not "one radius smaller" — it is one step out in containment, which
 for a fingerprint used at several radii is not a step in radius.
+
+Scaffolds
+---------
+
+The scaffold each matched pair holds constant — mmpdb's ``constant_smiles`` —
+is a node, ``(:Constant {smiles})``, reached from both compounds of every
+``pair`` row by ``HAS_CONSTANT``: 7,021 nodes and 20,547 links in the build from
+CHEMBL3301361. Until this was added the constant reached the graph only as a
+string property on ``MEASURED_PAIR``, and two compounds cannot be joined on a
+string property, so the claim at the top of this page was not true of the graph.
+
+.. code-block:: cypher
+
+    MATCH (c:Compound {public_id: '1209431'})-[:HAS_CONSTANT]->(k:Constant)
+          <-[:HAS_CONSTANT]-(other:Compound)
+    WHERE other <> c
+    RETURN DISTINCT other.public_id, k.smiles
+
+A link is one per (compound, scaffold), not one per context; the per-context
+detail is ``MEASURED_PAIR``'s, whose ``constant`` property holds the same
+SMILES. A ``Constant`` and a ``Fragment`` are both keyed on a SMILES and are
+different kinds of thing — the fragment is what changes, the constant what does
+not — so they are separate labels with separate constraints.
+
+Scaffold degree is skewed: ``[*:1]c1ccccc1`` is held by 104 compounds, against a
+mean of 2.93 and a median of 2, and 19 of the 7,021 scaffolds are held by 20 or
+more. Anchored on a compound that does not matter — "which other compounds share
+a scaffold with this one" is 339 dbHits for a compound on that hub — but
+expanding a hub is quadratic in its degree (the benzene node alone yields 10,712
+ordered compound pairs), so a query meaning "pairs on one series" should name
+the scaffold rather than expand every hub.
+
+It adds no *adjacency*: the compound pairs that share a scaffold are exactly the
+``IS_MMP_OF`` pairs, 21,481 either way with none sharing a scaffold without
+being a matched pair, which follows from a ``pair`` row being two compounds over
+one constant. What it adds is the scaffold itself — which scaffold two compounds
+share, which compounds sit on one, and a node to group, rank or project on.
 
 Document provenance
 -------------------
