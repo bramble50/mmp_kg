@@ -94,20 +94,56 @@ to 0. Which compound lands at ``start_id`` has no chemical meaning; what matters
 is that the order is total and stable, so the loader's ``MERGE`` reaches the
 same relationship on every re-run.
 
-**Loading this export over a graph an earlier version built is a different
-matter.** Those pairs are stored in mmpdb's order, and
-:func:`mmp_kg.utils.neo4j_loader.edge_query` MERGEs a directed pattern, so it
-cannot match a relationship stored the other way round and creates the
-canonical one beside it: two relationships for one pair, only one of them
-carrying a ``context_count``, and the undirected lookup returning that partner
-twice. Use ``RETURN DISTINCT x.public_id`` for partner lookups and
-``count(DISTINCT x)`` for degree on such a graph. A stale relationship does not
-corrupt a sum -- Cypher's aggregations ignore nulls, so ``[3, null]`` sums to 3 --
-but a pair the export never wrote contributes no count at all, and an
-*undirected* match doubles a total by traversing each relationship from both
-ends. To match the ``pair`` row count, load one export into an empty graph and
-sum over a directed match. ``README.rst`` gives the query that counts the
-affected pairs.
+A graph loaded before this convention existed holds some pairs the other way
+round, and the loader's ``MERGE`` matches a directed pattern, so it would create
+the canonical relationship beside the stale one rather than finding it. Two
+steps handle that, both confined to the rows the load is given:
+:func:`mmp_kg.utils.neo4j_loader.canonical_pair_frame` orders and groups the
+incoming rows, so a frame from an older export cannot write both directions, and
+:func:`mmp_kg.utils.neo4j_loader.normalise_pair_direction` moves any
+relationship the graph holds the other way round *for those pairs* onto the
+canonical direction, folding it into the relationship already there and keeping
+the union of their documents. Both endpoints are looked up by key, so a load
+touches no pair it does not write, and a pair no load covers keeps the
+direction it was stored in.
+
+That bounds the upgrade, and it also bounds the guarantee: on a graph carried
+over from an earlier version, one relationship per pair holds for the pairs that
+have been loaded since, not for the rest. An earlier version could store a pair
+in *both* directions, and such a pair that no load has covered still has two
+relationships, so the undirected lookup returns that partner twice. Use
+``DISTINCT`` for partner lookups, and ``count(DISTINCT x)`` for degree, until
+every affected document has been reloaded; the README gives the query that
+counts how many pairs are still in that state. Such a pair does not corrupt a
+sum -- Cypher's aggregations ignore nulls, so ``[3, null]`` sums to 3 -- but a
+pair no load has covered contributes no count at all, and an *undirected* match
+doubles a total by traversing each relationship from both ends, on a fully
+upgraded graph as much as a partly upgraded one. To match the ``pair`` row
+count, load one export into an empty graph and sum over a directed match.
+
+Where two records of one pair disagree on a property the load raises
+:exc:`mmp_kg.utils.neo4j_loader.ConflictingPairProperties`, naming the property
+and both values, rather than choosing a value or folding it to a null that the
+write would turn into a deletion. That applies both to a reciprocal pair in the
+graph and to two rows in the incoming frame, and the whole check runs before the
+load writes anything at all -- before the constraints and the first node --
+because each statement the driver sends is its own transaction. A list-valued
+property that arrived as text, which is what a CSV round trip does to
+``documents``, raises :exc:`mmp_kg.utils.neo4j_loader.UnreadableListProperty`
+rather than being read as an absence, and a ``context_count`` that arrived as
+text is converted to a nullable integer -- two such strings summed would
+concatenate rather than add -- while a value that cannot be a count of ``pair``
+rows at all, being fractional, negative, infinite, boolean or not a number,
+raises :exc:`mmp_kg.utils.neo4j_loader.UnreadableContextCount`, whichever path
+it arrived by. It cannot invent a ``context_count`` for a pair the build does not cover;
+it reports how many carry none.
+
+The refusal is a guarantee about a load rather than about the database: the
+whole check completes before the first write, so a load cannot half-migrate on
+a conflict that was already there, but the pairs are not locked between the
+check and the migration. Nothing else should be editing the ``IS_MMP_OF``
+relationships of the pairs a load covers while it runs; ``README.rst`` sets out
+why isolating them is not available at this size.
 
 ``context_count`` is the number of ``pair`` rows the relationship stands for,
 summed over both collapsed directions, so the collapse is visible on the edge.
