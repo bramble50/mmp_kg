@@ -344,7 +344,10 @@ QUERIES: dict[str, str] = {
     #
     # No DISTINCT: ``compound_property`` is one row per (compound_id,
     # property_name_id) -- 19,284 rows and 19,284 distinct combinations in this
-    # build -- so one row out per row in.
+    # build -- so one row out per row in. mmpdb's schema only *indexes* that
+    # pair, it does not make it unique, so a database this pipeline did not
+    # build could hold two; ``get_duplicate_compound_properties`` below is what
+    # refuses one before anything is written.
     "get_compound_property_edges": """
         SELECT c.public_id AS start_id,
                pn.name     AS end_id,
@@ -353,6 +356,32 @@ QUERIES: dict[str, str] = {
         FROM compound_property cp
         JOIN compound c ON c.id = cp.compound_id
         JOIN property_name pn ON pn.id = cp.property_name_id
+    """,
+    # Compounds measured twice for the same property. HAS_PROPERTY is keyed on
+    # (compound, property, document set), so two rows for one key reach the same
+    # MERGE and the second SET replaces the first value -- and because the loader
+    # counts the input rows whose endpoints matched, both are counted and the
+    # load looks complete. The export refuses rather than choose a winner; see
+    # ``require_unique_measurements`` in mmp_kg.utils.mmpdb_utils.
+    #
+    # ``mmpdb index`` cannot produce such a row from this pipeline's properties
+    # file, which is pivoted one value per (compound, property) before it is
+    # written, so this guards the schema's allowance and a database loaded by
+    # other means.
+    "get_duplicate_compound_properties": """
+        SELECT c.public_id          AS public_id,
+               pn.name              AS property_name,
+               cp.compound_id       AS compound_id,
+               cp.property_name_id  AS property_name_id,
+               count(*)             AS rows_held,
+               min(cp.value)        AS lowest_value,
+               max(cp.value)        AS highest_value
+        FROM compound_property cp
+        JOIN compound c ON c.id = cp.compound_id
+        JOIN property_name pn ON pn.id = cp.property_name_id
+        GROUP BY cp.compound_id, cp.property_name_id
+        HAVING count(*) > 1
+        ORDER BY count(*) DESC, c.public_id, pn.name
     """,
     # Compound -> Fragment : IS_FRAGMENT_OF
     # NB: the direction is Compound -> Fragment, as in mmp_kg 0.1, because the

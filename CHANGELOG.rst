@@ -36,9 +36,26 @@ Compound property values: the measurements themselves
   (``write_properties_file``, ``aggfunc="mean"``), and on the ``log`` and ``z``
   scales it is transformed and standardised over every compound in the build. A
   second build does not correct the first value, it produces a different one.
-  Which relationships take the key is now declared in
-  ``provenance.DOCUMENT_KEYED_QUERIES`` rather than inferred from a ``rule_key``
-  column, which a measurement does not have.
+  Which relationships take the key is now declared rather than inferred from a
+  ``rule_key`` column, which a measurement does not have:
+  ``provenance.DOCUMENT_KEYED_QUERIES`` for the export's own provenance, and
+  ``provenance.DOCUMENT_KEYED_TYPES`` for the loader's ``UNATTRIBUTED``
+  fallback. The loader keys that fallback on the relationship **type**, with the
+  old ``rule_key`` test kept beside it, because ``load_frames(spec=...)`` takes
+  a frame under any query name the caller likes -- an aliased frame writing
+  ``HAS_PROPERTY`` or ``MMP_RULE_ENVIRONMENT`` is the same relationship in the
+  graph, and keyed on its endpoints alone an unattributed row of it would match
+  every attributed copy at once and one ``SET`` would replace their values.
+- A compound measured twice for one property is refused before the export, by
+  ``require_unique_measurements``, naming the compound, the property and the
+  values. mmpdb only indexes ``(compound_id, property_name_id)``; it does not
+  make it unique, so a database built by other means can hold two rows, both
+  would reach the same ``MERGE`` under the same ``document_key``, and the
+  loader's count -- input rows whose endpoints matched -- would report a
+  complete load with one value in the graph. This pipeline's own properties file
+  cannot produce one, being pivoted to a single value per (compound, property)
+  before ``mmpdb index`` sees it; the CHEMBL3301361 build holds 19,284 rows and
+  19,284 distinct keys.
 - ``documents`` on the same relationship stays the *compound's* -- the documents
   it was measured in, which can be a subset of the build's set. The two answer
   different questions and both are kept.

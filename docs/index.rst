@@ -261,11 +261,24 @@ export, so selecting one scale is a property lookup rather than a suffix match:
     MATCH (c:Compound)-[r:HAS_PROPERTY]->()
     WHERE r.base_property = '3301363_LogD7.4_none_none'
       AND r.scale = 'raw' AND r.value > 3.0
-    RETURN count(c)
+    RETURN count(DISTINCT c)
 
 which is served by the composite index ``HAS_PROPERTY(base_property, scale,
 value)``: 864 dbHits against 47,947 for the same query as a relationship type
-scan. The raw value is kept and readable; see `Property scales`_.
+scan. ``DISTINCT`` because ``count(c)`` counts matching measurements, which in a
+graph accumulated over several documents is one per build rather than one per
+compound; add ``AND r.document_key = $build`` to ask the question of one build.
+
+The raw value is kept and readable, the ChEMBL number with no transform applied
+— where the build retained several measurements of one compound and property, it
+is their unweighted mean, censored results having been dropped first. See
+`Property scales`_.
+
+A compound cannot hold two values for one property: mmpdb only indexes
+``(compound_id, property_name_id)`` without making it unique, so
+``require_unique_measurements`` refuses such a database before the export,
+naming the compound, the property and the values. Both rows would otherwise
+reach the same ``MERGE`` and the second would replace the first in place.
 
 Document provenance
 -------------------

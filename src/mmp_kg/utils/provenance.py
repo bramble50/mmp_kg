@@ -107,6 +107,21 @@ DOCUMENT_KEYED_QUERIES: frozenset[str] = frozenset({
     "get_compound_property_edges",
 })
 
+#: The same set as relationship types, which is what the loader keys its
+#: ``UNATTRIBUTED`` fallback on.
+#:
+#: The query names above identify this pipeline's own exports, and
+#: :func:`attach` works on those. The loader must also hold for a frame supplied
+#: through ``load_frames(spec=...)`` under a name of the caller's choosing: an
+#: alias naming the same relationship type is the same relationship in the
+#: graph, and an unattributed row of it would otherwise merge into every
+#: attributed copy and replace its values. The type is the part the graph
+#: enforces, so the type is what the fallback tests.
+DOCUMENT_KEYED_TYPES: frozenset[str] = frozenset({
+    "MMP_RULE_ENVIRONMENT",
+    "HAS_PROPERTY",
+})
+
 #: Node label and key property for the document node.
 DOCUMENT_LABEL = "Document"
 DOCUMENT_KEY_PROPERTY = "chembl_id"

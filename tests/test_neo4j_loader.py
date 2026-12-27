@@ -1986,11 +1986,16 @@ def _measurement_rows(drv, settings):
 
 
 def test_measurements_are_declared_document_keyed():
-    """Declared by query name, not inferred from a ``rule_key`` column."""
+    """Declared, not inferred from a ``rule_key`` column: by query name for the
+    export's own provenance, and by relationship type for the loader's
+    ``UNATTRIBUTED`` fallback, which must also hold for an aliased frame."""
     from mmp_kg.utils import provenance
 
     assert "get_compound_property_edges" in provenance.DOCUMENT_KEYED_QUERIES
     assert "get_fragment_fragment_edges" in provenance.DOCUMENT_KEYED_QUERIES
+    assert provenance.DOCUMENT_KEYED_TYPES == {
+        "HAS_PROPERTY", "MMP_RULE_ENVIRONMENT",
+    }
 
 
 def test_property_nodes_are_keyed_on_their_name():
@@ -2102,6 +2107,68 @@ def test_an_unattributed_measurement_cannot_overwrite_an_attributed_one(driver):
         ("(unattributed)", "z", 99.0),
         (DOC_A, "raw", 3.34),
         (DOC_A, "z", 0.9587),
+    ]
+
+
+def test_an_aliased_unattributed_measurement_cannot_overwrite_either_build(driver):
+    """``load_frames(spec=...)`` takes a frame under any name the caller likes.
+
+    The fallback is keyed on the relationship *type* rather than the query name
+    for exactly this case: an aliased frame writing ``HAS_PROPERTY`` is the same
+    relationship in the graph, so merged on its endpoints alone it would match
+    every attributed copy at once and one ``SET`` would replace both builds'
+    values. Two attributed builds first, so the test fails if the aliased load
+    reaches either of them.
+    """
+    drv, settings = driver
+    neo4j_loader.load_frames(
+        _measurement_frames([DOC_A], 3.34, 0.9587), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _measurement_frames([DOC_A, DOC_B], 7.25, 1.5), settings, driver=drv)
+
+    aliased = _measurement_frames([DOC_A], 99.0, 99.0)
+    frame = aliased["get_compound_property_edges"].drop(
+        columns=["document_key", "documents"])
+    spec = (
+        {"kind": "edges", "type": "HAS_PROPERTY", "query": "custom_measurements",
+         "start": "Compound", "end": "Property"},
+    )
+    neo4j_loader.load_frames(
+        {"custom_measurements": frame}, settings, driver=drv, spec=spec)
+
+    assert _measurement_rows(drv, settings) == [
+        ("(unattributed)", "raw", 99.0),
+        ("(unattributed)", "z", 99.0),
+        (DOC_A, "raw", 3.34),
+        (DOC_A, "z", 0.9587),
+        (f"{DOC_A}+{DOC_B}", "raw", 7.25),
+        (f"{DOC_A}+{DOC_B}", "z", 1.5),
+    ]
+
+
+def test_an_aliased_unattributed_rule_cannot_overwrite_either_build(driver):
+    """The same for the statistics, which is what the ``rule_key`` test guarded.
+
+    A frame carrying ``rule_key`` under a name of the caller's choosing is
+    covered twice over now -- by its type and by the column -- and either alone
+    is enough to keep it off the attributed relationships.
+    """
+    drv, settings = driver
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _document_frames([DOC_A, DOC_B], 7.25), settings, driver=drv)
+
+    frame = _document_frames([DOC_A], 99.0)["get_fragment_fragment_edges"].drop(
+        columns=["document_key", "documents"])
+    spec = (
+        {"kind": "edges", "type": "MMP_RULE_ENVIRONMENT", "query": "custom_rules",
+         "start": "Fragment", "end": "Fragment"},
+    )
+    neo4j_loader.load_frames(
+        {"custom_rules": frame}, settings, driver=drv, spec=spec)
+
+    assert _rule_rows(drv, settings) == [
+        ("(unattributed)", 99.0), (DOC_A, 0.5), (f"{DOC_A}+{DOC_B}", 7.25),
     ]
 
 

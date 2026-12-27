@@ -742,3 +742,59 @@ def test_measurements_are_annotated_with_their_scale(built_mmpdb):
     assert set(edges["base_property"]) <= {"1_logD_none_none", "2_SOL_none_none"}
     # Every measurement has a value; the column is NOT NULL in mmpdb's schema.
     assert edges["value"].notna().all()
+
+
+def test_a_compound_measured_twice_for_one_property_is_refused(property_mmpdb):
+    """mmpdb indexes ``(compound_id, property_name_id)`` but does not make it
+    unique, so two rows for one key are possible in a database built by other
+    means. Both would reach the same ``HAS_PROPERTY`` MERGE under the same
+    ``document_key`` and the second value would replace the first, with the
+    loader's own count -- input rows whose endpoints matched -- reporting a
+    complete load either way. The export refuses instead of picking a winner.
+    """
+    duplicated = _PROPERTY_VALUES + ((1, 1, 4.0),)  # '9' logD raw, again
+    path = property_mmpdb(_PROPERTY_IDS, _PROPERTY_NAMES, duplicated)
+    db = get_dbase("mmpdb", db_path=path)
+
+    found = db.make_query("get_duplicate_compound_properties")
+    assert len(found) == 1
+    assert found.iloc[0]["public_id"] == "9"
+    assert found.iloc[0]["property_name"] == "1_logD_none_none"
+    assert found.iloc[0]["rows_held"] == 2
+    assert found.iloc[0]["lowest_value"] == 2.5
+    assert found.iloc[0]["highest_value"] == 4.0
+
+    with pytest.raises(mmpdb_utils.DuplicateMeasurement) as excinfo:
+        mmpdb_utils.require_unique_measurements(db)
+    message = str(excinfo.value)
+    # The offending ids, so the database can be fixed without a second query.
+    assert "9" in message and "1_logD_none_none" in message
+    assert "2.5" in message and "4.0" in message
+
+
+def test_the_export_refuses_a_duplicated_measurement(property_mmpdb, monkeypatch):
+    """The guard is wired into the export, not merely available to call.
+
+    The spec is cut down to the property elements so the fixture's tables are
+    enough; the check fires because the measurement export is in the spec.
+    """
+    duplicated = _PROPERTY_VALUES + ((2, 2, -9.0),)  # '10' logD z, again
+    path = property_mmpdb(_PROPERTY_IDS, _PROPERTY_NAMES, duplicated)
+    spec = tuple(
+        item for item in mmpdb_utils.NODE_EDGE_SPEC
+        if item["query"] in {"get_property_nodes", "get_compound_property_edges"}
+    )
+    assert len(spec) == 2
+
+    with pytest.raises(mmpdb_utils.DuplicateMeasurement):
+        mmpdb_utils.export_graph_elements(path, spec=spec)
+
+
+def test_the_built_database_holds_one_value_per_compound_and_property(built_mmpdb):
+    """The guard passes on a database this pipeline built, as it must: the
+    properties file is pivoted to one value per (compound, property) before
+    ``mmpdb index`` ever sees it."""
+    db = get_dbase("mmpdb", db_path=built_mmpdb)
+
+    assert db.make_query("get_duplicate_compound_properties").empty
+    mmpdb_utils.require_unique_measurements(db)  # does not raise

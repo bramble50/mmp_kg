@@ -645,8 +645,10 @@ Compound property values
 
 The measurements themselves: 19,284 of them in the build from CHEMBL3301361,
 over all 4,190 compounds, every compound carrying at least two. They come from
-mmpdb's ``compound_property`` table -- one row per (compound, property) with the
-value ``mmpdb index`` was given -- which nothing read until now. The graph held
+mmpdb's ``compound_property`` table -- one row per (compound, property) holding
+the value ``mmpdb index`` was given, which where a compound was measured more
+than once in the build is the *mean* of the retained measurements rather than
+any single reported number -- which nothing read until now. The graph held
 the rule statistics computed *from* these values and not the values: you could
 read that a transformation lowers logD by 1.5 standard deviations on average,
 but not what either compound measured.
@@ -661,8 +663,22 @@ on the written name, which encodes the scale: ``3301363_LogD7.4_none_none`` and
 measurements per compound. ``base_property`` and ``scale`` are split out of the
 name by ``mmp_kg.utils.property_scaling.annotate_property_scale`` during the
 export, on the node and on each measurement, so a query can ask for one scale
-without matching suffixes in Cypher. The raw value is present and readable: it
-is the ChEMBL number, unchanged, on the relationship to the unsuffixed name.
+without matching suffixes in Cypher. The raw value is present and readable, on
+the relationship to the unsuffixed name: it is the ChEMBL number with no
+transform or standardisation applied, and where the build retained several
+measurements of one compound and property it is their unweighted mean, the
+number ``write_properties_file`` wrote and ``mmpdb index`` was given. Censored
+measurements are dropped by ``drop_censored_measurements`` before that mean is
+taken, so a bounded result contributes nothing to it.
+
+A compound cannot hold two values for one property. mmpdb's schema only
+*indexes* ``(compound_id, property_name_id)``, so a database built by other
+means could hold two, and both would reach the same ``MERGE`` under the same
+``document_key`` with the second ``SET`` replacing the first -- a loss the
+loader's own count cannot see, because both rows matched their endpoints.
+``require_unique_measurements`` in ``mmp_kg.utils.mmpdb_utils`` refuses such a
+database before anything is written, naming the compound, the property and the
+values. The CHEMBL3301361 build holds 19,284 rows and 19,284 distinct keys.
 
 Two of the 39 properties carry no measurement at all in this build:
 ``3301374_pKa_B3_none_none`` and its ``__z`` variant. The properties file holds
@@ -698,7 +714,10 @@ third decisive:
 
 A relationship can be keyed, and this one is keyed on the build's document set,
 exactly as a rule statistic is -- ``document_key``, declared in
-``mmp_kg.utils.provenance.DOCUMENT_KEYED_QUERIES``. Two builds measuring one
+``mmp_kg.utils.provenance.DOCUMENT_KEYED_QUERIES`` for the export and in
+``DOCUMENT_KEYED_TYPES`` for the loader, which keys its fallback on the
+relationship type so that a frame supplied through ``load_frames(spec=...)``
+under a name of the caller's choosing is protected too. Two builds measuring one
 compound for one property are then two relationships, side by side, and neither
 overwrites the other.
 
@@ -735,7 +754,8 @@ A named compound's measurements, raw and scaled:
 .. code-block:: cypher
 
     MATCH (c:Compound {public_id: '1916282'})-[r:HAS_PROPERTY]->(p:Property)
-    RETURN r.base_property AS property, r.scale AS scale, r.value AS value
+    RETURN r.base_property AS property, r.scale AS scale, r.value AS value,
+           r.document_key AS build
     ORDER BY property, scale
 
 One property on every scale it was written on, for one compound -- the raw
@@ -745,9 +765,13 @@ ChEMBL number beside its standardised form:
 
     MATCH (c:Compound {public_id: '10'})-[r:HAS_PROPERTY]->()
     WHERE r.base_property = '3301363_LogD7.4_none_none'
-    RETURN r.scale AS scale, r.value AS value ORDER BY scale
+    RETURN r.scale AS scale, r.value AS value, r.document_key AS build
+    ORDER BY scale
 
-which on this build returns ``raw 3.34`` and ``z 0.9587313437026247``.
+which on this build returns ``raw 3.34`` and ``z 0.9587313437026247``, both
+under the build key ``CHEMBL3301361``. Keep ``document_key`` in the projection
+in a graph accumulated over several documents, or two builds' values for one
+compound and property come back as two indistinguishable rows.
 
 Selecting compounds by what they measure, with no string matching on the
 property name:
@@ -757,7 +781,13 @@ property name:
     MATCH (c:Compound)-[r:HAS_PROPERTY]->()
     WHERE r.base_property = '3301363_LogD7.4_none_none'
       AND r.scale = 'raw' AND r.value > 3.0
-    RETURN count(c)
+    RETURN count(DISTINCT c)
+
+``count(DISTINCT c)`` rather than ``count(c)``: the latter counts matching
+*measurements*. One build gives a compound one relationship per (property,
+scale), so the two agree here, but in a graph accumulated over several documents
+a compound measured above the threshold in each is counted once per build. Add
+``AND r.document_key = $build`` to ask the question of one build instead.
 
 Indexing HAS_PROPERTY
 ---------------------
