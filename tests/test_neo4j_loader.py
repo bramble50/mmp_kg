@@ -1583,18 +1583,27 @@ def test_a_missing_documents_cell_does_not_clear_stored_provenance(driver):
     assert documents == ["A"], "a missing cell cleared the stored documents"
 
 
-def test_the_counting_query_returns_what_the_server_merged():
+def test_the_counting_query_counts_input_positions():
     """The generated query carries its own ``RETURN``, so the loader never has
-    to assume that a row it sent became a row the server wrote."""
-    query = neo4j_loader.edge_query(
-        "IS_MMP_OF", "Compound", "Compound", ["start_id", "end_id"], [],
-    )
-    counting = neo4j_loader._counting_query(query, "r")
-    assert counting.startswith(query)
-    assert counting.endswith("RETURN count(r) AS written")
-    assert neo4j_loader._counting_query(
-        neo4j_loader.node_query("Compound", "public_id", ["public_id", "smiles"]), "n",
-    ).endswith("RETURN count(n) AS written")
+    to assume that a row it sent became a row the server wrote -- and it counts
+    input positions, not bindings, so a duplicate cannot stand in for a row that
+    did not land."""
+    for query, variable in (
+        (neo4j_loader.edge_query(
+            "IS_MMP_OF", "Compound", "Compound", ["start_id", "end_id"], []), "r"),
+        (neo4j_loader.node_query(
+            "Compound", "public_id", ["public_id", "smiles"]), "n"),
+    ):
+        counting = neo4j_loader._counting_query(query, variable)
+        assert counting.startswith(
+            "UNWIND range(0, size($rows) - 1) AS input_index\n"
+            "WITH input_index, $rows[input_index] AS row\n"
+        )
+        assert counting.endswith("RETURN count(DISTINCT input_index) AS written")
+        # the body is the query itself, only its opening clause replaced
+        assert query.split("\n", 1)[1] in counting
+        # the bound variable is not what gets counted
+        assert f"count({variable})" not in counting
 
 
 def test_a_load_whose_endpoints_are_missing_is_not_reported_as_written(driver):
@@ -1655,3 +1664,114 @@ def test_a_load_that_lands_reports_the_server_s_count(driver):
         with drv.session(database=settings.neo4j_database) as s:
             s.run("MATCH (n:Compound) WHERE n.public_id IN $ids DETACH DELETE n",
                   ids=[a, b]).consume()
+
+
+def _clean_marked_compounds(drv, settings, marker):
+    """Delete only the Compound nodes this run wrote, found by its marker."""
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run("MATCH (n:Compound) WHERE n.marker = $m DETACH DELETE n",
+              m=marker).consume()
+
+
+def test_a_duplicate_relationship_cannot_mask_a_missing_endpoint(driver):
+    """Counting bindings is not counting rows, and the difference hides a loss.
+
+    ``MERGE`` binds an existing match the way ``MATCH`` does, so if the graph
+    already holds two parallel relationships satisfying the merge key, one input
+    row comes back twice. A batch of (A, B) and (A, missing) then returns 2 for
+    2 inputs and the missing endpoint is invisible. Counting distinct input
+    positions is what makes it visible.
+
+    ``HAS_PARENT_ENVIRONMENT`` is the case to pin: its merge key is empty, so
+    any second relationship between the same pair qualifies. Nothing in this
+    loader creates one -- MERGE never does -- but ``edge_query``'s docstring
+    contemplates parallel relationships, mmp_kg 0.1 loaded with the bulk
+    importer, which does not de-duplicate, and a graph may predate all of it.
+    """
+    drv, settings = driver
+    marker = f"{PREFIX}{uuid.uuid4().hex}"
+    a, b = f"{marker}-parent-a", f"{marker}-parent-b"
+    absent = f"{marker}-not-a-node"
+
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run("MERGE (x:Environment {smarts: $a}) SET x.marker = $m "
+              "MERGE (y:Environment {smarts: $b}) SET y.marker = $m",
+              a=a, b=b, m=marker).consume()
+        # Two parallel relationships, as the bulk importer would leave. CREATE,
+        # not MERGE, because MERGE is exactly what cannot make the second.
+        s.run("MATCH (x:Environment {smarts: $a}), (y:Environment {smarts: $b}) "
+              "CREATE (x)-[:HAS_PARENT_ENVIRONMENT]->(y) "
+              "CREATE (x)-[:HAS_PARENT_ENVIRONMENT]->(y)", a=a, b=b).consume()
+        planted = s.run(
+            "MATCH (:Environment {smarts: $a})-[r:HAS_PARENT_ENVIRONMENT]->"
+            "(:Environment {smarts: $b}) RETURN count(r) AS c", a=a, b=b,
+        ).single()["c"]
+    assert planted == 2, "the premise of this test is two parallel relationships"
+
+    frame = pd.DataFrame([
+        {"start_id": a, "end_id": b},        # matches twice
+        {"start_id": a, "end_id": absent},   # matches not at all
+    ])
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                 if i["query"] == "get_environment_parent_edges")
+    try:
+        with pytest.raises(neo4j_loader.RowsNotWritten) as excinfo:
+            neo4j_loader.load_frames(
+                {"get_environment_parent_edges": frame}, settings, driver=drv,
+                spec=spec,
+            )
+        # 1, not 2: the duplicate counts once and the missing row not at all.
+        assert excinfo.value.written == 1
+        assert excinfo.value.expected == 2
+        assert "1 of 2 rows reached the graph" in str(excinfo.value)
+    finally:
+        with drv.session(database=settings.neo4j_database) as s:
+            s.run("MATCH (n:Environment) WHERE n.marker = $m DETACH DELETE n",
+                  m=marker).consume()
+
+
+def test_two_identical_input_rows_each_count(driver):
+    """Counting input positions, not bindings, keeps identical rows distinct.
+
+    A batch holding the same row twice is two rows that reached the graph; the
+    binding count says one, and the batch is then reported short. Shown on
+    ``HAS_PARENT_ENVIRONMENT`` rather than ``IS_MMP_OF`` because the pair frame
+    is deliberately folded before the write -- ``canonical_pair_frame`` groups
+    duplicate rows and sums their ``context_count``, so two identical pair rows
+    never reach the loader as two.
+    """
+    drv, settings = driver
+    marker = f"{PREFIX}{uuid.uuid4().hex}"
+    a, b = f"{marker}-dup-a", f"{marker}-dup-b"
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run("MERGE (x:Environment {smarts: $a}) SET x.marker = $m "
+              "MERGE (y:Environment {smarts: $b}) SET y.marker = $m",
+              a=a, b=b, m=marker).consume()
+
+    row = {"start_id": a, "end_id": b}
+    frame = pd.DataFrame([row, dict(row)])
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                 if i["query"] == "get_environment_parent_edges")
+    try:
+        written = neo4j_loader.load_frames(
+            {"get_environment_parent_edges": frame}, settings, driver=drv,
+            spec=spec,
+        )
+        assert written["get_environment_parent_edges"] == 2
+        with drv.session(database=settings.neo4j_database) as s:
+            # One relationship in the graph: MERGE is idempotent. The count is
+            # of input rows that reached it, not of relationships created.
+            assert s.run(
+                "MATCH (:Environment {smarts: $a})-[r:HAS_PARENT_ENVIRONMENT]->"
+                "(:Environment {smarts: $b}) RETURN count(r) AS c", a=a, b=b,
+            ).single()["c"] == 1
+    finally:
+        with drv.session(database=settings.neo4j_database) as s:
+            s.run("MATCH (n:Environment) WHERE n.marker = $m DETACH DELETE n",
+                  m=marker).consume()
+
+
+def test_a_query_that_cannot_be_counted_is_refused():
+    """The rewrite depends on the generated opening clause, so it checks."""
+    with pytest.raises(ValueError, match="must start with"):
+        neo4j_loader._counting_query("MATCH (n) RETURN n", "n")

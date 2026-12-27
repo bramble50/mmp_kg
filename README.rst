@@ -431,10 +431,23 @@ such a row writes nothing. Until this changed the loader added the whole batch t
 its tally anyway, and a load that wrote not one relationship reported every row
 as loaded.
 
-Each generated query now ends with ``RETURN count(r)`` (``count(n)`` for nodes),
-which yields one row per input row whose MATCH succeeded. That is exact and costs
-no extra round trip. A batch that comes back short raises ``RowsNotWritten``,
-naming the element, the shortfall and the first row's key and type:
+Each generated query now unwinds the batch **by index** and ends with
+``RETURN count(DISTINCT input_index)``, which yields one row per input row whose
+MATCH succeeded. That is exact and costs no extra round trip. A batch whose count
+does not equal its length raises ``RowsNotWritten``, naming the element, the
+shortfall and the first row's key and type:
+
+Counting the bound relationship instead would not be exact. ``MERGE`` binds an
+existing match the way ``MATCH`` does, so where the graph already holds two
+parallel relationships satisfying the merge key, one input row comes back twice
+-- and a batch of (A, B) and (A, missing) returns 2 for 2 inputs, the missing
+endpoint masked by the duplicate. Verified on a live server against
+``HAS_PARENT_ENVIRONMENT``, whose merge key is empty: with two parallel
+relationships planted, the binding count returned 2 of 2 and raised nothing,
+while the indexed count returns 1 of 2 and raises. Nothing in this loader creates
+a parallel relationship -- ``MERGE`` is precisely what cannot -- but mmp_kg 0.1
+loaded with the bulk importer, which does not de-duplicate, and a graph may
+predate all of this.
 
 .. code-block:: text
 

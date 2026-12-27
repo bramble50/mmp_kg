@@ -322,19 +322,51 @@ class RowsNotWritten(RuntimeError):
         )
 
 
-def _counting_query(query: str, variable: str) -> str:
-    """``query`` with a ``RETURN`` that counts what it merged.
+#: The opening clause every generated query starts with, which
+#: :func:`_counting_query` rewrites so each input row keeps an identity.
+_UNWIND_ROWS = "UNWIND $rows AS row\n"
 
-    One row comes back per input row whose ``MATCH`` succeeded, so the count is
-    what the server wrote. It costs no extra round trip, unlike reading the rows
-    back, and it is exact where the result summary's counters are not: an
-    idempotent re-run creates nothing and, for a query with no ``SET``, sets
-    nothing either, so ``contains_updates`` is false for a re-run and for a
-    total failure alike. Measured against a live server: a two-row batch gives 2
-    on the first load and 2 on an identical reload, a three-row batch with one
-    unmatched endpoint gives 2, and a batch matching nothing gives 0.
+
+def _counting_query(query: str, variable: str) -> str:
+    """``query`` rewritten to count the input rows that reached the graph.
+
+    The batch is unwound **by index**, and the count is of distinct indices
+    rather than of the bound node or relationship. Counting the binding is
+    wrong, because ``MERGE`` binds an existing match the way ``MATCH`` does: if
+    the graph already holds two parallel relationships between one pair of
+    nodes that satisfy the merge key, one input row yields two rows, and a batch
+    of (A, B) and (A, missing) returns 2 for 2 inputs -- the missing endpoint
+    masked by the duplicate. Verified against a live server on
+    ``HAS_PARENT_ENVIRONMENT``, whose merge key is empty, with two parallel
+    relationships planted: the binding count returned 2 of 2 and raised nothing,
+    and a single input row with two matches returned 2 for 1 row sent.
+
+    Parallel relationships are not hypothetical here: ``edge_query``'s own
+    docstring contemplates them, mmp_kg 0.1 loaded this graph with the bulk
+    importer, which does not de-duplicate, and a graph may predate any of this.
+
+    Counting distinct indices also keeps two identical input rows distinct,
+    where counting bindings would fold them together.
+
+    One row comes back per input row whose ``MATCH`` succeeded, at no extra
+    round trip -- unlike reading the rows back, which would double the round
+    trips on the largest frames to learn what the write itself can report. It is
+    also exact where the result summary's counters are not: those cannot tell an
+    idempotent reload from a total failure, reporting
+    ``relationships_created=0`` either way and, for a query carrying no ``SET``,
+    ``properties_set=0`` as well.
     """
-    return f"{query}\nRETURN count({variable}) AS written"
+    if not query.startswith(_UNWIND_ROWS):
+        raise ValueError(
+            f"a generated query must start with {_UNWIND_ROWS!r} so its rows can "
+            f"be counted by input position; this one starts {query[:40]!r}"
+        )
+    indexed = (
+        "UNWIND range(0, size($rows) - 1) AS input_index\n"
+        "WITH input_index, $rows[input_index] AS row\n"
+        + query[len(_UNWIND_ROWS):]
+    )
+    return f"{indexed}\nRETURN count(DISTINCT input_index) AS written"
 
 
 class UnreadablePairFrame(ValueError):
@@ -882,7 +914,7 @@ def load_frames(
                     # successful load that never happened.
                     record = session.run(counting, rows=batch).single()
                     landed = 0 if record is None else record["written"]
-                    if landed < len(batch):
+                    if landed != len(batch):
                         raise RowsNotWritten(
                             name, item["query"], len(batch), landed, batch
                         )

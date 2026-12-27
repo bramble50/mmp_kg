@@ -13,10 +13,20 @@ A load reports what the server wrote
   endpoint is not in the graph writes nothing -- and a load where that was true
   of every row reported every row as written, raising nothing. The number was
   not evidence that anything had been written at all.
-- Each generated query now ends with ``RETURN count(r)``, or ``count(n)`` for a
-  node, which yields one row per input row whose MATCH succeeded. ``load_frames``
-  returns and logs that, so its number is the server's. It costs no extra round
-  trip.
+- Each generated query now unwinds its batch **by index** and ends with
+  ``RETURN count(DISTINCT input_index)``, which yields one row per input row
+  whose MATCH succeeded. ``load_frames`` returns and logs that, so its number is
+  the server's. It costs no extra round trip.
+- Counting the bound node or relationship instead is not exact, and the
+  difference hides exactly the loss this change exists to surface. ``MERGE``
+  binds an existing match the way ``MATCH`` does, so where the graph already
+  holds two parallel relationships satisfying the merge key, one input row comes
+  back twice: a batch of (A, B) and (A, missing) returns 2 for 2 inputs and
+  raises nothing. Verified on a live server against ``HAS_PARENT_ENVIRONMENT``,
+  whose merge key is empty. Nothing in this loader creates a parallel
+  relationship -- ``MERGE`` is what cannot -- but mmp_kg 0.1 loaded with the bulk
+  importer, which does not de-duplicate. Counting distinct input positions also
+  keeps two identical input rows distinct.
 - A batch that comes back short now raises ``RowsNotWritten``, naming the
   element, the shortfall and the first row's key and its Python type -- the type
   being the tell for the commonest cause, a node frame and an edge frame

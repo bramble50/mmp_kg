@@ -275,9 +275,13 @@ before the MERGE, so the row writes nothing. The loader used to count the whole
 batch regardless, so a load that wrote nothing at all reported every row as
 loaded.
 
-Each query therefore ends with ``RETURN count(r)`` -- one row per input row whose
-MATCH succeeded, which is exact and needs no second query -- and a batch that
-comes back short raises
+Each query therefore unwinds its batch by index and ends with
+``RETURN count(DISTINCT input_index)`` -- one row per input row whose MATCH
+succeeded, which is exact and needs no second query. Counting the bound
+relationship would not be exact: ``MERGE`` binds an existing match as ``MATCH``
+does, so two parallel relationships already in the graph make one input row come
+back twice and can mask a missing endpoint in the same batch. A batch whose
+count does not equal its length raises
 :exc:`~mmp_kg.utils.neo4j_loader.RowsNotWritten`, naming the element, the
 shortfall and the first row's key and type. The usual cause is an edge frame
 naming a key its node frame does not hold, or the two disagreeing on that key's
