@@ -5,6 +5,84 @@ Changelog
 Unreleased
 ==========
 
+Document provenance
+-------------------
+
+- The ChEMBL document(s) a measurement came from now reach Neo4j. They were
+  resolved in ``build_graph()`` and recorded in the mmpdb dataset title, but
+  were passed to neither the export nor the loader, so an accumulated graph
+  could not be split by document again -- and because two documents containing
+  the same assay can calibrate or design it differently, blending them was a
+  silent loss.
+- New ``Document`` node, keyed on ``chembl_id``, with ``MEASURED_IN`` from
+  ``Compound`` and ``DERIVED_FROM`` from ``Fragment`` and ``Environment``.
+  Nodes are deliberately shared between documents -- a compound measured in two
+  documents is one node -- so a scalar property on the node would have been
+  overwritten by whichever document loaded second; a relationship to a document
+  node lets a node belong to any number of them.
+- Every relationship between graph elements carries ``documents``, the list of
+  ChEMBL document ids it came from, appended to on each load rather than
+  replaced, so a second document adds to the list instead of erasing the first.
+  ``MEASURED_IN`` and ``DERIVED_FROM`` need no such list, their endpoint being
+  the document itself.
+- ``MMP_RULE_ENVIRONMENT`` is now merged on ``rule_key`` **and**
+  ``document_key``, the build's document set as one sorted ``+``-separated
+  scalar. ``mmpdb index`` computes a rule statistic over every pair in the
+  build that has a value for the property, so a statistic from a build covering
+  two documents is a joint statistic; keyed on ``rule_key`` alone, rebuilding
+  ``{A, B}`` into a graph already holding ``A`` replaced A's figures with the
+  joint ones. Both now coexist. Loading documents one at a time, as usual, adds
+  no relationships at all, because their rule keys are already disjoint.
+- Attribution is as precise as the data allows: a compound's documents come
+  from the assays it was measured in, a fragment's from the compounds it is a
+  fragment of, an environment's from the fragments in it, and a rule
+  statistic's is the build's whole document set.
+- ``assay_compounds_for_assay_ids`` returns ``doc_id``, and
+  ``fetch_assay_data()`` maps it to the canonical ``document_chembl_id``; the
+  dump's integer ``doc_id`` is local to that dump and does not reach the graph.
+- New uniqueness constraint on ``Document.chembl_id``, a composite index on
+  ``(r.rule_key, r.document_key)`` for the merge, and an index on
+  ``r.document_key`` for restricting an analysis to one document.
+- Fixed: a relationship property holding a list raised
+  ``ValueError: The truth value of an array ... is ambiguous`` in
+  ``_batches()``, because ``pd.isna()`` of a list is element-wise. A
+  single-element list happened to work, so this only affected a build covering
+  more than one document.
+- A row loaded without a ``document_key`` column -- an export from before this
+  change, or a build whose provenance could not be verified -- is keyed as
+  ``(unattributed)`` instead of merging on ``rule_key`` alone. Merging on
+  ``rule_key`` alone matches every attributed copy of that rule at once, so a
+  single ``SET`` would have overwritten all of them while leaving their
+  ``document_key`` labels in place, i.e. a legacy load could silently replace
+  every document's figures. Unattributed statistics now sit beside the
+  attributed ones instead.
+- An mmpdb reused with ``--skip-mmpdb --force-reuse`` is attributed only if its
+  provenance digest verifies. ``--force-reuse`` downgrades a digest mismatch to
+  a warning, and the export is now left with no document provenance at all --
+  no ``Document`` node, no provenance relationships, ``documents: []`` and
+  ``document_key: null`` -- because the database may have been built from other
+  documents entirely, and labelling it with the requested ones would assert
+  something false. The run summary reports ``provenance_verified`` and the
+  ``requested_documents``.
+- Provenance is attributed from the start element of a directed membership
+  relationship, not from both endpoints. ``IS_FRAGMENT_OF`` takes the
+  compound's documents and ``IS_IN_ENVIRONMENT`` the fragment's; a union of
+  both endpoints let a fragment shared between two documents attribute a
+  single-document compound's edge to both. ``IS_MMP_OF`` still takes the union,
+  both of its endpoints being measured compounds.
+- A CSV export (``write_csv``) that attributes nothing now writes header-only
+  provenance CSVs instead of omitting them. Omitted, an earlier attributed
+  export's ``get_document_nodes.csv`` and ``*_document_edges.csv`` stayed in
+  the directory beside the new graph CSVs, so a reader would associate the new
+  graph with documents it was never attributed to. Affects an export without
+  ``documents``, one whose document set turned out empty, and a forced
+  mismatch following an attributed export.
+- Nothing previously in the graph is removed and no existing property changes
+  meaning. Relationships written before this change carry no ``document_key``
+  at all; they are left alone, and ``WHERE r.document_key IS NULL`` finds them.
+- The mmpdb build is untouched, so ``PROVENANCE_VERSION`` is unchanged and
+  ``--skip-mmpdb`` still accepts a database built by the previous version.
+
 Property scales
 ---------------
 

@@ -18,13 +18,19 @@ import pandas as pd
 from mmp_kg import __version__
 from mmp_kg.connectors import get_dbase
 from mmp_kg.settings import Settings, get_settings, set_settings
-from mmp_kg.utils import mmpdb_utils, neo4j_loader
+from mmp_kg.utils import mmpdb_utils, neo4j_loader, provenance
 
 _logger = logging.getLogger(__name__)
 
 
 def fetch_assay_data(doc_ids: list[int | str], settings: Settings) -> pd.DataFrame:
-    """Pull every measured compound for the given ChEMBL document(s)."""
+    """Pull every measured compound for the given ChEMBL document(s).
+
+    The returned frame carries ``document_chembl_id`` per measurement, so the
+    document a compound was measured in survives into the graph. The dump's own
+    integer ``doc_id`` is local to that dump and is therefore mapped to the
+    canonical CHEMBL id here rather than carried on.
+    """
     chembl = get_dbase("chembl", db_path=settings.chembl_sqlite_db)
     resolved = chembl.resolve_doc_ids(doc_ids)
     _logger.info("Resolved document ids: %s", resolved)
@@ -47,6 +53,15 @@ def fetch_assay_data(doc_ids: list[int | str], settings: Settings) -> pd.DataFra
         "Found %d activities for %d compounds",
         len(assay_data), assay_data["molregno"].nunique(),
     )
+
+    if "doc_id" in assay_data.columns:
+        present = sorted(set(assay_data["doc_id"].dropna().astype(int)))
+        canonical = dict(
+            zip(present, chembl.canonical_document_ids(present), strict=True)
+        )
+        assay_data["document_chembl_id"] = (
+            assay_data["doc_id"].map(canonical).astype("string")
+        )
     return assay_data
 
 
@@ -56,7 +71,7 @@ def check_reuse_provenance(
     settings: Settings,
     assay_data=None,
     force: bool = False,
-) -> None:
+) -> bool:
     """Refuse to reuse an mmpdb database built from different inputs.
 
     Compares a digest of everything that determines the build's contents --
@@ -64,6 +79,11 @@ def check_reuse_provenance(
     -- rather than comparing fields individually. A single digest cannot be
     weakened by a truncated title, and it cannot quietly skip a field that is
     absent.
+
+    Returns whether the database was verified as this request's. With ``force``
+    a mismatch is a warning rather than an error, so the caller has to know:
+    the documents being asked for are then *not* the documents the database
+    holds, and attributing its contents to them would be false.
     """
     recorded = mmpdb_utils.read_provenance(mmpdb_path)
     expected_record = mmpdb_utils.provenance_record(
@@ -72,7 +92,7 @@ def check_reuse_provenance(
     expected = mmpdb_utils.provenance_digest(expected_record)
 
     if recorded.get("digest") == expected:
-        return
+        return True
 
     recorded_version = recorded.get("version")
     if "digest" not in recorded:
@@ -123,7 +143,7 @@ def check_reuse_provenance(
     )
     if force:
         _logger.warning("%s", message)
-        return
+        return False
     raise click.ClickException(message)
 
 
@@ -150,13 +170,14 @@ def build_graph(
     documents = chembl.canonical_document_ids(resolved)
     assay_data = fetch_assay_data(doc_ids, settings)
 
+    provenance_verified = True
     if skip_mmpdb:
         mmpdb_path = Path(mmpdb_file or temp_dir / mmpdb_utils.MMPDB_FILENAME)
         if not mmpdb_path.exists():
             raise click.ClickException(
                 f"--skip-mmpdb was given but no mmpdb database exists at {mmpdb_path}."
             )
-        check_reuse_provenance(
+        provenance_verified = check_reuse_provenance(
             mmpdb_path, documents, settings, assay_data, force=force_reuse
         )
         _logger.info("Reusing existing mmpdb database at %s", mmpdb_path)
@@ -170,11 +191,37 @@ def build_graph(
         )
 
     _logger.info("Exporting graph elements from %s", mmpdb_path)
+    # The documents resolved above reach the export and, through it, Neo4j.
+    # Before this they stopped at the mmpdb title, so the graph could not be
+    # split by document again once more than one had been loaded.
+    #
+    # Unless the database could not be verified as this request's: --force-reuse
+    # exports it anyway, and the documents asked for are then not the documents
+    # it holds. Labelling its compounds, fragments and statistics with them
+    # would assert a provenance the data does not have -- and would do it
+    # silently, which is worse than exporting nothing at all. The export goes
+    # out unattributed instead.
+    build_documents = None
+    if provenance_verified:
+        build_documents = provenance.BuildDocuments.from_assay_data(
+            documents, assay_data
+        )
+    else:
+        _logger.warning(
+            "Exporting %s without document provenance: it could not be verified "
+            "as the database for document(s) %s, so attributing it to them "
+            "would be false. Rebuild without --skip-mmpdb for an attributed "
+            "graph.",
+            mmpdb_path, ", ".join(documents) or "(none)",
+        )
     frames = mmpdb_utils.export_graph_elements(
-        mmpdb_path, settings, write_csv=write_csv
+        mmpdb_path, settings, write_csv=write_csv, documents=build_documents
     )
     summary = {
-        "documents": documents,
+        "documents": documents if provenance_verified else [],
+        "document_key": build_documents.key if build_documents else None,
+        "provenance_verified": provenance_verified,
+        "requested_documents": documents,
         "mmpdb_file": str(mmpdb_path),
         "exported": {name: len(df) for name, df in frames.items()},
     }
@@ -266,6 +313,13 @@ def cli(doc_ids, mmpdb_file, skip_mmpdb, chembl_db, temp_dir, assay_types,
 
     click.echo("")
     click.echo(f"mmpdb database: {summary['mmpdb_file']}")
+    if summary["provenance_verified"]:
+        click.echo(f"Documents:      {', '.join(summary['documents']) or '(none)'}")
+    else:
+        click.echo(
+            "Documents:      none attached -- the reused mmpdb database could "
+            f"not be verified as the one for {', '.join(summary['requested_documents'])}"
+        )
     click.echo("Exported:")
     for name, n in summary["exported"].items():
         click.echo(f"  {name:<34} {n:>9,}")

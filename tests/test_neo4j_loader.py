@@ -37,14 +37,15 @@ def test_keys_are_stable_values_not_mmpdb_row_ids():
         "Compound": "public_id",
         "Fragment": "smiles",
         "Environment": "smarts",
+        "Document": "chembl_id",
     }
     keyed = {prop for _, _, prop in neo4j_loader.CONSTRAINTS}
-    assert keyed == {"public_id", "smiles", "smarts"}
+    assert keyed == {"public_id", "smiles", "smarts", "chembl_id"}
 
 
 def test_edge_query_matches_both_endpoints():
     q = neo4j_loader.edge_query(
-        "IS_FRAGMENT_OF", "Compound", "Fragment", ["start_id", "end_id"], None
+        "IS_FRAGMENT_OF", "Compound", "Fragment", ["start_id", "end_id"], ()
     )
     assert "MATCH (a:Compound {public_id: row.start_id})" in q
     assert "MATCH (b:Fragment {smiles: row.end_id})" in q
@@ -55,7 +56,7 @@ def test_edge_query_keys_parallel_relationships():
     """One MMP_RULE_ENVIRONMENT per statistic, as under the old bulk importer."""
     q = neo4j_loader.edge_query(
         "MMP_RULE_ENVIRONMENT", "Fragment", "Fragment",
-        ["start_id", "end_id", "rule_key", "avg"], "rule_key",
+        ["start_id", "end_id", "rule_key", "avg"], ("rule_key",),
     )
     assert "MERGE (a)-[r:MMP_RULE_ENVIRONMENT {rule_key: row.rule_key}]->(b)" in q
     assert "SET r.avg = row.avg" in q
@@ -67,6 +68,14 @@ def test_batches_split_and_nan_becomes_null():
     batches = list(neo4j_loader._batches(frame, 2))
     assert [len(b) for b in batches] == [2, 1]
     assert batches[0][1]["b"] is None
+
+
+def test_a_list_property_survives_batching():
+    """pd.isna() of a list is element-wise, so a multi-document list used to
+    raise rather than being passed through to the driver."""
+    frame = pd.DataFrame({"documents": [["a", "b"], ["c"], []], "v": [1, 2, 3]})
+    rows = next(iter(neo4j_loader._batches(frame, 10)))
+    assert [r["documents"] for r in rows] == [["a", "b"], ["c"], []]
 
 
 # -------------------------------------------------------- integration tests
@@ -87,7 +96,7 @@ def driver():
     with drv.session(database=settings.neo4j_database) as s:
         s.run(
             "MATCH (n) WHERE n.public_id STARTS WITH $p OR n.smiles STARTS WITH $p "
-            "OR n.smarts STARTS WITH $p DETACH DELETE n",
+            "OR n.smarts STARTS WITH $p OR n.chembl_id STARTS WITH $p DETACH DELETE n",
             p=PREFIX,
         ).consume()
     drv.close()
@@ -271,3 +280,246 @@ def test_graph_summary_shape(driver):
     summary = neo4j_loader.graph_summary(drv, settings)
     assert {"Compound", "Fragment", "Environment", "IS_MMP_OF"} <= set(summary)
     assert all(isinstance(v, int) for v in summary.values())
+
+
+# -------------------------------------------------- document provenance
+# Written with literal column names, as the exported frames carry them, so
+# these run against any version of the loader.
+DOC_A = f"{PREFIX}CHEMBL-doc-a"
+DOC_B = f"{PREFIX}CHEMBL-doc-b"
+
+
+def _document_frames(documents, avg, *, rule_key=f"{PREFIX}rule-a",
+                     document_key=None):
+    """One build's frames, carrying the document provenance the loader reads.
+
+    ``documents`` is the build's document set; ``document_key`` defaults to the
+    scalar form of it, which is what the pipeline writes.
+    """
+    compound, fragment, environment = (
+        TEST_COMPOUNDS[0], TEST_FRAGMENTS[0], TEST_ENVIRONMENTS[0]
+    )
+    key = document_key if document_key is not None else "+".join(sorted(documents))
+    frames = _frames(compound, fragment, environment, "CCO", avg, rule_key)
+    for name in ("get_compound_compound_edges", "get_compound_fragment_edges",
+                 "get_fragment_environment_edges"):
+        frames[name]["documents"] = [list(documents)] * len(frames[name])
+    rules = frames["get_fragment_fragment_edges"]
+    rules["documents"] = [list(documents)] * len(rules)
+    rules["document_key"] = key
+    frames["get_document_nodes"] = pd.DataFrame({"chembl_id": list(documents)})
+    frames["get_compound_document_edges"] = pd.DataFrame(
+        [{"start_id": compound, "end_id": d} for d in documents])
+    frames["get_fragment_document_edges"] = pd.DataFrame(
+        [{"start_id": fragment, "end_id": d} for d in documents])
+    frames["get_environment_document_edges"] = pd.DataFrame(
+        [{"start_id": environment, "end_id": d} for d in documents])
+    return frames
+
+
+def _rule_rows(drv, settings):
+    """Every test rule statistic as a sorted ``(document_key, avg)`` list.
+
+    A list, not a dict keyed on ``document_key``: a duplicate relationship
+    under the same key would be collapsed by a dict and an assertion about
+    idempotence would pass without checking anything.
+    """
+    with drv.session(database=settings.neo4j_database) as s:
+        return sorted(
+            (r["document_key"], r["avg"])
+            for r in s.run(
+                "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
+                "WHERE r.rule_key STARTS WITH $p "
+                "RETURN r.document_key AS document_key, r.avg AS avg", p=PREFIX,
+            )
+        )
+
+
+def test_every_node_type_is_traceable_to_its_document(driver):
+    """The acceptance criterion: Compound, Fragment and Environment all reach
+    the document they came from, in one traversal."""
+    drv, settings = driver
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        reached = {
+            r["label"]: r["docs"]
+            for r in s.run(
+                "MATCH (n)-[:MEASURED_IN|DERIVED_FROM]->(d:Document) "
+                "WHERE d.chembl_id = $doc "
+                "RETURN head(labels(n)) AS label, "
+                "       collect(DISTINCT d.chembl_id) AS docs",
+                doc=DOC_A,
+            )
+        }
+    assert reached == {
+        "Compound": [DOC_A], "Fragment": [DOC_A], "Environment": [DOC_A]
+    }
+
+
+def test_a_shared_node_keeps_both_documents(driver):
+    """Hazard 1. The same compound in two documents is one node, so a second
+    load must add its document rather than replace the first."""
+    drv, settings = driver
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+    neo4j_loader.load_frames(_document_frames([DOC_B], 9.5), settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        docs = s.run(
+            "MATCH (c:Compound {public_id: $id})-[:MEASURED_IN]->(d:Document) "
+            "RETURN collect(DISTINCT d.chembl_id) AS docs",
+            id=TEST_COMPOUNDS[0],
+        ).single()["docs"]
+        nodes = s.run(
+            "MATCH (c:Compound) WHERE c.public_id STARTS WITH $p RETURN count(c) AS c",
+            p=PREFIX,
+        ).single()["c"]
+    assert sorted(docs) == sorted([DOC_A, DOC_B])
+    assert nodes == 1          # still one node, not one per document
+
+
+def test_relationship_documents_accumulate_rather_than_replace(driver):
+    """A structural relationship carries no per-document statistic, so its
+    document list is appended to instead of being overwritten."""
+    drv, settings = driver
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+    neo4j_loader.load_frames(_document_frames([DOC_B], 9.5), settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = s.run(
+            "MATCH (:Compound {public_id: $id})-[r:IS_MMP_OF]->() "
+            "RETURN r.documents AS documents, count(r) AS n",
+            id=TEST_COMPOUNDS[0],
+        ).single()
+    assert row["n"] == 1
+    assert sorted(row["documents"]) == sorted([DOC_A, DOC_B])
+
+
+def test_statistics_of_two_document_sets_coexist(driver):
+    """Hazard 2. The same rule, computed over two different document sets, is
+    two statistics; neither may overwrite the other."""
+    drv, settings = driver
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _document_frames([DOC_A, DOC_B], 7.25), settings, driver=drv
+    )
+
+    assert _rule_rows(drv, settings) == [
+        (DOC_A, 0.5), (f"{DOC_A}+{DOC_B}", 7.25),
+    ]
+
+
+def test_reloading_one_document_set_stays_idempotent(driver):
+    """The document key is part of the identity, so a replay still merges."""
+    drv, settings = driver
+    frames = _document_frames([DOC_A], 0.5)
+    neo4j_loader.load_frames(frames, settings, driver=drv)
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        counts = s.run(
+            "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
+            "WHERE r.rule_key STARTS WITH $p "
+            "RETURN count(r) AS rules, collect(DISTINCT r.documents)[0] AS documents",
+            p=PREFIX,
+        ).single()
+        docs = s.run(
+            "MATCH (d:Document) WHERE d.chembl_id STARTS WITH $p RETURN count(d) AS c",
+            p=PREFIX,
+        ).single()["c"]
+    assert counts["rules"] == 1
+    assert counts["documents"] == [DOC_A]
+    assert docs == 1
+
+
+def test_an_export_without_provenance_still_loads(driver, tiny_frames):
+    """Frames from an older export carry no document columns. They load, and
+    are marked as unattributed rather than left with no identity at all."""
+    drv, settings = driver
+    written = neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
+    assert written["get_fragment_fragment_edges"] == 1
+    with drv.session(database=settings.neo4j_database) as s:
+        row = s.run(
+            "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() WHERE r.rule_key STARTS WITH $p "
+            "RETURN count(r) AS n, collect(r.document_key)[0] AS key", p=PREFIX,
+        ).single()
+    assert row["n"] == 1
+    assert row["key"] == "(unattributed)"
+
+
+def test_an_unattributed_load_cannot_overwrite_attributed_statistics(driver):
+    """Merged on rule_key alone, one unattributed row matches every attributed
+    copy of that rule at once and a single SET replaces all their statistics,
+    leaving the document labels in place to claim a provenance the numbers no
+    longer have. It must be its own relationship instead."""
+    drv, settings = driver
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _document_frames([DOC_A, DOC_B], 7.25), settings, driver=drv
+    )
+
+    # An export made without provenance, for the very same rule.
+    legacy = _frames(TEST_COMPOUNDS[0], TEST_FRAGMENTS[0], TEST_ENVIRONMENTS[0],
+                     "CCO", 99.0, f"{PREFIX}rule-a")
+    neo4j_loader.load_frames(legacy, settings, driver=drv)
+
+    expected = [
+        ("(unattributed)", 99.0),
+        (DOC_A, 0.5),
+        (f"{DOC_A}+{DOC_B}", 7.25),
+    ]
+    assert _rule_rows(drv, settings) == expected
+
+    # Reloading the unattributed row must stay idempotent, and still not touch
+    # the attributed copies. Asserted on the rows themselves, so a second
+    # ``(unattributed)`` relationship carrying the same average would fail here
+    # rather than being folded into the one the first load wrote.
+    neo4j_loader.load_frames(legacy, settings, driver=drv)
+    assert _rule_rows(drv, settings) == expected
+
+
+def test_an_attributed_load_does_not_disturb_an_unattributed_one(driver):
+    """The other load order: the unattributed row goes in first."""
+    drv, settings = driver
+    legacy = _frames(TEST_COMPOUNDS[0], TEST_FRAGMENTS[0], TEST_ENVIRONMENTS[0],
+                     "CCO", 99.0, f"{PREFIX}rule-a")
+    neo4j_loader.load_frames(legacy, settings, driver=drv)
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+
+    assert _rule_rows(drv, settings) == [
+        ("(unattributed)", 99.0), (DOC_A, 0.5),
+    ]
+
+
+def test_edge_query_keys_on_the_rule_and_the_document_set():
+    q = neo4j_loader.edge_query(
+        "MMP_RULE_ENVIRONMENT", "Fragment", "Fragment",
+        ["start_id", "end_id", "rule_key", "document_key", "avg"],
+        ("rule_key", "document_key"),
+    )
+    assert (
+        "MERGE (a)-[r:MMP_RULE_ENVIRONMENT "
+        "{rule_key: row.rule_key, document_key: row.document_key}]->(b)"
+    ) in q
+    # Neither key is re-set as a property; both are identity.
+    assert "SET r.rule_key" not in q
+    assert "SET r.document_key" not in q
+
+
+def test_edge_query_appends_to_the_document_list():
+    q = neo4j_loader.edge_query(
+        "IS_MMP_OF", "Compound", "Compound", ["start_id", "end_id", "documents"], ()
+    )
+    assert "SET r.documents = coalesce(r.documents, []) +" in q
+    # A plain assignment would discard the documents already recorded.
+    assert "SET r.documents = row.documents" not in q
+
+
+def test_the_document_key_is_part_of_the_merge_key():
+    assert "document_key" in neo4j_loader.MERGE_KEY_PROPERTIES
+
+
+def test_graph_summary_counts_documents(driver):
+    drv, settings = driver
+    summary = neo4j_loader.graph_summary(drv, settings)
+    assert {"Document", "MEASURED_IN", "DERIVED_FROM"} <= set(summary)
