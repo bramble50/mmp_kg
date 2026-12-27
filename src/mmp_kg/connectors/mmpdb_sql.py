@@ -371,6 +371,34 @@ QUERIES: dict[str, str] = {
     # them. Not a graph element: it exists so that the gap is counted and
     # reported rather than inferred from a count that came up short. See
     # ``mmp_kg.utils.mmpdb_utils.report_pairs_without_deltas``.
+    # Compounds measured twice for the same property. Every delta is computed
+    # from one value of each compound, so a second row for one key produces a
+    # second delta for the same (pair, property, document set) -- the two reach
+    # the same MERGE and the second SET replaces the first, while the loader,
+    # counting input rows whose endpoints matched, reports both as written. The
+    # export refuses rather than choose a winner; see
+    # ``require_unique_measurements`` in mmp_kg.utils.mmpdb_utils.
+    #
+    # ``mmpdb index`` cannot produce such a row from this pipeline's properties
+    # file, which is pivoted one value per (compound, property) before it is
+    # written, so this guards the schema's allowance -- mmpdb only indexes
+    # ``(compound_id, property_name_id)``, it does not make it unique -- and a
+    # database loaded by other means.
+    "get_duplicate_compound_properties": """
+        SELECT c.public_id          AS public_id,
+               pn.name              AS property_name,
+               cp.compound_id       AS compound_id,
+               cp.property_name_id  AS property_name_id,
+               count(*)             AS rows_held,
+               min(cp.value)        AS lowest_value,
+               max(cp.value)        AS highest_value
+        FROM compound_property cp
+        JOIN compound c ON c.id = cp.compound_id
+        JOIN property_name pn ON pn.id = cp.property_name_id
+        GROUP BY cp.compound_id, cp.property_name_id
+        HAVING count(*) > 1
+        ORDER BY count(*) DESC, c.public_id, pn.name
+    """,
     "get_pairs_without_shared_properties": """
         WITH ordered AS (
             SELECT DISTINCT

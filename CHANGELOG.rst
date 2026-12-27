@@ -574,6 +574,33 @@ Property deltas: what the transformation did to the measurement
   on its endpoints alone an unattributed row of it replaced both builds' values
   (verified: two attributed builds came back as one relationship holding the
   unattributed number).
+- An **ambiguous source measurement is refused before the export writes
+  anything**. mmpdb indexes ``(compound_id, property_name_id)`` on
+  ``compound_property`` without making it unique, so a database loaded by other
+  means can hold two values for one key: a compound at 2.5 and 4.5 against its
+  partner's 3.5 exports both -1.0 and +1.0 for the same (pair, property,
+  document set), the second ``SET`` replaces the first, and the loader counts
+  both as written because both rows matched their endpoints.
+  ``require_unique_measurements`` raises ``DuplicateMeasurement`` naming the
+  compound, the property and the range, and chooses between the values for
+  nobody. It runs for the delta export as well as the measurement export,
+  including a spec holding the deltas alone. This build: 19,284 rows, 19,284
+  distinct keys.
+- **The merge keys a spec entry declares are now required**, present and
+  non-null, before the first write (``MissingMergeKey``). They used to be
+  filtered by the frame's own columns, which silently narrowed the pattern: a
+  delta frame with no ``property_name`` merged on ``document_key`` and the
+  endpoints alone, collapsing a pair's properties into one relationship, and
+  reported a complete load because every input row matched its endpoints
+  (verified: 2 input rows reported written, 1 relationship in the graph holding
+  the later value). The default ``MERGE_KEY_PROPERTIES`` is still filtered,
+  being a list for every relationship type at once.
+- The statistic-versus-delta headline counts **statistics, not categories**. One
+  statistic differing in both ``count`` and ``avg`` was added twice, reporting
+  "2 of 1 rule statistics do not agree"; the count is now the union of the two
+  masks plus the statistics with no deltas at all, with the category totals kept
+  in the parenthetical, and ``report_statistic_delta_agreement`` returns the
+  union as ``disagreeing``.
 - 4,392 of the 21,481 matched pairs (20.4%) share no measured property and so
   carry no delta. ``report_pairs_without_deltas`` logs that count on every
   export rather than letting it pass unremarked.

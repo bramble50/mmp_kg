@@ -735,6 +735,38 @@ were never measured for this property" from "one of them was measured, but
 outside the assay's range". This release does not resolve that; it is recorded
 here so that an absent delta is not read as an absent measurement.
 
+What a delta has to be unambiguous about
+----------------------------------------
+
+A delta is computed from one value of each compound, so the export refuses two
+sources of ambiguity before it writes anything.
+
+**Two values for one measurement.** mmpdb's schema indexes
+``(compound_id, property_name_id)`` on ``compound_property`` but does not make
+it unique, so a database loaded by other means can hold two rows for one key. A
+compound measured at both 2.5 and 4.5 against its partner's 3.5 yields both
+-1.0 and +1.0 for the same (pair, property, document set): the two reach the
+same ``MERGE`` and the second ``SET`` replaces the first, while the loader --
+which counts input rows whose endpoints matched -- reports both as written.
+``require_unique_measurements`` in ``mmp_kg.utils.mmpdb_utils`` refuses such a
+database, naming the compound, the property and the range of values, rather
+than choosing between them: that is a decision about the data. Where a mean is
+wanted, ``write_properties_file`` already computes one before ``mmpdb index``
+is run; where the values came from different documents, the documents should be
+built separately so each carries its own ``document_key``. This build holds
+19,284 ``compound_property`` rows and 19,284 distinct keys, so the guard is
+silent on a normal run.
+
+**A frame that cannot say which property it carries.** ``PROPERTY_DELTA`` is
+one relationship per (compound pair, property, document set), and the spec entry
+declares ``property_name`` and ``document_key`` as its merge keys.
+``load_frames`` requires both to be present and non-null before the first write
+(``MissingMergeKey`` in ``mmp_kg.utils.neo4j_loader``); it used to narrow the
+merge pattern to whatever columns the frame happened to hold, which for a frame
+without ``property_name`` merged every property of a pair into one relationship
+and still reported a complete load, each input row having matched its
+endpoints.
+
 Deltas and the rule statistics
 ------------------------------
 

@@ -54,6 +54,10 @@ MEASURED_PAIR_QUERY = "get_compound_measured_pair_edges"
 PAIR_DELTA_QUERY = "get_compound_property_delta_edges"
 DELTA_GAP_QUERY = "get_pairs_without_shared_properties"
 STATISTIC_AGREEMENT_QUERY = "get_statistic_delta_agreement"
+#: Compounds measured twice for one property. Refused before the deltas are
+#: exported, because each such row gives a delta for the same (pair, property,
+#: document set) and the second would replace the first in place.
+DUPLICATE_PROPERTY_QUERY = "get_duplicate_compound_properties"
 
 # Graph elements exported from the mmpdb database, in load order.
 # ``query`` names a template in mmp_kg.connectors.mmpdb_sql.QUERIES.
@@ -863,31 +867,40 @@ def report_statistic_delta_agreement(mmpdb, rel_tol: float = 1e-9) -> dict:
     frame = mmpdb.make_query(STATISTIC_AGREEMENT_QUERY)
     if frame.empty:
         _logger.info("Pair deltas: no rule statistics to check against")
-        return {"statistics": 0, "count_mismatches": 0, "mean_mismatches": 0,
-                "missing": 0, "max_difference": 0.0}
+        return {"statistics": 0, "disagreeing": 0, "count_mismatches": 0,
+                "mean_mismatches": 0, "missing": 0, "max_difference": 0.0}
 
     missing = int(frame["delta_count"].isna().sum())
     present = frame[frame["delta_count"].notna()]
-    count_mismatches = int((present["delta_count"] != present["stat_count"]).sum())
+    count_mask = present["delta_count"] != present["stat_count"]
     difference = (present["delta_mean"] - present["stat_avg"]).abs()
     tolerance = present["stat_avg"].abs().clip(lower=1.0) * rel_tol
-    mean_mismatches = int((difference > tolerance).sum())
+    mean_mask = difference > tolerance
+    count_mismatches = int(count_mask.sum())
+    mean_mismatches = int(mean_mask.sum())
     max_difference = float(difference.max()) if len(difference) else 0.0
+    # The union, not the sum: one statistic can differ in both count and mean,
+    # and adding the two categories counted it twice -- "2 of 1 rule statistics
+    # do not agree" for a single row. The categories are still reported, in the
+    # parenthetical, where overlapping is what they mean.
+    disagreeing = int((count_mask | mean_mask).sum()) + missing
 
     result = {
         "statistics": len(frame),
+        "disagreeing": disagreeing,
         "count_mismatches": count_mismatches,
         "mean_mismatches": mean_mismatches,
         "missing": missing,
         "max_difference": max_difference,
     }
-    if count_mismatches or mean_mismatches or missing:
+    if disagreeing:
         _logger.warning(
             "Pair deltas: %d of %d rule statistics do not agree with the deltas "
-            "they were computed over (%d differ in count, %d in mean, %d have no "
-            "deltas at all; largest difference %g). They come from the same "
-            "measurements, so this is a finding and not a rounding artefact.",
-            count_mismatches + mean_mismatches + missing, len(frame),
+            "they were computed over (%d differ in count, %d in mean -- a "
+            "statistic can do both -- and %d have no deltas at all; largest "
+            "difference %g). They come from the same measurements, so this is a "
+            "finding and not a rounding artefact.",
+            disagreeing, len(frame),
             count_mismatches, mean_mismatches, missing, max_difference,
         )
     else:
@@ -898,6 +911,65 @@ def report_statistic_delta_agreement(mmpdb, rel_tol: float = 1e-9) -> dict:
             len(frame), rel_tol, max_difference,
         )
     return result
+
+
+class DuplicateMeasurement(ValueError):
+    """A compound holds more than one value for one property.
+
+    Every delta is computed from one value of each compound, so a second row for
+    one key produces a second delta for the same (pair, property, document set).
+    Both reach the same ``MERGE`` and the second ``SET`` replaces the first: a
+    pair whose compounds hold 2.5 and 4.5 against the other's 3.5 exports both
+    -1.0 and +1.0 and keeps whichever lands last. The loader cannot catch it,
+    counting the input rows whose endpoints matched -- and both do.
+
+    Raised before the export, like :class:`UnresolvableConstant`, because
+    choosing between the two values is a decision about the data and not one
+    this pipeline can make. Where a mean is wanted, that is what
+    :func:`write_properties_file` already computes before ``mmpdb index`` is
+    run; where the rows disagree because they came from different documents,
+    the documents should be built separately so each value carries its own
+    ``document_key``.
+    """
+
+
+def require_unique_measurements(mmpdb) -> None:
+    """Raise unless each compound holds one value per property.
+
+    mmpdb's schema indexes ``(compound_id, property_name_id)`` but does not make
+    it unique, so a database loaded by other means -- ``mmpdb loadprops`` run
+    twice over overlapping files, for instance -- can hold two rows for one key.
+    This pipeline's own properties file cannot produce one: it is pivoted to a
+    single value per (compound, property) before ``mmpdb index`` sees it. The
+    CHEMBL3301361 build holds 19,284 rows and 19,284 distinct keys.
+    """
+    duplicates = mmpdb.make_query(DUPLICATE_PROPERTY_QUERY)
+    if duplicates.empty:
+        _logger.info(
+            "Pair deltas: every compound holds at most one value per property, "
+            "so no delta can overwrite another"
+        )
+        return
+    first = duplicates.iloc[0]
+    named = ", ".join(
+        f"{row.public_id}/{row.property_name} ({row.rows_held} rows)"
+        for row in duplicates.head(20).itertuples()
+    )
+    raise DuplicateMeasurement(
+        f"{len(duplicates)} (compound, property) pair(s) hold more than one "
+        f"compound_property row, so one delta would silently replace another: "
+        f"each row of the pair gives a delta for the same (pair, property, "
+        f"document set), which is the whole merge key. First: compound "
+        f"{first['public_id']} (compound_id {first['compound_id']}) holds "
+        f"{first['rows_held']} rows for {first['property_name']!r} "
+        f"(property_name_id {first['property_name_id']}), from "
+        f"{first['lowest_value']} to {first['highest_value']}. Affected: "
+        f"{named}{' ...' if len(duplicates) > 20 else ''}. Resolve the "
+        f"duplicates in the database -- this pipeline's own properties file "
+        f"holds one value per compound and property, so rebuild with "
+        f"create_graph, or build the documents separately so each value carries "
+        f"its own document_key."
+    )
 
 
 class UnresolvableConstant(ValueError):
@@ -985,6 +1057,9 @@ def export_graph_elements(
         require_resolvable_constants(mmpdb)
 
     if PAIR_DELTA_QUERY in frames:
+        # Before the reports, and before any CSV is written: a delta computed
+        # from an ambiguous measurement cannot be reconciled downstream.
+        require_unique_measurements(mmpdb)
         report_pairs_without_deltas(mmpdb)
         report_statistic_delta_agreement(mmpdb)
 

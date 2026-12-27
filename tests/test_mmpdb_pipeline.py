@@ -703,8 +703,8 @@ def test_the_statistics_and_the_deltas_are_checked_against_each_other(delta_mmpd
 
     result = mmpdb_utils.report_statistic_delta_agreement(db)
     assert result == {
-        "statistics": 1, "count_mismatches": 0, "mean_mismatches": 0,
-        "missing": 0, "max_difference": 0.0,
+        "statistics": 1, "disagreeing": 0, "count_mismatches": 0,
+        "mean_mismatches": 0, "missing": 0, "max_difference": 0.0,
     }
 
 
@@ -738,6 +738,100 @@ def test_a_statistic_with_no_deltas_at_all_is_reported(delta_mmpdb, caplog):
         result = mmpdb_utils.report_statistic_delta_agreement(db)
     assert result["missing"] == 1
     assert result["mean_mismatches"] == 0
+
+
+def test_one_statistic_wrong_in_two_ways_is_counted_once(delta_mmpdb, caplog):
+    """The headline counts statistics, not categories.
+
+    A statistic can differ in both ``count`` and ``avg``, and adding the two
+    category totals counted it twice -- "2 of 1 rule statistics do not agree"
+    for a single row. The categories stay in the parenthetical, where
+    overlapping is what they mean.
+    """
+    import logging
+
+    # n=3 against the single delta, and avg=0.25 against +1.0: both wrong.
+    statistics = ((1, 1, 3, 0.25),)
+    db = get_dbase("mmpdb", db_path=delta_mmpdb(
+        _DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, _DELTA_VALUES, statistics))
+
+    with caplog.at_level(logging.WARNING, logger="mmp_kg.utils.mmpdb_utils"):
+        result = mmpdb_utils.report_statistic_delta_agreement(db)
+
+    assert result["statistics"] == 1
+    assert result["count_mismatches"] == 1
+    assert result["mean_mismatches"] == 1
+    assert result["disagreeing"] == 1
+    assert "1 of 1 rule statistics do not agree" in caplog.text
+    assert "1 differ in count, 1 in mean" in caplog.text
+
+
+def test_a_compound_measured_twice_for_one_property_is_refused(delta_mmpdb):
+    """Two values for one key give two deltas for one merge key.
+
+    '9' measured at both 2.5 and 4.5 against '10' at 3.5 exports -1.0 *and*
+    +1.0 for the same (pair, property, document set), and whichever lands last
+    is what the graph keeps -- with both counted as written, since both rows
+    match their endpoints. mmpdb only indexes (compound_id, property_name_id),
+    so the export has to refuse it.
+    """
+    values = _DELTA_VALUES + ((1, 1, 4.5),)     # '9' logD, a second time
+    path = delta_mmpdb(_DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, values)
+    db = get_dbase("mmpdb", db_path=path)
+
+    # The ambiguity, before the guard: both deltas, same pair and property.
+    deltas = db.make_query("get_compound_property_delta_edges")
+    assert sorted(round(d, 6) for d in deltas["delta"]) == [-1.0, 1.0]
+    assert set(zip(deltas["start_id"], deltas["end_id"], strict=True)) == {
+        ("10", "9")
+    }
+
+    found = db.make_query("get_duplicate_compound_properties")
+    assert len(found) == 1
+    assert found.iloc[0]["public_id"] == "9"
+    assert found.iloc[0]["property_name"] == "1_logD_none_none"
+    assert found.iloc[0]["rows_held"] == 2
+    assert found.iloc[0]["lowest_value"] == 2.5
+    assert found.iloc[0]["highest_value"] == 4.5
+
+    with pytest.raises(mmpdb_utils.DuplicateMeasurement) as excinfo:
+        mmpdb_utils.require_unique_measurements(db)
+    message = str(excinfo.value)
+    assert "9" in message and "1_logD_none_none" in message
+    assert "2.5" in message and "4.5" in message
+
+
+def test_a_delta_only_export_refuses_a_duplicated_measurement(
+    delta_mmpdb, settings, tmp_path
+):
+    """Including a spec that holds the deltas alone, and before any CSV.
+
+    ``write_csv=True`` so the refusal is shown to come first: nothing is written
+    to the export directory, which is where a reader would otherwise find two
+    contradictory deltas for one pair.
+    """
+    values = _DELTA_VALUES + ((1, 1, 4.5),)
+    path = delta_mmpdb(_DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, values)
+    spec = tuple(item for item in mmpdb_utils.NODE_EDGE_SPEC
+                 if item["query"] == mmpdb_utils.PAIR_DELTA_QUERY)
+    assert len(spec) == 1
+
+    with pytest.raises(mmpdb_utils.DuplicateMeasurement):
+        mmpdb_utils.export_graph_elements(path, settings, spec=spec, write_csv=True)
+
+    written = sorted(p.name for p in settings.temp_dir.glob("*.csv")) \
+        if settings.temp_dir.exists() else []
+    assert written == []
+
+
+def test_the_built_database_holds_one_value_per_compound_and_property(built_mmpdb):
+    """The guard passes on a database this pipeline built, as it must: the
+    properties file is pivoted to one value per (compound, property) before
+    ``mmpdb index`` ever sees it."""
+    db = get_dbase("mmpdb", db_path=built_mmpdb)
+
+    assert db.make_query("get_duplicate_compound_properties").empty
+    mmpdb_utils.require_unique_measurements(db)  # does not raise
 
 
 def test_the_deltas_are_not_on_measured_pair():

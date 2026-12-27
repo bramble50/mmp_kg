@@ -236,6 +236,15 @@ statistics agree with the deltas they were computed over, to within 1e-9
 relative, with the largest difference exactly 0. Most are over a single delta
 (median ``count`` 1); the 165 over 20 or more agree exactly as well.
 
+A delta is computed from one value of each compound, so the export refuses an
+ambiguous source before it writes: ``require_unique_measurements`` rejects a
+database holding two ``compound_property`` rows for one (compound, property),
+which would otherwise export two contradictory deltas for the same merge key
+and keep whichever landed last. ``load_frames`` likewise requires the merge keys
+a spec entry declares -- ``property_name`` and ``document_key`` here -- to be
+present and non-null before the first write, rather than narrowing the merge
+pattern to the columns the frame happens to hold. The README gives both cases.
+
 One index is created, on ``PROPERTY_DELTA(base_property, scale, delta)``: an
 unanchored lookup by property and threshold takes 143,175 dbHits unindexed
 against 849 indexed, while the compound-anchored shape is 644 either way. The

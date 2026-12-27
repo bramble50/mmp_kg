@@ -2116,6 +2116,60 @@ def test_an_aliased_unattributed_delta_cannot_overwrite_either_build(driver):
     ]
 
 
+def test_a_delta_frame_without_its_property_name_is_refused(driver):
+    """A declared merge key is required, not filtered out when it is absent.
+
+    The keys used to be narrowed to whatever the frame held, so a delta frame
+    with no ``property_name`` merged on ``document_key`` and the endpoints
+    alone: every property of one pair collapsed into a single relationship, and
+    every input row still matched its endpoints, so the load reported itself
+    complete. Refused before anything is written, the graph unchanged.
+    """
+    drv, settings = driver
+    frames = _delta_frames([DOC_A], [(DELTA_PROPERTY, -1.0), (DELTA_PROPERTY_Z, -0.8)])
+    frames[mmpdb_utils.PAIR_DELTA_QUERY] = frames[
+        mmpdb_utils.PAIR_DELTA_QUERY
+    ].drop(columns=["property_name"])
+
+    with pytest.raises(neo4j_loader.MissingMergeKey) as excinfo:
+        neo4j_loader.load_frames(frames, settings, driver=drv)
+    assert "property_name" in str(excinfo.value)
+
+    # Nothing was written, not even the nodes the frames also hold.
+    assert _delta_rows(drv, settings) == []
+    with drv.session(database=settings.neo4j_database) as s:
+        compounds = s.run(
+            "MATCH (c:Compound) WHERE c.public_id STARTS WITH $p "
+            "RETURN count(c) AS n", p=PREFIX,
+        ).single()["n"]
+    assert compounds == 0
+
+
+def test_a_delta_frame_whose_property_name_is_null_is_refused(driver):
+    """A column of nulls keys every row on ``null``, which merges them as
+    surely as a missing column narrows the pattern."""
+    drv, settings = driver
+    frames = _delta_frames([DOC_A], [(DELTA_PROPERTY, -1.0)])
+    frames[mmpdb_utils.PAIR_DELTA_QUERY] = frames[
+        mmpdb_utils.PAIR_DELTA_QUERY
+    ].assign(property_name=None)
+
+    with pytest.raises(neo4j_loader.MissingMergeKey, match="null values"):
+        neo4j_loader.load_frames(frames, settings, driver=drv)
+    assert _delta_rows(drv, settings) == []
+
+
+def test_a_frame_with_none_of_the_default_merge_keys_still_loads(driver, tiny_frames):
+    """Only *declared* keys are required. ``MERGE_KEY_PROPERTIES`` is a list
+    for every relationship type at once, so a frame carrying none of them --
+    IS_FRAGMENT_OF, say -- is keyed on its endpoints by design and must not be
+    caught by the same check."""
+    drv, settings = driver
+    written = neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
+
+    assert written["get_compound_fragment_edges"] == 1
+
+
 def test_deltas_are_declared_document_keyed():
     """Declared, not inferred from a ``rule_key`` column: by query name for the
     export's own provenance, and by relationship type for the loader's
