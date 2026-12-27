@@ -492,11 +492,16 @@ def canonical_pair_frame(frame: pd.DataFrame) -> pd.DataFrame:
     frame = _numeric_context_count(frame)
 
     ordered = frame.copy()
-    start = ordered["start_id"].astype(str)
-    end = ordered["end_id"].astype(str)
-    swap = start > end
-    ordered["start_id"] = start.where(~swap, end)
-    ordered["end_id"] = end.where(~swap, start)
+    # Compare as text -- the convention is lexicographic -- but write the values
+    # back as they arrived. Casting them would retype the Compound keys that the
+    # endpoint MATCH looks up while the node frame keeps whatever dtype it has:
+    # a CSV replay read with a default ``pd.read_csv`` gives integers in both,
+    # and stringifying only these columns made the MATCH find no node, so the
+    # load wrote no relationship while still reporting every row as sent.
+    first, second = ordered["start_id"], ordered["end_id"]
+    swap = first.astype(str) > second.astype(str)
+    ordered["start_id"] = first.where(~swap, second)
+    ordered["end_id"] = second.where(~swap, first)
     if not ordered.duplicated(subset=["start_id", "end_id"]).any():
         return ordered
 
@@ -568,9 +573,13 @@ def _pair_endpoints(frame: pd.DataFrame) -> list[dict]:
     not produce such a pair -- ``compound1_id`` and ``compound2_id`` are
     different compounds -- but a caller passing frames of its own can, and
     destroying the relationship is the worst available answer.
+
+    The ids are passed on as they arrived rather than stringified. They are
+    looked up against ``Compound.public_id``, so retyping them here would stop
+    the lookup matching a graph whose keys came from a frame this never saw.
     """
     return [
-        {"start_id": str(start), "end_id": str(end)}
+        {"start_id": start, "end_id": end}
         for start, end in zip(frame["start_id"], frame["end_id"], strict=True)
         if str(start) != str(end)
     ]

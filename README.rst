@@ -264,6 +264,29 @@ only where every row of a group has one -- the counts are over disjoint sets of
 ``pair`` rows, so they add -- and left empty where only some do, rather than
 invented by reading the others as zero.
 
+Reading an export back from CSV
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``canonical_pair_frame`` orders the endpoints by comparing them **as text**,
+because the convention is lexicographic, but it writes them back with the type
+they arrived with. Retyping them would be worse than useless: the endpoints are
+looked up against ``Compound.public_id``, and the node frame keeps whatever type
+*it* has, so stringifying only the pair columns makes the directed ``MATCH``
+look for ``'10'`` where the node was stored as ``10``, match nothing, and write
+no relationship -- while the load still reports every row, because it counts the
+rows it submits rather than the ones the server wrote.
+
+**Read every export with an explicit string dtype**, so the node keys and the
+pair endpoints stay the same type and a leading zero survives the round trip:
+
+.. code-block:: python
+
+    nodes = pd.read_csv("compounds.csv", dtype={"public_id": "string"})
+    pairs = pd.read_csv("pairs.csv", dtype={"start_id": "string", "end_id": "string"})
+
+With a default ``pd.read_csv`` an id such as ``007`` comes back as ``7``, which
+is a different compound.
+
 ``normalise_pair_direction`` then moves any relationship the graph holds the
 other way round for *those* pairs onto the canonical direction, folding it into
 the relationship already there if there is one. Both endpoints are looked up by

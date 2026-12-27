@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 
 from mmp_kg.settings import Settings
-from mmp_kg.utils import neo4j_loader
+from mmp_kg.utils import mmpdb_utils, neo4j_loader
 
 PREFIX = "mmpkg-test-"
 TEST_COMPOUNDS = (f"{PREFIX}c1", f"{PREFIX}c2")
@@ -1428,3 +1428,58 @@ def test_a_repeated_index_names_one_cell_not_several():
     assert "'many'" in message
     assert "nope" not in message
     assert "of 2 such" in message
+
+
+#: Numeric-looking ids whose lexicographic and numeric orders disagree, as
+#: integers. Neo4j distinguishes ``9`` from ``'9'``, so these cannot collide
+#: with a real molregno-keyed Compound, which is a string; the cleanup matches
+#: the integers only, for the same reason.
+_NUMERIC_IDS = (9, 10, 100)
+
+
+def test_a_numeric_csv_replay_keeps_the_node_and_pair_keys_in_step(driver, tmp_path):
+    """Replaying both exports with a default ``pd.read_csv`` gives integer ids
+    in the node frame *and* the pair frame. Ordering the pair endpoints by
+    casting them to text retyped only those two columns, so the directed MATCH
+    looked up ``'10'`` against a node stored as ``10`` and found nothing: no
+    relationship was written and the load still reported every row as sent,
+    because ``load_frames`` counts the rows it submits.
+    """
+    drv, settings = driver
+    a, b, c = _NUMERIC_IDS
+
+    pd.DataFrame([{"public_id": a, "smiles": "C"},
+                  {"public_id": b, "smiles": "CC"},
+                  {"public_id": c, "smiles": "CCC"}]).to_csv(tmp_path / "n.csv", index=False)
+    pd.DataFrame([{"start_id": b, "end_id": a, "context_count": 3},
+                  {"start_id": c, "end_id": a, "context_count": 2}]).to_csv(
+                      tmp_path / "p.csv", index=False)
+
+    nodes = pd.read_csv(tmp_path / "n.csv")
+    pairs = pd.read_csv(tmp_path / "p.csv")
+    assert nodes["public_id"].dtype == "int64"      # the premise of the test
+    assert pairs["start_id"].dtype == "int64"
+
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                 if i["query"] in ("get_compound_nodes", "get_compound_compound_edges"))
+    ids = list(_NUMERIC_IDS)
+    with drv.session(database=settings.neo4j_database) as s:
+        s.run("MATCH (n:Compound) WHERE n.public_id IN $ids DETACH DELETE n", ids=ids).consume()
+    try:
+        neo4j_loader.load_frames(
+            {"get_compound_nodes": nodes, "get_compound_compound_edges": pairs},
+            settings, driver=drv, spec=spec,
+        )
+        with drv.session(database=settings.neo4j_database) as s:
+            written = s.run(
+                "MATCH (x:Compound)-[r:IS_MMP_OF]->(y:Compound) "
+                "WHERE x.public_id IN $ids AND y.public_id IN $ids "
+                "RETURN count(r) AS n", ids=ids,
+            ).single()["n"]
+        assert written == len(pairs), (
+            f"{written} of {len(pairs)} pairs reached the graph; the node keys and "
+            "the pair endpoints are not the same type"
+        )
+    finally:
+        with drv.session(database=settings.neo4j_database) as s:
+            s.run("MATCH (n:Compound) WHERE n.public_id IN $ids DETACH DELETE n", ids=ids).consume()

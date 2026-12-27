@@ -335,6 +335,13 @@ Test fixture builder
   written, not up front on the strength of the spec, which names the
   relationship whatever the export holds. Idempotent, and it logs how many it
   moved.
+- The endpoints are ordered by comparing them as text but written back with the
+  type they arrived with. Casting them retyped only those two columns while the
+  node frame kept its own dtype, so replaying both exports through a default
+  ``pd.read_csv`` -- integers in each -- made the directed ``MATCH`` look up
+  ``'10'`` against a node stored as ``10``: 0 of 2 pairs reached the graph, and
+  the load reported both as written. ``README.rst`` recommends an explicit
+  string dtype at read time, which also keeps a leading zero.
 - A pair no load covers keeps whichever direction it was stored in, so
   ``start_id <= end_id`` is a property of the export and not an invariant of an
   accumulated graph, which ``README.rst`` says plainly. **One relationship per
