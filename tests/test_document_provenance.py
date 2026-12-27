@@ -249,6 +249,30 @@ def test_attach_gives_a_cross_document_pair_both_documents():
     assert pairs["documents"].tolist() == [sorted([DOC_A, DOC_B])]
 
 
+def test_canonicalising_a_pair_keeps_its_documents():
+    """Collapsing the two stored directions loses no provenance.
+
+    ``IS_MMP_OF`` is attributed from the union of its endpoints' documents, and
+    a union is symmetric, so whichever way round the surviving row is stored it
+    carries what both of the former rows carried.
+    """
+    documents = provenance.BuildDocuments.from_assay_data(
+        [DOC_A, DOC_B], _assay_data(("1", DOC_A), ("2", DOC_B))
+    )
+    forwards = _full_export()
+    backwards = _full_export()
+    backwards["get_compound_compound_edges"] = pd.DataFrame(
+        [{"start_id": "2", "end_id": "1"}])
+
+    assert (
+        provenance.attach(forwards, documents)["get_compound_compound_edges"]
+        ["documents"].tolist()
+        == provenance.attach(backwards, documents)["get_compound_compound_edges"]
+        ["documents"].tolist()
+        == [sorted([DOC_A, DOC_B])]
+    )
+
+
 def test_attach_without_documents_changes_nothing():
     before = _full_export()
     after = provenance.attach(dict(before), provenance.BuildDocuments(ids=()))

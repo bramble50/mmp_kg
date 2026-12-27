@@ -129,7 +129,9 @@ Compound               node               ``public_id`` (key), ``smiles``
 Fragment               node               ``smiles`` (key), ``num_heavies``
 Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
 Document               node               ``chembl_id`` (key), the ChEMBL document
-IS_MMP_OF              Compound->Compound the pair relationship
+IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds; read it
+                                          undirected, ``-[:IS_MMP_OF]-``. Carries
+                                          ``context_count``; see `Matched pairs`_
 IS_FRAGMENT_OF         Compound->Fragment
 IS_IN_ENVIRONMENT      Fragment->Env
 HAS_PARENT_ENVIRONMENT Env->Env           child (specific) -> parent (general); see
@@ -149,6 +151,165 @@ list of ChEMBL document ids it came from. Three carry none: the two provenance
 relationships, whose endpoint is the document itself, and
 ``HAS_PARENT_ENVIRONMENT``, which records mmpdb's containment hierarchy and
 holds whatever document the build covered. See `Document provenance`_.
+
+Matched pairs
+=============
+
+``IS_MMP_OF`` says that two compounds are a matched molecular pair. The
+relation is **symmetric**, and a graph built by this release holds exactly one
+relationship per unordered pair of compounds. (Loading this export into a graph
+an *earlier* version built is a different matter -- see `Loading into a graph
+built before this convention`_.)
+
+**Read it undirected.** ``-[:IS_MMP_OF]-`` is the only correct form:
+
+.. code-block:: cypher
+
+    // Every compound that is a matched pair of this one.
+    MATCH (c:Compound {public_id: '482192'})-[:IS_MMP_OF]-(x:Compound)
+    RETURN x.public_id, x.smiles
+
+    // With the number of mmpdb pair rows behind each edge.
+    MATCH (c:Compound {public_id: '482192'})-[r:IS_MMP_OF]-(x:Compound)
+    RETURN x.public_id, r.context_count
+    ORDER BY r.context_count DESC
+
+.. code-block:: cypher
+
+    // WRONG. The arrow is an artefact of the sort below, so this returns
+    // whichever subset of the pairs happens to be stored that way round.
+    MATCH (c:Compound {public_id: '482192'})-[:IS_MMP_OF]->(x:Compound)
+    RETURN x.public_id
+
+Why the direction is not a fact about the compounds
+---------------------------------------------------
+
+mmpdb's ``pair`` table holds one row per (compound pair, rule environment,
+constant), and which compound is ``compound1_id`` follows from mmpdb's
+canonicalisation of the *rule* — from-fragment to to-fragment — not from
+anything asymmetric about the two compounds. In the database built from
+CHEMBL3301361 that gives 24,036 ordered pairs, of which 18,926 are stored in
+one direction only and 5,110 have the reverse stored as well; canonicalising
+leaves 21,481 unordered pairs.
+
+So a directed query under-reported, and said nothing about it. Compound
+``482192`` is ``compound1_id`` for 4 of its pairs and ``compound2_id`` for 9,
+over 12 distinct partners — one partner is stored both ways round.
+``-[:IS_MMP_OF]->`` returned 4 of the 12, with no error and nothing in the
+result to indicate the loss.
+
+The ordering convention
+-----------------------
+
+``get_compound_compound_edges`` orders the two ``public_id`` values and groups
+on the ordered pair, so one of them is always ``start_id``. The order is
+**lexicographic**, under SQLite's default ``BINARY`` collation — the collation
+``public_id`` carries, since mmpdb leaves its ``$COLLATE$`` placeholder empty
+for SQLite.
+
+It is deliberately *not* numeric. ``compound.public_id`` is ``VARCHAR(255)``;
+a ChEMBL-derived build writes a molregno into it, but nothing in mmpdb requires
+that, so ``CAST(public_id AS INTEGER)`` would collapse every non-numeric id to
+0 and order those arbitrarily. Lexicographic order is total over every string
+mmpdb can hold, and it is stable, which is what the loader's ``MERGE`` needs in
+order to reach the same relationship on every re-run.
+
+Which of the two compounds ends up at ``start_id`` therefore carries no
+chemical meaning — ``'100'`` sorts before ``'9'`` — and that is precisely why
+the relationship is documented as undirected rather than given a reading.
+
+``context_count``
+-----------------
+
+``context_count`` is the number of mmpdb ``pair`` rows the relationship stands
+for: how many (rule environment, constant) contexts the two compounds were
+found to be a matched pair in, summed over both of the directions that were
+collapsed. Across the CHEMBL3301361 build the counts sum to 264,432, the
+``pair`` row count, with a maximum of 318 on a single edge.
+
+It makes the collapse visible rather than hidden, and it is the honest signal
+that a single ``IS_MMP_OF`` edge can stand for a great many transformations.
+Two limits on it, stated plainly:
+
+* **It does not say what changed.** The identity of those contexts — which
+  transformation, in which environment, against which constant — is not on this
+  relationship, and cannot be recovered from it. Answering "what changed between
+  these two compounds?" from the graph needs a relationship per ``pair`` row,
+  which this one is not.
+* **In a graph accumulated over several documents it describes the most recent
+  build.** ``context_count`` is ``SET`` on merge, not accumulated, so where two
+  builds both find the same pair the value is the second build's count, not the
+  sum. For the single-document graph the pipeline documents, it is exact. The
+  ``documents`` list is accumulated, as it is on every structural relationship,
+  so the provenance stays complete either way.
+
+Loading into a graph built before this convention
+--------------------------------------------------
+
+**A fresh build gets one relationship per unordered pair. Loading this export
+over a graph an earlier version built does not.**
+
+An earlier version stored the pairs in mmpdb's order, so some of them sit
+against the convention. ``edge_query()`` in ``mmp_kg.utils.neo4j_loader``
+MERGEs a *directed* pattern, which cannot match a relationship stored the other
+way round, so it creates the canonical one beside the stale one rather than
+finding it. Verified against a live server, seeding ``b -> a`` and then loading
+this export's ``a -> b``:
+
+.. code-block:: text
+
+    before: [('b', 'a', None)]                   1 relationship, 1 partner
+    after:  [('a', 'b', 3), ('b', 'a', None)]    2 relationships, 1 partner
+
+So the pair then has two relationships, only one of which carries a
+``context_count``, and the undirected lookup above returns that partner twice.
+
+Until such a graph has been rebuilt:
+
+.. code-block:: cypher
+
+    // Partner lookups: de-duplicate.
+    MATCH (c:Compound {public_id: '482192'})-[:IS_MMP_OF]-(x:Compound)
+    RETURN DISTINCT x.public_id, x.smiles
+
+    // Degree: count distinct partners, not relationships.
+    MATCH (c:Compound {public_id: '482192'})-[:IS_MMP_OF]-(x:Compound)
+    RETURN count(DISTINCT x) AS partners
+
+    // How many pairs are affected.
+    MATCH (a:Compound)-[:IS_MMP_OF]->(b:Compound)
+    WHERE (b)-[:IS_MMP_OF]->(a) AND a.public_id < b.public_id
+    RETURN count(*) AS pairs_with_two_relationships
+
+A stale relationship does **not** corrupt a sum. Cypher's aggregations ignore
+nulls, so summing ``[3, null]`` gives 3, not null, even though ``count(r)`` is 2.
+What stops a total from matching the source is narrower, and there are three
+ways to get it wrong:
+
+- **Sum with a directed match.** An undirected match traverses each relationship
+  from both of its endpoints, so it counts every one twice: over the duplicated
+  pair above, ``-[r:IS_MMP_OF]-`` sums to 6 where ``-[r:IS_MMP_OF]->`` sums to 3.
+  The undirected form is right for partner lookups and wrong for totals.
+- **Pairs the export never wrote contribute nothing.** A pair held only as a
+  stale relationship has no ``context_count`` at all, so it is simply absent from
+  the total rather than wrong in it.
+- **Overlapping loads keep only the latest count.** ``context_count`` is ``SET``
+  on merge, not accumulated, so loading a second document that shares a pair
+  replaces that pair's count instead of adding to it. See the note above.
+
+**So to match the ``pair`` row count, load one export into an empty graph and sum
+over a directed match.** On a graph built that way
+``pairs_with_two_relationships`` is 0 and ``context_count`` sums to the ``pair``
+row count exactly.
+
+Indexing
+--------
+
+Nothing was added. ``IS_MMP_OF`` has no merge key of its own, so both the load
+and every query above are anchored on ``(:Compound {public_id: ...})``, which
+the existing ``compound_public_id_unique`` constraint already serves; the
+expansion from that node walks the relationship store, which no relationship
+index participates in.
 
 The environment hierarchy
 =========================

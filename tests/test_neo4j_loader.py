@@ -691,6 +691,89 @@ def test_a_missing_parent_is_not_a_root(driver):
     assert mid not in no_edge and leaf not in no_edge
 
 
+# ------------------------------------------------------------ matched pairs
+#: ``(rule_environment_id, compound1_id, compound2_id, constant_id)`` over three
+#: compounds whose ids are their 1-based positions in ``_PAIR_COMPOUNDS``.
+#: ``p1`` is a pair with ``p2`` in both stored directions and with ``p3`` in one,
+#: so it has two partners across three stored directions. The ids sort
+#: ``p1 < p2 < p3``, so mmpdb stores the ``p1``/``p3`` pair against the ordering
+#: convention and the ``p1``/``p2`` pair both ways: between them both of the
+#: stored orders the export has to collapse.
+_PAIR_COMPOUNDS = (f"{PREFIX}p1", f"{PREFIX}p2", f"{PREFIX}p3")
+_PAIR_ROWS = (
+    (1, 1, 2, 1),    # p1 -> p2
+    (2, 2, 1, 1),    # p2 -> p1, the reciprocal
+    (3, 3, 1, 1),    # p3 -> p1, one direction only, and the wrong way round
+)
+
+
+def test_a_compounds_pairs_are_one_relationship_each(driver, pair_mmpdb):
+    """An undirected match returns every partner, and each of them once.
+
+    The export query is run for real here rather than hand-written, because
+    this is the defect it exists to fix: mmpdb's stored order gave ``p1`` two
+    relationships to ``p2`` and one to ``p3``, so an undirected match counted
+    three relationships for two partners and a directed one returned a subset.
+    """
+    drv, settings = driver
+    _load_pair_export(drv, settings, pair_mmpdb(_PAIR_COMPOUNDS, _PAIR_ROWS))
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = s.run(
+            "MATCH (c:Compound {public_id: $id})-[r:IS_MMP_OF]-(x:Compound) "
+            "RETURN count(r) AS relationships, "
+            "collect(DISTINCT x.public_id) AS partners",
+            id=_PAIR_COMPOUNDS[0],
+        ).single()
+        doubled = s.run(
+            "MATCH (a:Compound)-[r:IS_MMP_OF]-(b:Compound) "
+            "WHERE a.public_id STARTS WITH $p AND a.public_id < b.public_id "
+            "WITH a, b, count(r) AS n WHERE n > 1 RETURN count(*) AS c", p=PREFIX,
+        ).single()["c"]
+
+    assert sorted(row["partners"]) == sorted(_PAIR_COMPOUNDS[1:])
+    # Two partners, two relationships: the reciprocal is not a second edge.
+    assert row["relationships"] == 2
+    assert doubled == 0
+
+
+def _load_pair_export(drv, settings, mmpdb_path):
+    """Load the real pair export from ``mmpdb_path`` through the real loader.
+
+    The export query is run for real rather than hand-written: the collapse it
+    performs is what these tests are about.
+    """
+    from mmp_kg.connectors import get_dbase
+    from mmp_kg.utils.mmpdb_utils import NODE_EDGE_SPEC
+
+    db = get_dbase("mmpdb", db_path=mmpdb_path)
+    queries = ("get_compound_nodes", "get_compound_compound_edges")
+    frames = {query: db.make_query(query) for query in queries}
+    spec = tuple(item for item in NODE_EDGE_SPEC if item["query"] in queries)
+    return neo4j_loader.load_frames(frames, settings, driver=drv, spec=spec)
+
+
+
+
+
+def test_context_count_reaches_the_graph(driver, pair_mmpdb):
+    """The collapse is visible on the edge rather than hidden by it."""
+    drv, settings = driver
+    _load_pair_export(drv, settings, pair_mmpdb(_PAIR_COMPOUNDS, _PAIR_ROWS))
+
+    with drv.session(database=settings.neo4j_database) as s:
+        counts = {
+            tuple(sorted((r["a"], r["b"]))): r["context_count"]
+            for r in s.run(
+                "MATCH (a:Compound)-[r:IS_MMP_OF]->(b:Compound) "
+                "WHERE a.public_id STARTS WITH $p "
+                "RETURN a.public_id AS a, b.public_id AS b, "
+                "r.context_count AS context_count", p=PREFIX)
+        }
+
+    p1, p2, p3 = _PAIR_COMPOUNDS
+    assert counts == {tuple(sorted((p1, p2))): 2, tuple(sorted((p1, p3))): 1}
+    assert sum(counts.values()) == len(_PAIR_ROWS)
 def test_a_missing_documents_cell_does_not_clear_stored_provenance(driver):
     """``[d IN null WHERE ...]`` is null and ``[] + null`` is null, so the
     accumulation ``SET`` removed the list the relationship already held.

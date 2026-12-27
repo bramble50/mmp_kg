@@ -59,6 +59,64 @@ def second_sample_smiles() -> list[tuple[str, str]]:
     return list(SECOND_SAMPLE_SMILES)
 
 
+#: The two tables ``get_compound_nodes`` and ``get_compound_compound_edges``
+#: read, as mmpdb declares them (mmpdblib/schema.sql). ``$COLLATE$`` is empty
+#: for SQLite, so ``public_id`` compares under the default BINARY collation,
+#: which is what the export query's ordering relies on.
+_PAIR_SCHEMA = """
+CREATE TABLE compound (
+    id INTEGER PRIMARY KEY,
+    public_id VARCHAR(255) NOT NULL UNIQUE,
+    input_smiles VARCHAR(255) NOT NULL,
+    clean_smiles VARCHAR(255) NOT NULL,
+    clean_num_heavies INTEGER NOT NULL
+);
+CREATE TABLE pair (
+    id INTEGER PRIMARY KEY,
+    rule_environment_id INTEGER NOT NULL,
+    compound1_id INTEGER NOT NULL REFERENCES compound (id),
+    compound2_id INTEGER NOT NULL REFERENCES compound (id),
+    constant_id INTEGER
+);
+"""
+
+
+@pytest.fixture
+def pair_mmpdb(tmp_path):
+    """Build a minimal mmpdb holding only ``compound`` and ``pair``.
+
+    mmpdb decides which compound of a pair is ``compound1_id`` from its
+    canonicalisation of the *rule*, so a real build cannot be made to produce a
+    chosen mix of one-direction and reciprocal pairs. Writing the two tables
+    directly is the only way to pin that case.
+
+    Call it with ``(public_ids, pairs)``, where ``pairs`` are
+    ``(rule_environment_id, compound1_id, compound2_id, constant_id)`` tuples
+    and a compound's id is its 1-based position in ``public_ids``.
+    """
+    import sqlite3
+
+    def build(public_ids, pairs, name="pairs.mmpdb"):
+        path = tmp_path / name
+        with sqlite3.connect(path) as db:
+            db.executescript(_PAIR_SCHEMA)
+            db.executemany(
+                "INSERT INTO compound VALUES (?, ?, ?, ?, ?)",
+                [
+                    (i, public_id, "C" * i, "C" * i, i)
+                    for i, public_id in enumerate(public_ids, start=1)
+                ],
+            )
+            db.executemany(
+                "INSERT INTO pair (rule_environment_id, compound1_id, "
+                "compound2_id, constant_id) VALUES (?, ?, ?, ?)",
+                list(pairs),
+            )
+        return path
+
+    return build
+
+
 @pytest.fixture(scope="session")
 def chembl_db() -> Path:
     if not CHEMBL_FIXTURE.exists():

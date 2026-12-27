@@ -131,6 +131,111 @@ def test_dataset_metadata(built_mmpdb):
     assert info.iloc[0]["num_compounds"] > 0
 
 
+# ------------------------------------------------------------ matched pairs
+#
+# "is a matched pair of" is symmetric, and the graph holds one relationship per
+# unordered pair. mmpdb's ``pair`` table stores the relation asymmetrically --
+# one row per (compound pair, rule environment, constant), ordered by its
+# canonicalisation of the rule -- so these check the collapse the export query
+# performs, not mmpdb's ordering.
+
+#: public_ids whose lexicographic and numeric orders disagree, so a test that
+#: names the expected ``start_id`` pins the documented convention. Real
+#: ChEMBL-derived ids are all numeric strings, which is exactly why the
+#: distinction would otherwise go unnoticed.
+_PAIR_IDS = ("9", "10", "100")
+
+#: ``(rule_environment_id, compound1_id, compound2_id, constant_id)``; the
+#: compound ids are 1-based positions in :data:`_PAIR_IDS`.
+#:
+#: '9' and '10' are a pair in both stored directions and in three contexts
+#: between them; '9' and '100' are a pair in one direction only, twice, over
+#: two different constants in the same rule environment.
+_PAIR_ROWS = (
+    (1, 1, 2, 1),    # '9'  -> '10'
+    (2, 2, 1, 1),    # '10' -> '9'   -- the reciprocal of the row above
+    (3, 1, 2, 1),    # '9'  -> '10'  again, a second context
+    (4, 1, 3, 1),    # '9'  -> '100'
+    (4, 1, 3, 2),    # '9'  -> '100' again, same environment, other constant
+)
+
+
+def test_matched_pairs_collapse_to_one_edge_per_unordered_pair(pair_mmpdb):
+    """Three stored directions over five rows become two undirected edges.
+
+    Exporting mmpdb's own order gave three edges -- '9'->'10', '10'->'9' and
+    '9'->'100' -- so the same two compounds carried two relationships and a
+    directed query over either returned a subset of the pairs.
+    """
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    edges = db.make_query("get_compound_compound_edges")
+
+    pairs = sorted(zip(edges["start_id"], edges["end_id"], strict=True))
+    assert pairs == [("10", "9"), ("100", "9")]
+
+    # One row per unordered pair, so no two compounds have two edges.
+    assert len(edges) == len({frozenset(p) for p in pairs})
+
+
+def test_matched_pair_order_is_lexicographic_not_numeric(pair_mmpdb):
+    """The documented convention, checked where the two orders disagree.
+
+    ``public_id`` is ``VARCHAR(255)``; a numeric sort would need a CAST that
+    collapses every non-numeric id to 0. Which id lands at ``start_id`` has no
+    chemical meaning -- the point is that the order is total and stable, so the
+    loader's MERGE reproduces it on every re-run.
+    """
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    edges = db.make_query("get_compound_compound_edges")
+
+    for start, end in zip(edges["start_id"], edges["end_id"], strict=True):
+        assert start <= end                  # lexicographic
+        assert int(start) > int(end)         # and deliberately not numeric
+
+
+def test_matched_pair_context_count_covers_both_directions(pair_mmpdb):
+    """``context_count`` is the number of ``pair`` rows the edge stands for."""
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    edges = db.make_query("get_compound_compound_edges")
+
+    counts = dict(zip(
+        zip(edges["start_id"], edges["end_id"], strict=True),
+        edges["context_count"], strict=True,
+    ))
+    # '9'/'10': two rows one way and one the other.
+    assert counts[("10", "9")] == 3
+    # '9'/'100': one rule environment, two constants.
+    assert counts[("100", "9")] == 2
+    assert sum(counts.values()) == len(_PAIR_ROWS)
+
+
+def test_matched_pairs_are_undirected_in_the_real_build(built_mmpdb):
+    """The same two properties against a database mmpdb built for itself."""
+    import sqlite3
+
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    edges = frames["get_compound_compound_edges"]
+    assert not edges.empty
+
+    pairs = list(zip(edges["start_id"], edges["end_id"], strict=True))
+    assert len(pairs) == len({frozenset(p) for p in pairs})
+    assert all(start <= end for start, end in pairs)
+
+    with sqlite3.connect(f"file:{built_mmpdb}?mode=ro", uri=True) as db:
+        rows = db.execute("SELECT COUNT(*) FROM pair").fetchone()[0]
+        unordered = db.execute(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT "
+            "MIN(c1.public_id, c2.public_id), MAX(c1.public_id, c2.public_id) "
+            "FROM pair p "
+            "JOIN compound c1 ON c1.id = p.compound1_id "
+            "JOIN compound c2 ON c2.id = p.compound2_id)"
+        ).fetchone()[0]
+
+    assert len(edges) == unordered
+    # Nothing is dropped by the collapse: every pair row is still accounted for.
+    assert int(edges["context_count"].sum()) == rows
+
+
 # ------------------------------------------------- the environment hierarchy
 def _environment_hierarchy(mmpdb_file):
     """The node set and each node's parent, straight from the mmpdb file.
