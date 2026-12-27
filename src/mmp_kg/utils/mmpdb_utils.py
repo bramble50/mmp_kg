@@ -44,6 +44,10 @@ MMPDB_FILENAME = "mmp.mmpdb"
 #: :func:`report_environment_parent_gaps`.
 PARENT_EDGE_QUERY = "get_environment_parent_edges"
 PARENT_GAP_QUERY = "get_environment_parent_gaps"
+#: Pairs whose ``constant_id`` resolves to no ``constant_smiles`` row.
+CONSTANT_GAP_QUERY = "get_pairs_with_unresolvable_constants"
+#: The per-``pair``-row export, which the constant check guards.
+MEASURED_PAIR_QUERY = "get_compound_measured_pair_edges"
 
 # Graph elements exported from the mmpdb database, in load order.
 # ``query`` names a template in mmp_kg.connectors.mmpdb_sql.QUERIES.
@@ -54,6 +58,11 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     {"kind": "nodes", "label": "Fragment", "query": "get_fragment_nodes", "key": "smiles"},
     {"kind": "nodes", "label": "Environment", "query": "get_environment_nodes", "key": "smarts"},
     {"kind": "edges", "type": "IS_MMP_OF", "query": "get_compound_compound_edges",
+     "start": "Compound", "end": "Compound"},
+    # One per ``pair`` row, against IS_MMP_OF's one per unordered pair. Directed,
+    # unlike IS_MMP_OF: the arrow is the transformation's own direction. Loaded
+    # after the Compound nodes above, so both endpoints exist.
+    {"kind": "edges", "type": "MEASURED_PAIR", "query": "get_compound_measured_pair_edges",
      "start": "Compound", "end": "Compound"},
     {"kind": "edges", "type": "IS_FRAGMENT_OF", "query": "get_compound_fragment_edges",
      "start": "Compound", "end": "Fragment"},
@@ -788,6 +797,53 @@ def report_environment_parent_gaps(mmpdb) -> int:
     return len(gaps)
 
 
+class UnresolvableConstant(ValueError):
+    """A ``pair`` row names a constant the database does not hold.
+
+    ``MEASURED_PAIR`` is keyed on the constant, so such a row can be neither
+    exported nor written: the inner join drops it silently and a ``LEFT JOIN``
+    would write a null merge key. Raised before the export rather than after,
+    because the row is gone before any batch reaches the loader -- which is why
+    the loader's own count cannot catch this one.
+    """
+
+
+def require_resolvable_constants(mmpdb) -> None:
+    """Raise unless every ``pair`` row resolves to a constant.
+
+    ``pair.constant_id`` is the one of the four columns mmpdb leaves nullable,
+    and a dangling id is possible besides, so an inner join on
+    ``constant_smiles`` can drop rows. Nothing downstream would show it:
+    ``IS_MMP_OF``'s ``context_count`` is computed from ``pair`` alone and would
+    still count the missing context, so the graph would claim more contexts than
+    it holds -- and the documented cross-check, ``count(MEASURED_PAIR)`` equal to
+    ``sum(IS_MMP_OF.context_count)``, would quietly stop holding.
+
+    No such row appears in a database built by ``mmpdb index`` from this
+    pipeline's own fragmentation; this guards the schema's allowance, not an
+    observed case.
+    """
+    gaps = mmpdb.make_query(CONSTANT_GAP_QUERY)
+    if gaps.empty:
+        _logger.info(
+            "Matched pairs: every pair row resolves to a constant, so none is "
+            "dropped from the MEASURED_PAIR export"
+        )
+        return
+    first = gaps.iloc[0]
+    raise UnresolvableConstant(
+        f"{len(gaps)} pair row(s) name a constant this database does not hold, "
+        f"so they cannot be exported as MEASURED_PAIR, which is keyed on the "
+        f"constant. First: pair id {first['pair_id']} "
+        f"({first['compound1']} -> {first['compound2']}) names constant_id "
+        f"{first['constant_id']!r}. Pair ids: "
+        f"{', '.join(str(i) for i in gaps['pair_id'].head(20))}"
+        f"{' ...' if len(gaps) > 20 else ''}. "
+        f"IS_MMP_OF would still count these contexts, so the graph would claim "
+        f"more than it holds. Rebuild the mmpdb file with mmpdb index."
+    )
+
+
 def export_graph_elements(
     mmpdb_file: Path,
     settings: Settings | None = None,
@@ -821,6 +877,9 @@ def export_graph_elements(
 
     if PARENT_EDGE_QUERY in frames:
         report_environment_parent_gaps(mmpdb)
+
+    if MEASURED_PAIR_QUERY in frames:
+        require_resolvable_constants(mmpdb)
 
     if documents is not None:
         provenance.attach(frames, documents)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pandas as pd
 import pytest
 
@@ -440,3 +442,164 @@ def test_the_gap_is_reported_when_the_export_runs(
             mmpdb_with_an_unused_parent, settings, spec=spec
         )
     assert "1 environment(s) name a parent" in caplog.text
+
+
+def test_measured_pair_exports_one_row_per_pair_row(pair_mmpdb):
+    """``MEASURED_PAIR`` is per ``pair`` row, where ``IS_MMP_OF`` is per pair.
+
+    The same five rows that collapse to two ``IS_MMP_OF`` edges give five
+    ``MEASURED_PAIR`` rows, because each is a different transformation context.
+    """
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    edges = db.make_query("get_compound_measured_pair_edges")
+
+    assert len(edges) == len(_PAIR_ROWS) == 5
+    # mmpdb's own direction is kept, not canonicalised: '10' -> '9' stays that
+    # way round, where IS_MMP_OF would store it as ('10', '9') by the ordering
+    # convention and nothing else.
+    assert sorted(zip(edges["start_id"], edges["end_id"], strict=True)) == [
+        ("10", "9"), ("9", "10"), ("9", "10"), ("9", "100"), ("9", "100"),
+    ]
+
+
+def test_measured_pair_is_unique_only_once_the_constant_is_included(pair_mmpdb):
+    """The collision the merge key has to avoid.
+
+    Rows 4 and 5 of :data:`_PAIR_ROWS` are the same compound pair in the same
+    rule environment over two different constants. Keyed on (pair, rule
+    environment) they are one relationship and one row is lost; the constant is
+    what separates them. In the database built from CHEMBL3301361 this is 197
+    groups and 383 rows.
+    """
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    edges = db.make_query("get_compound_measured_pair_edges")
+
+    without = {
+        (s, e, k) for s, e, k in zip(
+            edges["start_id"], edges["end_id"], edges["rule_environment_key"],
+            strict=True,
+        )
+    }
+    with_constant = {
+        (s, e, k, c) for s, e, k, c in zip(
+            edges["start_id"], edges["end_id"], edges["rule_environment_key"],
+            edges["constant"], strict=True,
+        )
+    }
+    assert len(without) == 4           # two rows collide
+    assert len(with_constant) == 5     # the constant separates them
+    assert len(with_constant) == len(edges)
+
+
+def test_measured_pair_carries_the_transformation(pair_mmpdb):
+    """Each row names what changed, where, and against which constant part."""
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    edges = db.make_query("get_compound_measured_pair_edges")
+
+    for column in ("rule_environment_key", "constant", "rule_smiles",
+                   "environment_smarts", "environment_pseudosmiles", "radius"):
+        assert column in edges.columns, column
+        assert edges[column].notna().all(), column
+
+    # The two rows of rule environment 4 differ in the constant and in nothing
+    # else, which is the whole point of including it in the key.
+    env4 = edges[edges["rule_environment_key"].str.contains("from4>>")]
+    assert len(env4) == 2
+    assert set(env4["constant"]) == {"[*:1]constant1", "[*:1]constant2"}
+    assert set(env4["rule_smiles"]) == {"[*:1]from4>>[*:1]to4"}
+    assert set(env4["environment_smarts"]) == {"[#0;env4]"}
+
+    # The key is the rule, the environment and the radius -- not the property
+    # name, which only a rule *statistic* is per.
+    row = edges.iloc[0]
+    assert row["rule_environment_key"] == (
+        f"{row['rule_smiles']}|{row['environment_smarts']}|{row['radius']}"
+    )
+
+
+def test_measured_pair_keeps_every_radius(pair_mmpdb):
+    """Radii are stored per radius and never aggregated.
+
+    Two rule environments over the same rule at different radii are two
+    relationships, because an analysis weighting across radii needs both.
+    """
+    rows = ((1, 1, 2, 1), (2, 1, 2, 1))
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(
+        _PAIR_IDS, rows, radii={1: 0, 2: 3}))
+    edges = db.make_query("get_compound_measured_pair_edges")
+
+    assert len(edges) == 2
+    assert sorted(edges["radius"]) == [0, 3]
+    assert len(set(edges["rule_environment_key"])) == 2
+
+
+def test_a_pair_with_no_constant_is_refused_not_dropped(pair_mmpdb, tmp_path):
+    """A row the inner join would drop is named, not lost.
+
+    ``pair.constant_id`` is the one of the four columns mmpdb leaves nullable --
+    ``constant_id INTEGER REFERENCES constant_smiles(id)``, against NOT NULL on
+    the other three -- so a row can name no constant, or a constant the database
+    does not hold. ``MEASURED_PAIR`` is keyed on the constant, so such a row can
+    be neither exported nor written: the join drops it with nothing raised, and
+    a LEFT JOIN would write a null merge key.
+
+    Nothing downstream would show the loss. ``IS_MMP_OF``'s ``context_count``
+    comes from ``pair`` alone and still counts the missing context, so the graph
+    claims more contexts than it holds, and the loader cannot catch it either --
+    the row is gone before any batch is sent.
+    """
+    path = pair_mmpdb(("A", "B"), [(1, 1, 2, None)])
+    db = get_dbase("mmpdb", db_path=path)
+
+    # The export itself drops it, which is the whole problem.
+    assert len(db.make_query("get_compound_measured_pair_edges")) == 0
+    # while IS_MMP_OF still counts the context
+    assert list(db.make_query("get_compound_compound_edges")["context_count"]) == [1]
+
+    with pytest.raises(mmpdb_utils.UnresolvableConstant) as excinfo:
+        mmpdb_utils.require_resolvable_constants(db)
+
+    message = str(excinfo.value)
+    assert "pair id 1" in message            # the offending row is named
+    assert "A -> B" in message
+    assert "IS_MMP_OF would still count" in message
+
+
+def test_the_export_refuses_a_pair_with_no_constant(pair_mmpdb, settings):
+    """The check runs as part of the export, not only when called directly."""
+    path = pair_mmpdb(("A", "B"), [(1, 1, 2, 1), (2, 1, 2, None)])
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                 if i["query"] == mmpdb_utils.MEASURED_PAIR_QUERY)
+
+    with pytest.raises(mmpdb_utils.UnresolvableConstant, match="pair id 2"):
+        mmpdb_utils.export_graph_elements(path, settings, spec=spec)
+
+
+def test_a_complete_export_passes_the_constant_check(pair_mmpdb):
+    """The guard does not fire on rows that do resolve."""
+    db = get_dbase("mmpdb", db_path=pair_mmpdb(_PAIR_IDS, _PAIR_ROWS))
+    mmpdb_utils.require_resolvable_constants(db)   # must not raise
+    assert len(db.make_query("get_compound_measured_pair_edges")) == len(_PAIR_ROWS)
+
+
+def test_a_pair_whose_constant_was_deleted_is_refused_too(pair_mmpdb):
+    """A dangling constant id is caught as well as a null one.
+
+    The two are different faults -- a null means mmpdb recorded no constant, a
+    dangling id means the ``constant_smiles`` row is gone -- but both make the
+    export's inner join drop the row, so both must be refused. The guard catches
+    them together because it LEFT JOINs and asks for ``cs.id IS NULL``, which is
+    true in either case. Pinned here so that narrowing the check to
+    ``p.constant_id IS NULL`` would fail rather than quietly stop catching this
+    one.
+    """
+    path = pair_mmpdb(("A", "B"), [(1, 1, 2, 1), (2, 1, 2, 2)])
+    with sqlite3.connect(path) as conn:          # leave pair 2 pointing at nothing
+        conn.execute("DELETE FROM constant_smiles WHERE id = 2")
+    db = get_dbase("mmpdb", db_path=path)
+
+    assert list(db.make_query("get_pairs_with_unresolvable_constants")["pair_id"]) == [2]
+    assert len(db.make_query("get_compound_measured_pair_edges")) == 1   # dropped
+
+    with pytest.raises(mmpdb_utils.UnresolvableConstant, match="pair id 2"):
+        mmpdb_utils.require_resolvable_constants(db)

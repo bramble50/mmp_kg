@@ -51,7 +51,20 @@ _KEY_PROPERTY = {
 #: they appear in the merge pattern. Which of them a given frame uses is taken
 #: from the frame's own columns, so a frame carrying no document provenance is
 #: keyed exactly as it was before provenance existed.
-MERGE_KEY_PROPERTIES = ("rule_key", provenance.DOCUMENT_KEY)
+MERGE_KEY_PROPERTIES = (
+    "rule_key",
+    # MEASURED_PAIR's identity. The constant is part of it, not decoration: in
+    # the database built from CHEMBL3301361, 197 (compound pair, rule
+    # environment) groups hold more than one constant across 580 rows, so a key
+    # of (pair, rule environment) alone merges them down to 197 and loses 383
+    # rows -- silently, MERGE having nothing to object to. Together with the two
+    # endpoints these reproduce mmpdb's own (compound1, compound2,
+    # rule_environment, constant), which is unique across the ``pair`` table:
+    # 264,432 rows, 264,432 distinct combinations.
+    "rule_environment_key",
+    "constant",
+    provenance.DOCUMENT_KEY,
+)
 
 #: Relationship properties that accumulate rather than being replaced. A
 #: compound, fragment or environment is routinely shared between documents, so
@@ -263,6 +276,29 @@ def create_constraints(driver: Driver, settings: Settings | None = None) -> None
             "CREATE INDEX mmp_rule_document_key IF NOT EXISTS "
             "FOR ()-[r:MMP_RULE_ENVIRONMENT]-() "
             f"ON (r.{provenance.DOCUMENT_KEY})"
+        ).consume()
+        # MEASURED_PAIR gets one index, on the rule environment alone.
+        #
+        # Measured on the CHEMBL3301361 build, 264,432 relationships:
+        # ``MATCH ()-[r:MEASURED_PAIR {rule_environment_key: $k}]->()`` -- "which
+        # compound pairs show this transformation" -- took 203 ms and 528,865
+        # dbHits unindexed, against 1.8 ms and 20 with this index, which built in
+        # 1.4 s.
+        #
+        # Nothing else is indexed, on evidence rather than thrift:
+        #
+        # - The headline query, "what changed between A and B", is anchored on
+        #   both compounds and served by the Compound.public_id constraint
+        #   already: 1.3 ms and 1,235 dbHits, unchanged by any relationship
+        #   index. The loader's MERGE is the same shape and likewise unaffected.
+        # - A composite with ``constant`` would only serve the MERGE, which is
+        #   anchored and does not need it.
+        # - ``radius`` holds 6 values over the whole set -- 44,072 relationships
+        #   each in this build -- so an index on it returns a sixth of the graph
+        #   and saves little; a radius filter scans, by choice.
+        session.run(
+            "CREATE INDEX measured_pair_rule_environment IF NOT EXISTS "
+            "FOR ()-[r:MEASURED_PAIR]-() ON (r.rule_environment_key)"
         ).consume()
     _logger.info("Constraints and indexes are in place")
 
@@ -931,8 +967,16 @@ def load_frames(
     return written
 
 
-def graph_summary(driver: Driver, settings: Settings | None = None) -> dict[str, int]:
-    """Node and relationship counts, for reporting after a load."""
+def graph_summary(
+    driver: Driver,
+    settings: Settings | None = None,
+    spec: tuple[dict, ...] = GRAPH_SPEC,
+) -> dict[str, int]:
+    """Node and relationship counts, for reporting after a load.
+
+    The relationship types come from ``spec``, so an element the pipeline loads
+    cannot be missing from what it reports.
+    """
     settings = settings or get_settings()
     out: dict[str, int] = {}
     with driver.session(database=settings.neo4j_database) as session:
@@ -940,9 +984,15 @@ def graph_summary(driver: Driver, settings: Settings | None = None) -> dict[str,
             out[label] = session.run(
                 f"MATCH (n:{label}) RETURN count(n) AS c"
             ).single()["c"]
-        for rel in ("IS_MMP_OF", "IS_FRAGMENT_OF", "IS_IN_ENVIRONMENT",
-                    "HAS_PARENT_ENVIRONMENT", "MMP_RULE_ENVIRONMENT",
-                    "MEASURED_IN", "DERIVED_FROM"):
+        # Taken from the spec rather than listed here. The list was hand-written
+        # and adding MEASURED_PAIR to the spec left it out, so the pipeline
+        # loaded 264,432 relationships and then reported a graph with none of
+        # them -- the summary being the only thing most runs look at. Ordered by
+        # first appearance in the spec, de-duplicated: DERIVED_FROM is exported
+        # by two queries.
+        for rel in dict.fromkeys(
+            item["type"] for item in spec if item["kind"] == "edges"
+        ):
             out[rel] = session.run(
                 f"MATCH ()-[r:{rel}]->() RETURN count(r) AS c"
             ).single()["c"]

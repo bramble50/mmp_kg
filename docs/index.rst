@@ -151,6 +151,45 @@ It does not say *what* changed: the identity of those contexts is not carried
 here and cannot be recovered from it. The README gives the queries and the
 limits of the count in a graph accumulated over several documents.
 
+What changed between two compounds
+----------------------------------
+
+``IS_MMP_OF`` says two compounds are a matched pair; ``MEASURED_PAIR`` says by
+what transformation. There is one ``MEASURED_PAIR`` per row of mmpdb's ``pair``
+table -- 264,432 in the database built from CHEMBL3301361, against 21,481
+``IS_MMP_OF``, which is its de-duplicated summary.
+
+.. code-block:: cypher
+
+    MATCH (a:Compound {public_id: '207687'})-[r:MEASURED_PAIR]->(b:Compound {public_id: '208048'})
+    WHERE r.radius = 1
+    RETURN r.rule_smiles, r.environment_pseudosmiles, r.constant
+
+Each relationship carries ``rule_environment_key`` (the rule, the environment
+SMARTS and the radius), ``constant``, ``rule_smiles``, ``environment_smarts``,
+``environment_pseudosmiles`` and ``radius``.
+
+**The direction is mmpdb's own and is kept**, unlike ``IS_MMP_OF``'s.
+``pair.compound1_id`` holds the rule's from-fragment, so the arrow is the
+direction the transformation applies in. ``IS_MMP_OF``'s direction was an
+artefact because the rule was discarded from it; here the rule is on the
+relationship, so the direction means something. Match it directed for "what
+turns a into b" and undirected for "how do a and b differ".
+
+**The constant is part of the identity.** Keyed on the compound pair and rule
+environment alone, the 197 groups in this build that hold more than one constant
+collapse, losing 383 rows with nothing raised. See ``MERGE_KEY_PROPERTIES`` in
+:mod:`mmp_kg.utils.neo4j_loader`.
+
+One index is created, on ``MEASURED_PAIR(rule_environment_key)``: measured on
+this build, a lookup by rule environment takes 203 ms and 528,865 dbHits
+unindexed against 1.8 ms and 20 indexed. The anchored "what changed between a
+and b" query needs none, being served by the ``Compound.public_id`` constraint.
+
+The per-pair property **deltas** are not carried: they come from mmpdb's
+``compound_property`` table, which this pipeline does not query, and are
+separately planned. ``MEASURED_PAIR`` is the relationship they will live on.
+
 The environment hierarchy
 -------------------------
 

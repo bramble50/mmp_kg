@@ -1775,3 +1775,154 @@ def test_a_query_that_cannot_be_counted_is_refused():
     """The rewrite depends on the generated opening clause, so it checks."""
     with pytest.raises(ValueError, match="must start with"):
         neo4j_loader._counting_query("MATCH (n) RETURN n", "n")
+
+
+def _measured_pair_frames(marker):
+    """A Compound node frame and a MEASURED_PAIR frame sharing their keys.
+
+    Two rows are the same compound pair in the same rule environment over
+    different constants -- the collision the merge key exists to survive -- and
+    one is the reverse direction of another, which MEASURED_PAIR keeps.
+    """
+    a, b = f"{PREFIX}mp-a", f"{PREFIX}mp-b"
+    nodes = pd.DataFrame([
+        {"public_id": a, "smiles": "C", "input_smiles": "C", "num_heavies": 1,
+         "marker": marker},
+        {"public_id": b, "smiles": "CC", "input_smiles": "CC", "num_heavies": 2,
+         "marker": marker},
+    ])
+    def row(start, end, env, constant, radius):
+        return {
+            "start_id": start, "end_id": end,
+            "rule_environment_key": f"[*:1]from{env}>>[*:1]to{env}|[#0;env{env}]|{radius}",
+            "constant": constant,
+            "rule_smiles": f"[*:1]from{env}>>[*:1]to{env}",
+            "environment_smarts": f"[#0;env{env}]",
+            "environment_pseudosmiles": f"[*:1](~env{env})",
+            "radius": radius,
+        }
+    pairs = pd.DataFrame([
+        row(a, b, 1, "[*:1]const1", 0),
+        row(a, b, 1, "[*:1]const2", 0),   # same environment, other constant
+        row(a, b, 2, "[*:1]const1", 3),   # a different radius
+        row(b, a, 1, "[*:1]const1", 0),   # the reverse direction
+    ])
+    return a, b, nodes, pairs
+
+
+def _load_measured_pairs(drv, settings, nodes, pairs):
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC
+                 if i["query"] in ("get_compound_nodes",
+                                   "get_compound_measured_pair_edges"))
+    return neo4j_loader.load_frames(
+        {"get_compound_nodes": nodes,
+         "get_compound_measured_pair_edges": pairs},
+        settings, driver=drv, spec=spec,
+    )
+
+
+def test_measured_pair_keeps_both_constants_of_one_rule_environment(driver):
+    """The merge key includes the constant, so neither row is lost.
+
+    Keyed on (compound pair, rule environment) the first two rows merge into one
+    relationship and the second is lost with nothing raised -- MERGE has nothing
+    to object to. Counted in the graph, not taken from the loader's report.
+    """
+    drv, settings = driver
+    marker = f"{PREFIX}{uuid.uuid4().hex}"
+    a, b, nodes, pairs = _measured_pair_frames(marker)
+    try:
+        _load_measured_pairs(drv, settings, nodes, pairs)
+        with drv.session(database=settings.neo4j_database) as s:
+            written = s.run(
+                "MATCH (x:Compound)-[r:MEASURED_PAIR]-(y:Compound) "
+                "WHERE x.marker = $m RETURN count(DISTINCT r) AS c", m=marker,
+            ).single()["c"]
+            constants = s.run(
+                "MATCH (x:Compound {public_id: $a})-[r:MEASURED_PAIR]->"
+                "(:Compound {public_id: $b}) "
+                "WHERE r.radius = 0 RETURN collect(DISTINCT r.constant) AS c",
+                a=a, b=b,
+            ).single()["c"]
+        assert written == len(pairs) == 4
+        assert sorted(constants) == ["[*:1]const1", "[*:1]const2"]
+    finally:
+        _clean_marked_compounds(drv, settings, marker)
+
+
+def test_measured_pair_keeps_mmpdbs_direction(driver):
+    """Unlike IS_MMP_OF, the direction is kept rather than canonicalised.
+
+    ``pair.compound1_id`` holds the rule's from-fragment, so the arrow is the
+    direction the transformation applies in. The reverse row is therefore its
+    own relationship, not a duplicate to be folded away.
+    """
+    drv, settings = driver
+    marker = f"{PREFIX}{uuid.uuid4().hex}"
+    a, b, nodes, pairs = _measured_pair_frames(marker)
+    try:
+        _load_measured_pairs(drv, settings, nodes, pairs)
+        with drv.session(database=settings.neo4j_database) as s:
+            forward = s.run(
+                "MATCH (:Compound {public_id: $a})-[r:MEASURED_PAIR]->"
+                "(:Compound {public_id: $b}) RETURN count(r) AS c", a=a, b=b,
+            ).single()["c"]
+            back = s.run(
+                "MATCH (:Compound {public_id: $b})-[r:MEASURED_PAIR]->"
+                "(:Compound {public_id: $a}) RETURN count(r) AS c", a=a, b=b,
+            ).single()["c"]
+        assert (forward, back) == (3, 1)
+    finally:
+        _clean_marked_compounds(drv, settings, marker)
+
+
+def test_measured_pair_keeps_every_radius_as_its_own_relationship(driver):
+    """Radii are deliberate and must not be collapsed."""
+    drv, settings = driver
+    marker = f"{PREFIX}{uuid.uuid4().hex}"
+    *_, nodes, pairs = _measured_pair_frames(marker)
+    try:
+        _load_measured_pairs(drv, settings, nodes, pairs)
+        with drv.session(database=settings.neo4j_database) as s:
+            radii = s.run(
+                "MATCH (x:Compound)-[r:MEASURED_PAIR]->(:Compound) "
+                "WHERE x.marker = $m RETURN collect(r.radius) AS r", m=marker,
+            ).single()["r"]
+        assert sorted(radii) == [0, 0, 0, 3]
+    finally:
+        _clean_marked_compounds(drv, settings, marker)
+
+
+def test_measured_pair_reloads_without_adding_a_second_relationship(driver):
+    """Idempotent: the merge key reaches the same relationship every time."""
+    drv, settings = driver
+    marker = f"{PREFIX}{uuid.uuid4().hex}"
+    *_, nodes, pairs = _measured_pair_frames(marker)
+
+    def count():
+        with drv.session(database=settings.neo4j_database) as s:
+            return s.run(
+                "MATCH (x:Compound)-[r:MEASURED_PAIR]-(y:Compound) "
+                "WHERE x.marker = $m RETURN count(DISTINCT r) AS c", m=marker,
+            ).single()["c"]
+    try:
+        _load_measured_pairs(drv, settings, nodes, pairs)
+        first = count()
+        _load_measured_pairs(drv, settings, nodes, pairs)
+        assert count() == first == 4
+    finally:
+        _clean_marked_compounds(drv, settings, marker)
+
+
+def test_measured_pair_is_not_canonicalised_like_is_mmp_of(driver):
+    """The pair machinery is scoped to IS_MMP_OF and must not touch this.
+
+    ``canonical_pair_frame`` and ``normalise_pair_direction`` would fold the
+    reverse row into the forward one and destroy the transformation's direction.
+    They are keyed on ``PAIR_RELATIONSHIP``, and this pins that.
+    """
+    assert neo4j_loader.PAIR_RELATIONSHIP == "IS_MMP_OF"
+    measured = [i for i in mmpdb_utils.GRAPH_SPEC
+                if i.get("type") == "MEASURED_PAIR"]
+    assert len(measured) == 1
+    assert measured[0]["type"] != neo4j_loader.PAIR_RELATIONSHIP

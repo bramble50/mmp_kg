@@ -130,8 +130,17 @@ Fragment               node               ``smiles`` (key), ``num_heavies``
 Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
 Document               node               ``chembl_id`` (key), the ChEMBL document
 IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds; read it
-                                          undirected, ``-[:IS_MMP_OF]-``. Carries
+                                          undirected, ``-[:IS_MMP_OF]-``. A de-duplicated
+                                          summary of MEASURED_PAIR, carrying
                                           ``context_count``; see `Matched pairs`_
+MEASURED_PAIR          Compound->Compound one per mmpdb ``pair`` row -- one per
+                                          transformation context. **Directed**, unlike
+                                          IS_MMP_OF: the arrow is the direction the
+                                          transformation applies in. Carries
+                                          ``rule_environment_key``, ``constant``,
+                                          ``rule_smiles``, ``environment_smarts``,
+                                          ``environment_pseudosmiles``, ``radius``; see
+                                          `What changed between two compounds`_
 IS_FRAGMENT_OF         Compound->Fragment
 IS_IN_ENVIRONMENT      Fragment->Env
 HAS_PARENT_ENVIRONMENT Env->Env           child (specific) -> parent (general); see
@@ -481,6 +490,147 @@ matching nothing reports.
 Reading the written count back with a second query would also work, but it would
 double the round trips on the largest frames (``MMP_RULE_ENVIRONMENT`` is 674,873
 rows in the CHEMBL3301361 build) to learn what the write itself can report.
+
+What changed between two compounds
+==================================
+
+``IS_MMP_OF`` says two compounds are a matched pair. ``MEASURED_PAIR`` says by
+*what* transformation, in which environment, against which constant part. There
+is one ``MEASURED_PAIR`` per row of mmpdb's ``pair`` table -- 264,432 in the
+database built from CHEMBL3301361, against 21,481 ``IS_MMP_OF``.
+
+.. code-block:: cypher
+
+    MATCH (a:Compound {public_id: '207687'})-[r:MEASURED_PAIR]->(b:Compound {public_id: '208048'})
+    WHERE r.radius = 1
+    RETURN r.rule_smiles AS transformation,
+           r.environment_pseudosmiles AS environment,
+           r.constant AS constant
+    ORDER BY transformation
+
+On that build this returns 39 rows, of which the first two are:
+
+.. code-block:: text
+
+    [*:1]C([*:2])N([*:3])C>>[*:1]C(C)N([*:3])[C@H]([*:2])C
+      environment [*:1]-[CH3].[*:2]-[C](~*)(~*).[*:3]-[CH2](~*)
+      constant    [*:1]C.[*:2]C(N)=O.[*:3]Cc1cc2c(Nc3cccc(Cl)c3F)ncnc2cc1OC
+
+    [*:1]C([*:2])N([*:3])C>>[*:1]C([*:2])N([*:3])C(C)C
+      environment [*:1]-[CH3].[*:2]-[C](~*)(~*).[*:3]-[CH2](~*)
+      constant    [*:1]C.[*:2]C(N)=O.[*:3]Cc1cc2c(Nc3cccc(Cl)c3F)ncnc2cc1OC
+
+Drop the ``radius`` filter and the same pair returns 234 relationships, 39 at
+each of the six radii -- see `Radius is not a duplicate`_.
+
+Which way MEASURED_PAIR points
+------------------------------
+
+``MEASURED_PAIR`` **keeps mmpdb's direction**, where ``IS_MMP_OF``
+canonicalises it away. That is a deliberate difference, not an inconsistency.
+
+``pair.compound1_id`` holds the rule's from-fragment and ``compound2_id`` its
+to-fragment, so the arrow is the direction the transformation applies in:
+``(a)-[:MEASURED_PAIR]->(b)`` means *this rule turns a into b*. Verified on the
+CHEMBL3301361 build by heavy-atom arithmetic -- a compound is its constant plus
+its variable fragment, so if ``compound1`` is the from side then
+``clean_num_heavies(c1) - num_heavies(from)`` and
+``clean_num_heavies(c2) - num_heavies(to)`` are both the constant's size, and so
+equal. Of 264,432 rows, 264,426 satisfy that and **none satisfies only the
+opposite** assignment. The 6 that satisfy neither are one compound pair under a
+hydrogen substitution (``[*:1][H]``, whose ``num_heavies`` is 0), where the
+arithmetic cannot settle it either way.
+
+"Only" matters: where the from and to fragments have the same heavy-atom count,
+swapping them leaves the balance unchanged, so the row satisfies both
+assignments and distinguishes nothing. That is 66,798 rows here -- exactly the
+66,798 with equal from/to counts. The evidence is the remaining **197,628 rows
+(74.7%) that satisfy the from/to assignment and not its reverse**, against none
+the other way about.
+
+``IS_MMP_OF``'s direction was an artefact *because the rule was discarded*: with
+nothing on the edge to say what changed, which compound came first carried no
+meaning, and the asymmetry only truncated queries. Here the rule is on the edge,
+so the direction is the rule's, and discarding it would lose real information.
+
+The practical consequence: **match ``MEASURED_PAIR`` directed when you mean
+"what turns a into b", undirected when you mean "how do a and b differ"**. A
+reciprocal pair -- both ``a -> b`` and ``b -> a`` present -- is two genuinely
+different transformations, not a duplicate. As with ``IS_MMP_OF``, an
+undirected match double-counts in an aggregate, because it visits each
+relationship from both endpoints.
+
+Identity, and why the constant is part of it
+--------------------------------------------
+
+A ``MEASURED_PAIR`` is identified by its two endpoints, its
+``rule_environment_key`` (the rule, the environment SMARTS and the radius) and
+its ``constant``. Together these reproduce mmpdb's own ``(compound1,
+compound2, rule_environment, constant)``, which is unique across the ``pair``
+table: 264,432 rows, 264,432 distinct combinations.
+
+**The constant is not decoration.** In this build 197 (compound pair, rule
+environment) groups hold more than one constant, across 580 rows. Keying on the
+rule environment alone merges each group to a single relationship, taking those
+580 down to 197 and **losing 383 rows with nothing raised** -- ``MERGE`` has
+nothing to object to. The key is set by ``MERGE_KEY_PROPERTIES`` in
+``mmp_kg.utils.neo4j_loader``.
+
+Two consistency checks worth knowing, both measured on this build:
+
+.. code-block:: cypher
+
+    // every pair row is a relationship
+    MATCH ()-[r:MEASURED_PAIR]->() RETURN count(r)                    // 264,432
+
+    // and IS_MMP_OF's context_count agrees, in total and pair by pair
+    MATCH ()-[m:IS_MMP_OF]->() RETURN sum(m.context_count)            // 264,432
+
+Radius is not a duplicate
+-------------------------
+
+mmpdb emits one rule environment per radius, 0 to 5, and each is a separate
+``pair`` row and so a separate ``MEASURED_PAIR``. In this build that is exactly
+44,072 relationships at each radius. **They are stored deliberately and are not
+duplicates**: an analysis can weight across radii, and collapsing them would
+throw that away. A query that means "how many distinct transformations" should
+therefore fix a radius, or count ``DISTINCT r.rule_smiles``, rather than count
+relationships.
+
+What MEASURED_PAIR does not carry
+---------------------------------
+
+The per-pair property **deltas** -- how much the measured property actually
+changed between the two compounds. Those come from mmpdb's
+``compound_property`` table, which this pipeline does not query at all, and are
+separately planned work. ``MEASURED_PAIR`` is the relationship those deltas will
+live on; it does not have them yet.
+
+For aggregate statistics over a transformation -- mean, median, p-value --
+``MMP_RULE_ENVIRONMENT`` already carries them, per rule environment per document
+set. ``MEASURED_PAIR`` is the individual observations those are computed over.
+
+Indexing MEASURED_PAIR
+----------------------
+
+One index, on ``MEASURED_PAIR(rule_environment_key)``, created by
+``create_constraints`` in ``mmp_kg.utils.neo4j_loader``. Measured on this build:
+
+======================================================= ========== ==========
+Query                                                   unindexed  indexed
+======================================================= ========== ==========
+``-[r:MEASURED_PAIR {rule_environment_key: $k}]->``       203 ms     1.8 ms
+  its dbHits                                              528,865         20
+``(a {public_id})-[r:MEASURED_PAIR]->(b {public_id})``     1.3 ms     1.3 ms
+  its dbHits                                                1,235      1,235
+======================================================= ========== ==========
+
+The index built in 1.4 s. The headline "what changed between a and b" query
+needs no relationship index at all: it is anchored on both compounds and served
+by the ``Compound.public_id`` constraint. The loader's ``MERGE`` is the same
+shape, which is why no composite index including ``constant`` is created either.
+``radius`` is not indexed either -- six values over the whole set means an index
+on it returns a sixth of the graph -- so a radius-only filter scans, by choice.
 
 The environment hierarchy
 =========================
