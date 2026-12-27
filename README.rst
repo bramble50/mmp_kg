@@ -171,8 +171,8 @@ Which way the arrow points
 
 .. code-block:: cypher
 
-    // Outwards: the contexts this environment sits inside, most specific
-    // first. Follow the arrow.
+    // Outwards: the contexts this environment sits inside, nearest (least
+    // general) first. Follow the arrow.
     MATCH path = (e:Environment {smarts: $smarts})
                  -[:HAS_PARENT_ENVIRONMENT*]->(general:Environment)
     RETURN length(path) AS steps_out, general.smarts AS smarts
@@ -194,10 +194,32 @@ forest: one parent per environment, no cycles.
 
 .. code-block:: cypher
 
-    // The roots: the radius-0 environments nothing encloses.
+    // The roots: the most general environments, with no parent to point at.
+    // These are the radius-0 contexts, one per number of attachment points.
     MATCH (e:Environment)
     WHERE NOT (e)-[:HAS_PARENT_ENVIRONMENT]->()
     RETURN count(e) AS roots
+
+In a graph built from CHEMBL3301361 that is 3 roots out of 15,198
+environments — the radius-0 contexts for one, two and three attachment points
+— and so 15,195 relationships. The depth distribution is
+``{0: 3, 1: 830, 2: 2035, 3: 3200, 4: 4342, 5: 4788}``: a forest of maximum
+depth 5, every chain terminating at a root.
+
+.. code-block:: cypher
+
+    // The shape of the hierarchy: how far each environment is from its root.
+    MATCH (e:Environment)
+    OPTIONAL MATCH path = (e)-[:HAS_PARENT_ENVIRONMENT*]->(root:Environment)
+    WHERE NOT (root)-[:HAS_PARENT_ENVIRONMENT]->()
+    WITH e, count(path) AS routes_to_a_root, max(length(path)) AS depth
+    RETURN coalesce(depth, 0) AS depth_to_root,
+           count(e)           AS environments,
+           max(routes_to_a_root) AS most_routes_to_a_root
+    ORDER BY depth_to_root
+
+``most_routes_to_a_root`` is 1 for every depth but 0: one parent, one route,
+no cycles.
 
 Radius back-off
 ---------------
@@ -208,36 +230,79 @@ built on this graph has to beat. With the hierarchy in the graph it is a
 traversal rather than a script: walk outwards from a transformation's
 environment and watch the statistic's support rise as the context generalises.
 
+A statistic is a ``MMP_RULE_ENVIRONMENT`` relationship between two fragments
+carrying ``environment_smarts``, so backing off means walking outwards from
+that environment and picking up the same rule's statistic in each enclosing
+context. ``*0..`` starts at the environment itself, so the first row is the
+statistic you asked for.
+
 .. code-block:: cypher
 
-    // Radius back-off for one transformation: the same rule, seen in
-    // successively more general contexts. ``count`` is the number of pairs
-    // the statistic was computed from, and it rises as the context loosens.
-    MATCH (from:Fragment)-[specific:MMP_RULE_ENVIRONMENT]->(to:Fragment)
-    WHERE specific.scale = 'z' AND specific.radius = 5
-    WITH from, to, specific
-    ORDER BY specific.count
+    // Radius back-off: one transformation and property, from its least
+    // supported radius-5 context outwards. ``pairs`` is the number of matched
+    // pairs the statistic was computed from.
+    MATCH (from:Fragment {smiles: $from})
+          -[start:MMP_RULE_ENVIRONMENT]->(to:Fragment {smiles: $to})
+    WHERE start.base_property = $property
+      AND start.scale  = 'raw'
+      AND start.radius = 5
+    WITH from, to, start
+    ORDER BY start.count
     LIMIT 1
-    MATCH (e:Environment {smarts: specific.environment_smarts})
-    MATCH path = (e)-[:HAS_PARENT_ENVIRONMENT*0..]->(general:Environment)
+    MATCH path = (:Environment {smarts: start.environment_smarts})
+                 -[:HAS_PARENT_ENVIRONMENT*0..]->(general:Environment)
     MATCH (from)-[backed_off:MMP_RULE_ENVIRONMENT]->(to)
     WHERE backed_off.environment_smarts = general.smarts
-      AND backed_off.property_name     = specific.property_name
-    RETURN length(path)          AS steps_out,
-           backed_off.radius     AS radius,
-           backed_off.count      AS pairs,
-           round(backed_off.avg, 3) AS mean_change
+      AND backed_off.property_name     = start.property_name
+    RETURN length(path)                 AS steps_out,
+           backed_off.radius            AS radius,
+           backed_off.count             AS pairs,
+           round(backed_off.avg, 3)     AS mean_logd_change,
+           round(backed_off.p_value, 4) AS p_value
     ORDER BY steps_out
+
+Run against a graph built from CHEMBL3301361, with ``$from`` =
+``[*:1]Nc1ncc(F)c([*:2])n1``, ``$to`` = ``[*:1]Nc1nccc([*:2])n1`` and
+``$property`` = ``3301363_LogD7.4_none_none`` (defluorination on a
+pyrimidine):
+
+.. code-block:: text
+
+    steps_out  radius  pairs  mean_logd_change  p_value
+            0       5      2            -0.315   0.3381
+            1       4      7            -0.317   0.0003
+            2       3      7            -0.317   0.0003
+            3       2     11            -0.329   0.0000
+            4       1     11            -0.329   0.0000
+            5       0     11            -0.329   0.0000
+
+Two pairs at radius 5 say -0.32 log units at *p* = 0.34, which is no evidence
+at all; three steps out the same effect rests on eleven pairs at *p* < 0.001.
+The estimate barely moves, so here the specific context adds nothing the
+general one does not already say — which is what makes the general one a usable
+fall-back, and what a model has to improve on. Note that ``steps_out`` and
+``radius`` move together in this example but need not: see below.
 
 Two things the hierarchy deliberately does *not* say
 ----------------------------------------------------
 
 **Radius is not a property of the environment.** A fingerprint can be reached
 at several radii — a bromine substituent has nothing further to enclose, so
-its environment stops growing and the same SMARTS serves radii 1 to 5. Radius
-is therefore a property of the *rule environment* and stays on
-``MMP_RULE_ENVIRONMENT``; putting it on the node would be a lie for every such
-fingerprint.
+its environment stops growing and the same SMARTS serves radii 1 to 5. In
+CHEMBL3301361 that is 428 of the 15,198 fingerprints, counted over mmpdb's
+``rule_environment`` table; 344 of them reach the graph at more than one
+radius, the difference being rule environments with no statistics row and so
+no ``MMP_RULE_ENVIRONMENT`` relationship. Radius is therefore a property of
+the *rule environment* and stays on ``MMP_RULE_ENVIRONMENT``; putting it on
+the node would be a lie for every such fingerprint.
+
+.. code-block:: cypher
+
+    // Environments the graph holds at more than one radius.
+    MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
+    WITH r.environment_smarts AS smarts, collect(DISTINCT r.radius) AS radii
+    WHERE size(radii) > 1
+    RETURN count(*) AS fingerprints_at_more_than_one_radius
 
 **A parent is not "one radius smaller".** It is one step out in the containment
 hierarchy, which for a fingerprint used at several radii is not a step in
@@ -247,13 +312,33 @@ assumes ``parent.radius = child.radius - 1`` is wrong.
 Indexing
 --------
 
-A variable-length traversal needs no index or constraint of its own. The
-anchor — ``(:Environment {smarts: ...})`` — is served by the existing
-``environment_smarts_unique`` uniqueness constraint, which is backed by an
-index; the expansion itself walks the relationship store from node to node and
-is not something a Neo4j index participates in. The chains are at most five
-steps and each node has one parent, so the whole of an environment's ancestry
-is five pointer hops. No index was added.
+A variable-length traversal needs no index or constraint of its own, and none
+was added. The anchor — ``(:Environment {smarts: ...})`` — is served by the
+existing ``environment_smarts_unique`` uniqueness constraint, which is backed
+by a range index; the expansion itself walks the relationship store from node
+to node, which is not something a Neo4j index participates in. Each
+environment has exactly one parent and chains are at most five steps, so a
+whole ancestry is five hops. ``PROFILE`` of the outwards traversal from a
+depth-5 environment, on the 15,198-environment graph built from CHEMBL3301361:
+
+.. code-block:: text
+
+    ProduceResults            dbHits=0  rows=5
+      Projection              dbHits=5  rows=5
+        Sort                  dbHits=0  rows=5
+          Projection          dbHits=0  rows=5
+            Filter            dbHits=5  rows=5
+              VarLengthExpand(All)      dbHits=11 rows=5
+                NodeUniqueIndexSeek     dbHits=2  rows=1
+
+Twenty-three database hits for a complete ancestry. The one thing worth
+knowing is that the back-off query above joins statistics on
+``environment_smarts``, a relationship property with no index; it is cheap
+only because the ``MATCH`` is already anchored on both fragments, so it
+expands a handful of relationships rather than scanning the 674,873 in the
+graph. A back-off query that is not anchored on a fragment pair would want an
+index on ``MMP_RULE_ENVIRONMENT.environment_smarts``; none is added here,
+because nothing in the pipeline issues one.
 
 Document provenance
 ===================
