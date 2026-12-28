@@ -1,0 +1,342 @@
+"""What censoring cost, as counted and reported.
+
+Every test here fails against ``master``: the censored rows were discarded at
+``return frame.loc[keep]``, there was one aggregate log line for all fifteen
+assays, and no report was written at all.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+
+import pandas as pd
+import pytest
+
+from mmp_kg.connectors import get_dbase
+from mmp_kg.settings import Settings
+from mmp_kg.utils import censoring, mmpdb_utils
+
+#: One assay with a floor, one without, and a compound measured both ways.
+#:
+#: ``FLOOR`` stands in for ChEMBL assay 3301370 -- human liver microsome
+#: clearance, which reads from 3 to 150 and reports ``<3.0`` below that.
+FLOOR = "1 CL mL.min-1.g-1 Homo sapiens"
+CLEAN = "2 logD none none"
+
+
+def _measurements() -> pd.DataFrame:
+    """A frame shaped like the ChEMBL query's, with censoring in one assay."""
+    rows = [
+        # Measured exactly for the censored assay.
+        ("A", FLOOR, 72.0, None),
+        ("B", FLOOR, 54.5, None),
+        # Only ever reported as a bound, in both directions.
+        ("C", FLOOR, 3.0, "<"),
+        ("D", FLOOR, 150.0, ">"),
+        # Measured both ways, so it loses nothing.
+        ("E", FLOOR, 21.4, None),
+        ("E", FLOOR, 3.0, "<"),
+        # A second assay that censors nothing.
+        ("A", CLEAN, 1.1, None),
+        ("C", CLEAN, 2.2, None),
+    ]
+    return pd.DataFrame([
+        {
+            "molregno": molregno,
+            "canonical_smiles": "CCO",
+            "standard_value": value,
+            "standard_relation": relation,
+            "standard_units": "none",
+            "standard_type": "CL",
+            "assay_id": 1,
+            "assay_organism": None,
+            "assay_concat": assay,
+        }
+        for molregno, assay, value, relation in rows
+    ])
+
+
+# ------------------------------------------------- the rows are retained
+def test_the_split_hands_back_the_rows_it_removes(tmp_path):
+    """``master`` returned the kept half alone and dropped the rest."""
+    settings = Settings(temp_dir=tmp_path)
+    kept, removed = mmpdb_utils.split_censored_measurements(
+        _measurements(), settings
+    )
+    assert len(kept) == 5
+    assert len(removed) == 3
+    assert sorted(removed["standard_relation"]) == ["<", "<", ">"]
+    # Disjoint, and together the whole frame.
+    assert len(kept) + len(removed) == len(_measurements())
+    assert not set(kept.index) & set(removed.index)
+
+
+def test_dropping_still_returns_the_kept_half_alone(tmp_path):
+    """The old entry point keeps its contract, the tests of it included."""
+    settings = Settings(temp_dir=tmp_path)
+    kept, _ = mmpdb_utils.split_censored_measurements(_measurements(), settings)
+    assert mmpdb_utils.drop_censored_measurements(
+        _measurements(), settings
+    ).equals(kept)
+
+
+def test_a_frame_with_no_relation_column_splits_into_everything_and_nothing(tmp_path):
+    settings = Settings(temp_dir=tmp_path)
+    frame = _measurements().drop(columns=["standard_relation"])
+    kept, removed = mmpdb_utils.split_censored_measurements(frame, settings)
+    assert len(kept) == len(frame)
+    assert removed.empty
+    assert list(removed.columns) == list(frame.columns)
+
+
+# ------------------------------------------------------------ the record
+def test_the_record_holds_the_compound_property_relation_triples(tmp_path):
+    settings = Settings(temp_dir=tmp_path)
+    record = censoring.CensoredMeasurements.from_assay_data(
+        _measurements(), settings
+    )
+    triples = {
+        (row.public_id, row.base_property, row.relation)
+        for row in record.frame.itertuples()
+    }
+    assert triples == {
+        ("C", "1_CL_mL.min-1.g-1_Homo_sapiens", "<"),
+        ("D", "1_CL_mL.min-1.g-1_Homo_sapiens", ">"),
+        ("E", "1_CL_mL.min-1.g-1_Homo_sapiens", "<"),
+    }
+
+
+def test_a_compound_measured_both_ways_has_lost_nothing(tmp_path):
+    """E was bounded once and measured once, so its pairs are unaffected."""
+    settings = Settings(temp_dir=tmp_path)
+    record = censoring.CensoredMeasurements.from_assay_data(
+        _measurements(), settings
+    )
+    assert record.censored_only("1_CL_mL.min-1.g-1_Homo_sapiens") == {"C", "D"}
+    assert record.censored_only("2_logD_none_none") == frozenset()
+
+
+def test_the_record_counts_the_directions_separately(tmp_path):
+    """A floor truncates the good tail of a clearance assay, a ceiling the bad."""
+    settings = Settings(temp_dir=tmp_path)
+    record = censoring.CensoredMeasurements.from_assay_data(
+        _measurements(), settings
+    )
+    assert record.directions("1_CL_mL.min-1.g-1_Homo_sapiens") == {
+        "below": 2, "above": 1, "other": 0,
+    }
+    assert record.totals() == {
+        "measurements_seen": 8, "censored": 3,
+        "below": 2, "above": 1, "other": 0,
+    }
+
+
+def test_the_record_is_empty_when_nothing_was_censored(tmp_path):
+    settings = Settings(temp_dir=tmp_path)
+    clean = _measurements()
+    clean = clean.loc[clean["standard_relation"].isna()]
+    record = censoring.CensoredMeasurements.from_assay_data(clean, settings)
+    assert record.frame.empty
+    assert record.base_properties == ()
+    assert record.totals()["censored"] == 0
+
+
+def test_the_strict_policy_is_recorded_with_the_figures(tmp_path):
+    """The two policies censor different rows, so a report names which ran."""
+    strict = Settings(temp_dir=tmp_path, require_exact_relation=True)
+    record = censoring.CensoredMeasurements.from_assay_data(
+        _measurements(), strict
+    )
+    assert record.strict is True
+    payload = censoring.report_payload(record, {})
+    assert payload["policy"] == "strict"
+    assert censoring.report_payload(
+        censoring.CensoredMeasurements.from_assay_data(
+            _measurements(), Settings(temp_dir=tmp_path)
+        ),
+        {},
+    )["policy"] == "default"
+
+
+# ------------------------------------------------------- the log per assay
+def test_the_log_names_every_assay_that_lost_measurements(tmp_path, caplog):
+    """``master`` logged one line for every assay at once."""
+    settings = Settings(temp_dir=tmp_path)
+    with caplog.at_level(logging.WARNING, logger="mmp_kg.utils.mmpdb_utils"):
+        mmpdb_utils.split_censored_measurements(_measurements(), settings)
+
+    messages = [record.getMessage() for record in caplog.records]
+    assert any(
+        f"{FLOOR}: excluding 3 of 6 measurement(s)" in message
+        for message in messages
+    ), messages
+    assert any("<: 2" in message and ">: 1" in message for message in messages)
+    # The assay that lost nothing is not named.
+    assert not any(CLEAN in message for message in messages)
+    # The total survives, and says how many assays carry the loss.
+    assert any(
+        "Excluding 3 of 8 measurements" in message
+        and "falling on 1 of 2 assay(s)" in message
+        for message in messages
+    ), messages
+
+
+# ------------------------------------------------------- the pair counting
+@pytest.fixture
+def censored_pairs_mmpdb(delta_mmpdb):
+    """Five compounds, one property, and every kind of pair at once.
+
+    ``A`` and ``B`` are measured; ``C`` and ``E``'s only result was censored;
+    ``D`` was never measured for the property at all.
+    """
+    return delta_mmpdb(
+        ["A", "B", "C", "D", "E"],
+        [
+            (1, 1, 2, 1),   # A-B  both measured          -> usable
+            (1, 1, 3, 1),   # A-C  one censored member    -> censoring alone
+            (1, 3, 5, 1),   # C-E  both censored          -> censoring alone
+            (1, 3, 4, 1),   # C-D  censored + unmeasured  -> wider count only
+            (1, 1, 4, 1),   # A-D  measured + unmeasured  -> neither
+        ],
+        ["p"],
+        [(1, 1, 1.0), (2, 1, 2.0)],
+    )
+
+
+def _record_for(censored, measured=()):
+    """A record naming ``censored`` compounds for property ``p``."""
+    rows = [
+        {"molregno": name, "standard_relation": "<", "assay_concat": "p"}
+        for name in censored
+    ]
+    kept = pd.DataFrame([
+        {"molregno": name, "standard_relation": None, "assay_concat": "p"}
+        for name in measured
+    ], columns=["molregno", "standard_relation", "assay_concat"])
+    return censoring.CensoredMeasurements.from_split(kept, pd.DataFrame(rows))
+
+
+def test_a_pair_is_blocked_by_censoring_only_when_censoring_is_the_whole_gap(
+    censored_pairs_mmpdb,
+):
+    """The two readings of "censoring cost us this pair", kept apart.
+
+    ``C-D`` would be unusable whatever the assay had reported, D having never
+    been measured, so it is counted in the wider figure alone.
+    """
+    mmpdb = get_dbase("mmpdb", db_path=censored_pairs_mmpdb)
+    record = _record_for(["C", "E"], measured=["A", "B"])
+    summary = mmpdb_utils.censoring_summary(mmpdb, record)
+
+    assert summary["p"]["pairs"] == {
+        "usable": 1,
+        "blocked_by_censoring": 2,
+        "blocked_with_a_censored_member": 3,
+    }
+    assert summary["p"]["compounds_censored_only"] == 2
+    assert summary["p"]["compounds_measured"] == 2
+
+
+def test_pair_rows_and_distinct_pairs_are_counted_separately(delta_mmpdb):
+    """One unordered pair reached through three contexts is one pair, three rows."""
+    database = delta_mmpdb(
+        ["A", "C"],
+        [(1, 1, 2, 1), (2, 1, 2, 2), (3, 2, 1, 3)],
+        ["p"],
+        [(1, 1, 1.0)],
+    )
+    mmpdb = get_dbase("mmpdb", db_path=database)
+    summary = mmpdb_utils.censoring_summary(mmpdb, _record_for(["C"], measured=["A"]))
+    assert summary["p"]["pairs"]["blocked_by_censoring"] == 1
+    assert summary["p"]["pair_rows"]["blocked_by_censoring"] == 3
+
+
+def test_every_property_is_reported_even_where_nothing_was_censored(
+    censored_pairs_mmpdb,
+):
+    """A property with no censoring reports zero rather than being left out.
+
+    An absent entry is indistinguishable from a property the report never
+    considered -- and, once a count reaches the graph, an absent value is a
+    null, which deletes whatever the relationship held.
+    """
+    mmpdb = get_dbase("mmpdb", db_path=censored_pairs_mmpdb)
+    summary = mmpdb_utils.censoring_summary(mmpdb, censoring.CensoredMeasurements.empty())
+    assert set(summary) == {"p"}
+    entry = summary["p"]
+    assert entry["censored"] == 0
+    assert entry["compounds_censored_only"] == 0
+    assert entry["pairs"]["blocked_by_censoring"] == 0
+    assert entry["pairs"]["blocked_with_a_censored_member"] == 0
+    assert entry["pairs"]["usable"] == 1
+
+
+# ------------------------------------------------------------- the report
+def test_the_report_is_written_beside_the_scaling_report(
+    censored_pairs_mmpdb, tmp_path
+):
+    """``master`` took no censoring record and wrote no report."""
+    settings = Settings(temp_dir=tmp_path / "work")
+    mmpdb_utils.export_graph_elements(
+        censored_pairs_mmpdb, settings, spec=(),
+        censored=_record_for(["C", "E"], measured=["A", "B"]),
+    )
+    out = settings.ensure_temp_dir() / mmpdb_utils.CENSORING_FILENAME
+    assert out.exists()
+    assert out.parent == (settings.ensure_temp_dir() / mmpdb_utils.SCALING_FILENAME).parent
+
+    payload = json.loads(out.read_text())
+    assert payload["policy"] == "default"
+    assert payload["totals"]["censored"] == 2
+    assert payload["properties"]["p"]["pairs"]["blocked_by_censoring"] == 2
+    assert "imputed" in payload["note"]
+
+
+def test_no_report_is_written_without_the_record(censored_pairs_mmpdb, tmp_path):
+    """Silence and "nothing was censored" are different statements."""
+    settings = Settings(temp_dir=tmp_path / "work")
+    mmpdb_utils.export_graph_elements(censored_pairs_mmpdb, settings, spec=())
+    assert not (settings.ensure_temp_dir() / mmpdb_utils.CENSORING_FILENAME).exists()
+
+
+def test_the_report_path_is_validated_before_anything_is_written(tmp_path):
+    """It is an output like any other, so it cannot be an input or a twin."""
+    settings = Settings(temp_dir=tmp_path, chembl_sqlite_db=tmp_path / "chembl.db")
+    planned = mmpdb_utils.planned_output_paths(settings)
+    assert planned["the censoring report"] == tmp_path / mmpdb_utils.CENSORING_FILENAME
+
+    clash = Settings(
+        temp_dir=tmp_path,
+        chembl_sqlite_db=tmp_path / mmpdb_utils.CENSORING_FILENAME,
+    )
+    with pytest.raises(ValueError, match="the censoring report"):
+        mmpdb_utils.validate_paths(clash)
+
+
+# --------------------------------------------------- against the real data
+def test_the_fixture_censoring_falls_on_the_clearance_assays(chembl_db, tmp_path):
+    """Censoring is concentrated, which is why a per-assay report was needed.
+
+    Six of the fifteen assays carry all 732 censored measurements, and 358 of
+    them -- 32.5% of that assay's rows -- are human liver microsome clearance
+    (ChEMBL assay 3301370), against 6.3% of the build.
+    """
+    settings = Settings(chembl_sqlite_db=chembl_db, temp_dir=tmp_path)
+    db = get_dbase("chembl", db_path=chembl_db)
+    assays = db.make_query("assays_for_docid", doc_ids=[1], assay_types=["A", "P"])
+    data = db.make_query(
+        "assay_compounds_for_assay_ids", assay_ids=assays["assay_id"].tolist()
+    )
+    record = censoring.CensoredMeasurements.from_assay_data(data, settings)
+
+    assert record.totals() == {
+        "measurements_seen": 11649, "censored": 732,
+        "below": 504, "above": 228, "other": 0,
+    }
+    assert len(record.base_properties) == 6
+    clearance = "3301370_CL_mL.min-1.g-1_Homo_sapiens"
+    assert record.directions(clearance) == {"below": 274, "above": 84, "other": 0}
+    assert record.seen_by_property[clearance] == 1102
+    # Every censored measurement in this assay is the compound's only result.
+    assert len(record.censored_only(clearance)) == 358

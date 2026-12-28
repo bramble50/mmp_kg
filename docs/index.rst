@@ -238,8 +238,9 @@ would store 753,054 values in place of 53,599.
 4,392 of the 21,481 matched pairs carry no delta, their compounds sharing no
 measured property; the export reports that count. Censored measurements are
 dropped before the properties file is written, so a missing delta can also mean
-a value that was measured only as a bound. That ambiguity is recorded, not
-resolved.
+a value that was measured only as a bound -- and how often it means that is now
+counted per property in ``property_censoring.json``; see `Censored
+measurements`_.
 
 The deltas and ``MMP_RULE_ENVIRONMENT``'s statistics are loaded independently,
 neither derived from the other, so they cross-check: on this build all 674,873
@@ -458,6 +459,39 @@ Because one transformation now has a relationship per scale, a query that
 ranks, weights or counts rule relationships should say which scale it means
 (``WHERE r.scale = 'z'``); one that does not compares standardised effect sizes
 with raw concentrations, and counts each transformation two or three times.
+
+Censored measurements
+---------------------
+
+ChEMBL reports a result outside an assay's window as a threshold -- ``<3.0``,
+``>150.0`` -- and :func:`~mmp_kg.utils.mmpdb_utils.drop_censored_measurements`
+excludes those rows before the properties file is written, because ``<3.0`` is
+not a measurement of 3.0. Nothing is imputed in their place, here or anywhere
+else.
+
+The loss that follows is **not** a random sample. A matched pair needs a value
+for both compounds, and a transformation that pushes a compound out of the
+assay's window is a transformation that worked: for human liver microsome
+clearance (ChEMBL assay 3301370), low is the good outcome. So the pairs that
+disappear are disproportionately the ones with the largest effect, in either
+direction. Effect sizes are compressed towards zero, variance is understated,
+and significance is inverted -- "insufficient evidence" lands where the
+evidence was strongest.
+
+How much of this a build lost is now counted rather than left to be inferred.
+``property_censoring.json``, written beside ``property_scaling.json``, holds
+per property the measurements excluded by direction, the compounds whose only
+result was censored, and the matched pairs made unusable against those still
+usable; the build log says the same per assay. On the CHEMBL3301361 build, 732
+of 11,649 measurements (6.3%) are censored, but 358 of 1,102 (32.5%) for assay
+3301370 -- where 693 unordered pairs remain usable against 920 that censoring
+alone made unusable, and 1,775 with a censored member. See
+:mod:`mmp_kg.utils.censoring` for the two readings of "blocked", and why both
+are reported.
+
+The report describes the loss; it does not correct it. Using a censored value
+properly means a Tobit or survival model over the per-pair deltas
+``PROPERTY_DELTA`` carries, which is separate, planned work.
 
 Element identity
 ----------------

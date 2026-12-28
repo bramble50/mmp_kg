@@ -5,6 +5,60 @@ Changelog
 Unreleased
 ==========
 
+Censored measurements are counted and reported
+----------------------------------------------
+
+- ``drop_censored_measurements`` ended at ``return frame.loc[keep]``, so the
+  rows it removed were gone and nothing downstream could see them. It is now a
+  wrapper over a new ``split_censored_measurements``, which returns
+  ``(kept, censored)``; the policies are unchanged and **nothing is imputed**,
+  the rows are retained only to be counted.
+- New module ``mmp_kg.utils.censoring``, and a new report
+  ``property_censoring.json`` written beside ``property_scaling.json``, holding
+  for every indexed property the measurements excluded by direction, the
+  compounds whose only result was censored, and the matched pairs made
+  unusable against those still usable -- as distinct unordered pairs and at
+  ``pair``-row granularity. Every property appears, zeros included, so "nothing
+  was censored" is stated rather than inferred from an absence.
+- **The loss is concentrated, and the log now says where it falls.** One
+  aggregate warning covered all fifteen assays at once; a build now reports the
+  total and then one line per assay that lost measurements, with the direction
+  counts. On the CHEMBL3301361 build 732 of 11,649 selected measurements are
+  censored (6.3%) -- but 358 of 1,102 (32.5%) for assay 3301370, human liver
+  microsome clearance, and nothing at all for nine of the fifteen assays.
+- **Why it matters, as the documentation now states.** A matched pair needs a
+  value for both compounds, and a transformation that pushes a compound out of
+  the assay's window is a transformation that worked -- for clearance, low is
+  the good outcome. The pairs removed are therefore disproportionately the ones
+  with the largest effect in either direction, so effect sizes are compressed
+  towards zero, variance is understated, and a rule reports "insufficient
+  evidence" exactly where the evidence was strongest. This is selection on the
+  outcome, not missing data at random.
+- For ``3301370_CL_mL.min-1.g-1_Homo_sapiens``, measured on this build: 693
+  unordered pairs usable (9,030 ``pair`` rows) against 920 that censoring alone
+  made unusable (11,700 rows) and 1,775 with a censored member (19,926 rows).
+  Rat hepatocytes 422 against 287 and 1,293; human hepatocytes 138 against 110
+  and 438; the two pKa assays are negligible at 18 and 6 blocked pair rows.
+- **Two readings of "censoring cost us this pair", and both are reported rather
+  than one being chosen.** ``blocked_by_censoring`` counts a pair whose every
+  member without a value had a censored one, so censoring alone is why the pair
+  contributes nothing; ``blocked_with_a_censored_member`` also counts pairs
+  whose other member was never measured for the property, and so overstates
+  what censoring cost. For the rule ``[*:1]Cl -> [*:1][H]`` at radius 0 they are
+  11 and 15 pair rows against 3 used, the difference being four pairs that
+  would be unusable whatever the instrument had reported.
+- The record is derived from the run's assay data, as the document provenance
+  is, rather than threaded out of the indexing step, so a ``--skip-mmpdb``
+  export -- which writes no properties file -- still reports the loss. A build
+  whose database could not be verified as this request's gets no report at all:
+  counting this request's censored measurements against another dataset's pairs
+  would describe neither.
+- Nothing in the graph changes in this release. Correcting for censoring would
+  mean a Tobit or survival model over the per-pair deltas ``PROPERTY_DELTA``
+  carries, which is separate, planned work and is not started here.
+- ``property_censoring.json`` is validated as an output before the run starts,
+  like every other path the pipeline writes.
+
 Scaffolds: the part of a matched pair that does not change
 ----------------------------------------------------------
 
