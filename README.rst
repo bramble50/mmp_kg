@@ -10,10 +10,10 @@ Create and analyse a matched molecular pair (MMP) knowledge graph in Neo4j.
 
 MMP_KG builds a Neo4j graph of chemical matched molecular pair data from ChEMBL,
 using `mmpdb <https://github.com/rdkit/mmpdb>`_ to find the pairs. MMP data is
-naturally a graph — compounds linked through the scaffolds they share and the
-fragments that are interchangeable between them — and putting it in Neo4j makes
-it possible to run graph algorithms over medicinal-chemistry transformation
-rules.
+naturally a graph — compounds linked through the scaffolds they share
+(``HAS_CONSTANT``, see `Scaffolds`_) and the fragments that are interchangeable
+between them (``IS_FRAGMENT_OF``) — and putting it in Neo4j makes it possible to
+run graph algorithms over medicinal-chemistry transformation rules.
 
 Requirements
 ============
@@ -128,6 +128,8 @@ Element                Type               Notes
 Compound               node               ``public_id`` (key), ``smiles``
 Fragment               node               ``smiles`` (key), ``num_heavies``
 Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
+Constant               node               ``smiles`` (key), the scaffold a matched pair holds
+                                          constant; see `Scaffolds`_
 Property               node               ``name`` (key), ``base_property``, ``scale``; one per
                                           property mmpdb indexed
 Document               node               ``chembl_id`` (key), the ChEMBL document
@@ -148,6 +150,9 @@ PROPERTY_DELTA         Compound->Compound one per (matched pair, property, docum
                                           ``property_name``, ``document_key``. **Directed**,
                                           but canonically, like IS_MMP_OF: the arrow gives
                                           the sign; see `Property deltas`_
+HAS_CONSTANT           Compound->Constant one per (compound, scaffold): this compound
+                                          holds this scaffold constant in some matched
+                                          pair; see `Scaffolds`_
 HAS_PROPERTY           Compound->Property one per measured value: ``value``,
                                           ``base_property``, ``scale``, ``documents``,
                                           ``document_key``; see `Compound property values`_
@@ -860,6 +865,126 @@ Both the raw difference and the scaled ones are present: ``scale`` is ``raw``,
 removed, so a query can ask for the human-readable difference or the
 standardised one without parsing names. The raw delta is the difference of the
 raw values as mmpdb recorded them, with nothing rounded or rescaled.
+
+Scaffolds
+=========
+
+The first sentence of this README says that MMP data is "compounds linked
+through the scaffolds they share". Until this was added that was not true of the
+graph: mmpdb's ``constant_smiles`` table -- the part of each matched pair that
+does **not** change -- reached Neo4j only as a string property on
+``MEASURED_PAIR``, and two compounds cannot be joined on a string property.
+
+The scaffold is now a node:
+
+.. code-block:: cypher
+
+    MATCH (c:Compound {public_id: '1209431'})-[:HAS_CONSTANT]->(k:Constant)
+          <-[:HAS_CONSTANT]-(other:Compound)
+    WHERE other <> c
+    RETURN DISTINCT other.public_id, k.smiles
+
+7,021 ``Constant`` nodes and 20,547 ``HAS_CONSTANT`` relationships in the build
+from CHEMBL3301361, over all 4,190 compounds. Both come from ``pair`` --
+``pair.constant_id`` joined to ``constant_smiles`` -- and both endpoints of each
+``pair`` row contribute, because both compounds of a matched pair hold its
+constant. That is why the export is a UNION of ``compound1_id`` and
+``compound2_id`` rather than a join on one; joining on one would halve the links
+and leave every compound that is only ever a ``compound2`` with none.
+
+"Holds this scaffold" is recorded once per (compound, scaffold), not once per
+context: a compound holds one scaffold across however many pairs, rule
+environments and partners. The per-context detail is ``MEASURED_PAIR``'s, whose
+``constant`` property holds the same SMILES, so the two can be joined where a
+query needs both::
+
+    MATCH (a:Compound)-[m:MEASURED_PAIR]->(b:Compound)
+    MATCH (k:Constant {smiles: m.constant})
+
+A ``Constant`` and a ``Fragment`` are both keyed on a SMILES and are different
+kinds of thing -- the fragment is the part that changes, the constant the part
+that does not -- so they are separate labels with separate uniqueness
+constraints. A SMILES may legitimately appear as both.
+
+High-degree scaffolds
+---------------------
+
+Scaffold degree is skewed. Measured on this build:
+
+======================================= =====
+Compounds holding one scaffold          value
+======================================= =====
+most shared, ``[*:1]c1ccccc1``            104
+second, ``[*:1]c1ccccc1.[*:2]c1ccccc1``    44
+mean over the 7,021 scaffolds            2.93
+median                                      2
+scaffolds held by 20 compounds or more     19
+======================================= =====
+
+Nineteen hubs out of 7,021. Whether that matters depends on the query:
+
+* **Anchored on a compound, it does not.** "Which other compounds share a
+  scaffold with this one", run from ``1209431`` -- a compound on the benzene hub
+  -- returns 117 compounds in 339 dbHits. The equivalent ``IS_MMP_OF`` lookup is
+  239 dbHits.
+* **Expanding a hub is quadratic in its degree, and that is inherent.** The
+  benzene node alone yields 10,712 ordered compound pairs; the whole-graph
+  two-hop over every scaffold returns the 21,481 unordered pairs in about
+  105 ms. At this size that is unremarkable, but a query that means "pairs on
+  one series" should name the scaffold or filter on its degree rather than
+  expanding every hub.
+
+What it does not add
+--------------------
+
+**Adjacency**, *within one build*. Verified on this build: the unordered
+compound pairs that share a scaffold are exactly the ``IS_MMP_OF`` pairs --
+21,481 either way, and the count of pairs that share a scaffold without being
+matched pairs is **0**. That follows from how mmpdb indexes one build: it
+enumerates every pair inside a constant group, so within the build there is no
+way to share a constant and not be a pair.
+
+**The equality does not survive accumulation, and must not be relied on.**
+``Constant`` nodes are keyed on the SMILES and merge across builds, while the
+pairs are enumerated per build. Load A--B on scaffold K from one document and
+C--D on the same K from another, and the shared node holds four compounds: the
+two-hop offers all six unordered combinations where only two pairs were ever
+measured. Covered by
+``test_a_shared_scaffold_does_not_imply_a_recorded_pair_across_builds``, which
+asserts exactly that 6 against 2.
+
+So a query that means "compounds observed as a matched pair on *this* scaffold"
+has to say so, with an undirected ``MEASURED_PAIR`` carrying the scaffold as its
+constant -- ``IS_MMP_OF`` alone is not enough either, since the pair it records
+may have been measured on a different scaffold:
+
+.. code-block:: cypher
+
+    MATCH (k:Constant {smiles: $scaffold})
+    MATCH (a:Compound)-[m:MEASURED_PAIR]-(b:Compound)
+    WHERE m.constant = k.smiles AND a.public_id < b.public_id
+    RETURN DISTINCT a.public_id, b.public_id
+
+Read as a cross-check between the two exports, the equality holds for a
+single-build graph and is a statement about that build, not about the schema.
+
+What the scaffold node adds is the scaffold *itself*, which no relationship
+between two compounds can express: which scaffold two compounds share, which
+compounds sit on a given scaffold (a series), how many compounds a scaffold
+carries, and a node to group, rank or project on. Those are the queries this is
+meant to serve.
+
+A scaffold the graph cannot key
+-------------------------------
+
+``constant_smiles.smiles`` is nullable in mmpdb's schema -- ``smiles
+VARCHAR(255)``, with no NOT NULL -- so a ``pair`` row can resolve to a constant
+and still give no SMILES. ``get_pairs_with_unresolvable_constants`` now refuses
+that case alongside the two it already caught (a null ``constant_id`` and a
+dangling one), because a node keyed on NULL is not a node and Neo4j's uniqueness
+constraint does not constrain one. The refusal says which case each row is. No
+such row appears in a database this pipeline built; this guards the schema's
+allowance.
 
 Compound property values
 ========================

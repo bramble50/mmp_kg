@@ -549,26 +549,42 @@ def test_a_delta_carries_both_compounds_documents_and_the_build():
     }
 
 
-def test_a_measurement_claims_no_document_its_compound_lacks():
-    """The Property node is a label, not a measured element, so there is
-    nothing at the far end of the edge to union in. Compound 1 is in A only, so
-    its measurement is in A only, whatever else the build covers."""
-    frames = _full_export()
-    frames["get_compound_property_edges"] = pd.DataFrame([
-        {"start_id": "1", "end_id": "P", "property_name": "P", "value": 1.0},
-        {"start_id": "2", "end_id": "P", "property_name": "P", "value": 2.0},
+def test_a_shared_scaffold_does_not_spread_documents_to_its_links():
+    """A scaffold is shared by every compound that holds it -- 104 compounds
+    for the most shared one in the CHEMBL3301361 build -- so unioning its
+    documents into each link would give a compound's link the documents of
+    compounds it has nothing to do with."""
+    frames = _shared_target_export()
+    frames["get_compound_constant_edges"] = pd.DataFrame([
+        {"start_id": "1", "end_id": "[*:1]K"},
+        {"start_id": "2", "end_id": "[*:1]K"},
     ])
     documents = provenance.BuildDocuments.from_assay_data(
         [DOC_A, DOC_B], _assay_data(("1", DOC_A), ("2", DOC_B))
     )
-    measurements = provenance.attach(frames, documents)["get_compound_property_edges"]
+    links = provenance.attach(frames, documents)["get_compound_constant_edges"]
 
-    assert measurements["documents"].tolist() == [[DOC_A], [DOC_B]]
-    # The identity is still the build's whole set: both rows are values this
-    # build produced, and another build's are different numbers.
-    assert set(measurements["document_key"]) == {
-        provenance.document_key([DOC_A, DOC_B])
+    by_pair = {
+        (row.start_id, row.end_id): row.documents
+        for row in links.itertuples(index=False)
     }
+    assert by_pair[("1", "[*:1]K")] == [DOC_A]
+    assert by_pair[("2", "[*:1]K")] == [DOC_B]
+
+
+def test_the_scaffold_export_carries_provenance(built_mmpdb):
+    database, settings, assay_data = built_mmpdb
+    documents = provenance.BuildDocuments.from_assay_data([DOC_A], assay_data)
+    frames = mmpdb_utils.export_graph_elements(
+        database, settings, documents=documents
+    )
+
+    links = frames["get_compound_constant_edges"]
+    assert not links.empty
+    assert links["documents"].map(tuple).unique().tolist() == [(DOC_A,)]
+    # The Constant node itself takes no provenance of its own; see the module
+    # docstring of mmp_kg.utils.provenance.
+    assert "get_constant_document_edges" not in frames
 
 
 def test_a_measurement_carries_both_the_compound_and_the_build(built_mmpdb):
@@ -589,6 +605,28 @@ def test_a_measurement_carries_both_the_compound_and_the_build(built_mmpdb):
     assert not measurements.empty
     assert set(measurements["document_key"]) == {DOC_A}
     assert measurements["documents"].map(tuple).unique().tolist() == [(DOC_A,)]
+
+
+def test_a_measurement_claims_no_document_its_compound_lacks():
+    """The Property node is a label, not a measured element, so there is
+    nothing at the far end of the edge to union in. Compound 1 is in A only, so
+    its measurement is in A only, whatever else the build covers."""
+    frames = _full_export()
+    frames["get_compound_property_edges"] = pd.DataFrame([
+        {"start_id": "1", "end_id": "P", "property_name": "P", "value": 1.0},
+        {"start_id": "2", "end_id": "P", "property_name": "P", "value": 2.0},
+    ])
+    documents = provenance.BuildDocuments.from_assay_data(
+        [DOC_A, DOC_B], _assay_data(("1", DOC_A), ("2", DOC_B))
+    )
+    measurements = provenance.attach(frames, documents)["get_compound_property_edges"]
+
+    assert measurements["documents"].tolist() == [[DOC_A], [DOC_B]]
+    # The identity is still the build's whole set: both rows are values this
+    # build produced, and another build's are different numbers.
+    assert set(measurements["document_key"]) == {
+        provenance.document_key([DOC_A, DOC_B])
+    }
 
 
 def test_the_delta_export_carries_provenance(built_mmpdb):

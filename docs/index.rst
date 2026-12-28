@@ -7,8 +7,9 @@ Create and analyse a matched molecular pair (MMP) knowledge graph in Neo4j.
 MMP_KG builds a Neo4j graph of chemical matched molecular pair data from
 ChEMBL, using `mmpdb <https://github.com/rdkit/mmpdb>`_ to find the pairs.
 MMP data is naturally a graph — compounds linked through the scaffolds they
-share and the fragments that are interchangeable between them — and putting it
-in Neo4j makes it possible to run graph algorithms over medicinal-chemistry
+share (``HAS_CONSTANT``, see `Scaffolds`_) and the fragments that are
+interchangeable between them (``IS_FRAGMENT_OF``) — and putting it in Neo4j
+makes it possible to run graph algorithms over medicinal-chemistry
 transformation rules.
 
 The pipeline
@@ -43,6 +44,8 @@ Element                Type               Notes
 Compound               node               ``public_id`` (key), ``smiles``
 Fragment               node               ``smiles`` (key), ``num_heavies``
 Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
+Constant               node               ``smiles`` (key), the scaffold a matched pair holds
+                                          constant; see `Scaffolds`_
 Property               node               ``name`` (key), ``base_property``, ``scale``; one per
                                           property mmpdb indexed
 Document               node               ``chembl_id`` (key), the ChEMBL document
@@ -54,6 +57,9 @@ PROPERTY_DELTA         Compound->Compound one per (matched pair, property, docum
                                           ``property_name``, ``document_key``; directed in
                                           IS_MMP_OF's canonical order, which is what gives
                                           the sign; see `Property deltas`_
+HAS_CONSTANT           Compound->Constant one per (compound, scaffold): this compound
+                                          holds this scaffold constant in some matched
+                                          pair; see `Scaffolds`_
 HAS_PROPERTY           Compound->Property one per measured value: ``value``,
                                           ``base_property``, ``scale``, ``documents``,
                                           ``document_key``; see `Compound property values`_
@@ -293,6 +299,52 @@ fingerprint can be used at several radii, so radius belongs to the *rule
 environment* and stays on ``MMP_RULE_ENVIRONMENT``. For the same reason a
 parent is not "one radius smaller" — it is one step out in containment, which
 for a fingerprint used at several radii is not a step in radius.
+
+Scaffolds
+---------
+
+The scaffold each matched pair holds constant — mmpdb's ``constant_smiles`` —
+is a node, ``(:Constant {smiles})``, reached from both compounds of every
+``pair`` row by ``HAS_CONSTANT``: 7,021 nodes and 20,547 links in the build from
+CHEMBL3301361. Until this was added the constant reached the graph only as a
+string property on ``MEASURED_PAIR``, and two compounds cannot be joined on a
+string property, so the claim at the top of this page was not true of the graph.
+
+.. code-block:: cypher
+
+    MATCH (c:Compound {public_id: '1209431'})-[:HAS_CONSTANT]->(k:Constant)
+          <-[:HAS_CONSTANT]-(other:Compound)
+    WHERE other <> c
+    RETURN DISTINCT other.public_id, k.smiles
+
+A link is one per (compound, scaffold), not one per context; the per-context
+detail is ``MEASURED_PAIR``'s, whose ``constant`` property holds the same
+SMILES. A ``Constant`` and a ``Fragment`` are both keyed on a SMILES and are
+different kinds of thing — the fragment is what changes, the constant what does
+not — so they are separate labels with separate constraints.
+
+Scaffold degree is skewed: ``[*:1]c1ccccc1`` is held by 104 compounds, against a
+mean of 2.93 and a median of 2, and 19 of the 7,021 scaffolds are held by 20 or
+more. Anchored on a compound that does not matter — "which other compounds share
+a scaffold with this one" is 339 dbHits for a compound on that hub — but
+expanding a hub is quadratic in its degree (the benzene node alone yields 10,712
+ordered compound pairs), so a query meaning "pairs on one series" should name
+the scaffold rather than expand every hub.
+
+Within one build it adds no *adjacency*: the compound pairs that share a
+scaffold are exactly the ``IS_MMP_OF`` pairs, 21,481 either way with none
+sharing a scaffold without being a matched pair, because ``mmpdb index``
+enumerates every pair inside a constant group. **That equality does not survive
+accumulation.** ``Constant`` nodes merge across builds while pairs are
+enumerated per build, so A--B on scaffold K from one document and C--D on the
+same K from another leave four compounds on the node: six unordered two-hop
+combinations against two measured pairs. A query meaning "observed as a matched
+pair on this scaffold" must say so, with an undirected ``MEASURED_PAIR`` whose
+``constant`` equals the scaffold's SMILES — ``IS_MMP_OF`` alone may record a
+pair measured on a different scaffold.
+
+What the node adds is the scaffold itself — which scaffold two compounds share,
+which compounds sit on one, and a node to group, rank or project on.
 
 Compound property values
 ------------------------

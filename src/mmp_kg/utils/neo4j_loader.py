@@ -36,6 +36,7 @@ CONSTRAINTS = (
     ("compound_public_id_unique", "Compound", "public_id"),
     ("fragment_smiles_unique", "Fragment", "smiles"),
     ("environment_smarts_unique", "Environment", "smarts"),
+    ("constant_smiles_unique", "Constant", "smiles"),
     ("property_name_unique", "Property", "name"),
     ("document_chembl_id_unique", provenance.DOCUMENT_LABEL,
      provenance.DOCUMENT_KEY_PROPERTY),
@@ -45,6 +46,12 @@ _KEY_PROPERTY = {
     "Compound": "public_id",
     "Fragment": "smiles",
     "Environment": "smarts",
+    # A scaffold and a fragment are both keyed on their SMILES and are
+    # different kinds of thing: a Fragment is the part that *changes* between
+    # two compounds, a Constant the part that does not. mmpdb writes them in
+    # separate tables and a SMILES can appear in both, so they are separate
+    # labels with separate constraints.
+    "Constant": "smiles",
     "Property": "name",
     provenance.DOCUMENT_LABEL: provenance.DOCUMENT_KEY_PROPERTY,
 }
