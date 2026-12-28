@@ -327,6 +327,32 @@ def apply_transform(values: pd.Series, transform: str) -> pd.Series:
     raise ValueError(f"Unknown property transform {transform!r}.")
 
 
+def is_order_faithful(values: pd.Series, transform: str) -> pd.Series:
+    """Where ``transform`` is strictly increasing, so it preserves a difference.
+
+    :func:`apply_transform` is non-decreasing, but it is not injective
+    everywhere: ``log10`` sends every non-positive value to NaN, and ``logit``
+    clips the fraction to 0.1% of the range either side, so two distinct
+    percentages below 0.1% come out as one number. Two values that differ in
+    the raw data can therefore be equal on the scale the property is indexed
+    on, and a difference proved on one scale does not hold on the other.
+
+    Used by :mod:`mmp_kg.utils.censored_edges` to decide whether a bound that
+    proves a direction in the raw data still proves it for the ``log`` and
+    ``z`` relationships, where this returns false and the transformed values
+    coincide.
+    """
+    numeric = _clean_numeric(values)
+    if transform == IDENTITY:
+        return numeric.notna()
+    if transform == LOG10:
+        return numeric > 0
+    if transform == LOGIT:
+        fraction = numeric / 100.0
+        return (fraction > _LOGIT_EPS) & (fraction < 1.0 - _LOGIT_EPS)
+    raise ValueError(f"Unknown property transform {transform!r}.")
+
+
 def standardise(values: pd.Series) -> tuple[pd.Series, float | None, float | None]:
     """Centre and scale one property, returning the values and the parameters.
 

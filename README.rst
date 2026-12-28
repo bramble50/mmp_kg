@@ -1790,7 +1790,17 @@ while ``<3.0`` proves a fall. Where a compound has several censored results the
 bound is on the **mean** of them, because that is what the build indexes:
 ``<3.0`` and ``<15.0`` permit true values of 2 and 14, whose mean is 8, so
 against an exact 5.0 they prove nothing, though the tighter of the two limits
-would appear to. (ChEMBL document 3301361 carries only ``<`` and
+would appear to.
+
+The comparison is made **on the scale the relationship is for**, which is the
+scale its ``avg`` would have been signed in. The transforms are non-decreasing,
+so a raw inequality usually carries over -- but not always: ``log10`` sends a
+non-positive value to NaN, and ``logit`` clips the fraction 0.1% either side, so
+two distinct percentages below 0.1% are *one number* on the ``log`` and ``z``
+scales. An exact 0.08% against a partner reported as ``<0.05%`` is therefore a
+fall in the raw data and no fall at all on the other two, and the three
+relationships carry different direction counts accordingly. The pair is blocked
+on every scale either way, so ``censored_pairs`` itself does not differ. (ChEMBL document 3301361 carries only ``<`` and
 ``>``, so the distinction changes no figure here; the policy accepts the
 others.) No number is
 invented for a censored measurement anywhere in the pipeline, and a direction

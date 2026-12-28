@@ -228,6 +228,111 @@ def test_one_strict_replicate_makes_the_bound_on_the_mean_strict(tmp_path):
     assert upper["C"] == censored_edges.Bound(9.0, strict=False)
 
 
+#: A percentage property, which the scaling resolves to the logit transform --
+#: whose clipping is what makes a raw direction scale-dependent.
+PERCENT = "1 PPB  Homo sapiens"
+PERCENT_PROPERTY = "1_PPB_Homo_sapiens"
+
+
+def _percent_record(rows, tmp_path) -> censoring.CensoredMeasurements:
+    frame = pd.DataFrame([
+        {
+            "molregno": molregno, "canonical_smiles": "CCO",
+            "standard_value": value, "standard_relation": relation,
+            "standard_units": None, "standard_type": "PPB", "assay_id": 1,
+            "assay_organism": None, "assay_concat": PERCENT,
+        }
+        for molregno, value, relation in rows
+    ])
+    return censoring.CensoredMeasurements.from_assay_data(
+        frame, Settings(temp_dir=tmp_path)
+    )
+
+
+def test_a_direction_is_proved_on_the_scale_the_relationship_is_on(tmp_path):
+    """0.08% against ``<0.05%`` is a fall in the raw data and not on the log.
+
+    ``apply_transform`` clips the logit's fraction to 0.1% either side, so both
+    percentages come out as one number: there is a raw decrease but no
+    decrease in the quantity ``avg`` would have been signed in. Claiming one on
+    the ``__log`` and ``__z`` relationships would contradict what they mean.
+    """
+    record = _percent_record([("A", 0.08, None), ("B", 0.05, "<")], tmp_path)
+    assert record.transforms == {PERCENT_PROPERTY: "logit"}
+    pairs = pd.DataFrame({"compound1": ["A"], "compound2": ["B"]})
+    exact = censored_edges._exact_by_compound(record, PERCENT_PROPERTY)
+    bounds = censored_edges._bounds(record, PERCENT_PROPERTY)
+
+    raw = censored_edges.pair_directions(pairs, exact, *bounds, "identity")
+    scaled = censored_edges.pair_directions(pairs, exact, *bounds, "logit")
+    assert raw.iloc[0] == censored_edges.DECREASE
+    assert scaled.iloc[0] == censored_edges.NO_DIRECTION
+
+
+def test_the_same_bound_above_the_clip_proves_a_fall_on_every_scale(tmp_path):
+    """Away from the clipped region the logit is faithful, so the fall holds."""
+    record = _percent_record([("A", 40.0, None), ("B", 20.0, "<")], tmp_path)
+    pairs = pd.DataFrame({"compound1": ["A"], "compound2": ["B"]})
+    exact = censored_edges._exact_by_compound(record, PERCENT_PROPERTY)
+    bounds = censored_edges._bounds(record, PERCENT_PROPERTY)
+    for transform in ("identity", "logit"):
+        assert censored_edges.pair_directions(
+            pairs, exact, *bounds, transform
+        ).iloc[0] == censored_edges.DECREASE
+
+
+def test_a_value_with_no_logarithm_proves_nothing_on_the_log_scale():
+    """``log10`` sends a non-positive value to NaN, so there is nothing to compare.
+
+    A fall from 5.0 to 0.0 is a fall in the raw data. The ``log`` and ``z``
+    relationships hold no value for the second compound at all -- the build
+    drops a non-positive value rather than substituting one -- so no delta
+    exists there to have a sign.
+    """
+    pairs = pd.DataFrame({"compound1": ["F"], "compound2": ["T"]})
+    exact = {"F": 5.0, "T": 0.0}
+    assert censored_edges.pair_directions(
+        pairs, exact, {}, {}, "identity"
+    ).iloc[0] == censored_edges.DECREASE
+    assert censored_edges.pair_directions(
+        pairs, exact, {}, {}, "log10"
+    ).iloc[0] == censored_edges.NO_DIRECTION
+
+
+def test_the_transform_follows_the_property_names_scale(tmp_path):
+    """``raw`` is the identity; ``log`` and ``z`` share the resolved transform."""
+    record = _percent_record([("A", 0.08, None), ("B", 0.05, "<")], tmp_path)
+    assert censored_edges.transform_for(record, PERCENT_PROPERTY) == "identity"
+    assert censored_edges.transform_for(record, PERCENT_PROPERTY + "__log") == "logit"
+    assert censored_edges.transform_for(record, PERCENT_PROPERTY + "__z") == "logit"
+    # A property the record knows no transform for falls back to the identity.
+    assert censored_edges.transform_for(record, "9_other_none_none__log") == "identity"
+
+
+def test_the_scales_can_disagree_about_direction_in_the_frame(
+    delta_mmpdb, tmp_path
+):
+    """End to end: the same blocked pair, counted differently per scale.
+
+    The pair is blocked on every scale -- a missing value is missing whatever
+    the units -- so ``censored_pairs`` is 1 on both. Only the direction differs.
+    """
+    record = _percent_record([("A", 0.08, None), ("B", 0.05, "<")], tmp_path)
+    database = delta_mmpdb(
+        ["A", "B"], [(1, 1, 2, 1)],
+        [PERCENT_PROPERTY, PERCENT_PROPERTY + "__log"],
+        [(1, 1, 0.08), (1, 2, -3.0)],
+    )
+    censored = _attach(database, record)[censored_edges.CENSORED_EDGE_QUERY]
+    by_scale = censored.set_index("property_name")
+    assert by_scale.loc[PERCENT_PROPERTY, censored_edges.CENSORED_PAIRS] == 1
+    assert by_scale.loc[PERCENT_PROPERTY, censored_edges.DECREASE] == 1
+    assert by_scale.loc[PERCENT_PROPERTY + "__log", censored_edges.CENSORED_PAIRS] == 1
+    assert by_scale.loc[PERCENT_PROPERTY + "__log", censored_edges.DECREASE] == 0
+    assert by_scale.loc[
+        PERCENT_PROPERTY + "__log", censored_edges.NO_DIRECTION] == 1
+
+
 def test_a_spec_without_the_statistics_frame_writes_no_count_zero_row(
     delta_mmpdb, tmp_path
 ):
