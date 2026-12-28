@@ -12,7 +12,13 @@ import pytest
 
 from mmp_kg.connectors import get_dbase
 from mmp_kg.settings import Settings
-from mmp_kg.utils import censored_edges, censoring, mmpdb_utils, provenance
+from mmp_kg.utils import (
+    censored_edges,
+    censoring,
+    mmpdb_utils,
+    property_scaling,
+    provenance,
+)
 
 #: Assay labels, standing in for the two kinds: one with a detection limit and
 #: one without. ``FLOOR`` is shaped like ChEMBL assay 3301370, which reads from
@@ -234,8 +240,8 @@ PERCENT = "1 PPB  Homo sapiens"
 PERCENT_PROPERTY = "1_PPB_Homo_sapiens"
 
 
-def _percent_record(rows, tmp_path) -> censoring.CensoredMeasurements:
-    frame = pd.DataFrame([
+def _percent_frame(rows) -> pd.DataFrame:
+    return pd.DataFrame([
         {
             "molregno": molregno, "canonical_smiles": "CCO",
             "standard_value": value, "standard_relation": relation,
@@ -244,8 +250,11 @@ def _percent_record(rows, tmp_path) -> censoring.CensoredMeasurements:
         }
         for molregno, value, relation in rows
     ])
+
+
+def _percent_record(rows, tmp_path) -> censoring.CensoredMeasurements:
     return censoring.CensoredMeasurements.from_assay_data(
-        frame, Settings(temp_dir=tmp_path)
+        _percent_frame(rows), Settings(temp_dir=tmp_path)
     )
 
 
@@ -279,6 +288,88 @@ def test_the_same_bound_above_the_clip_proves_a_fall_on_every_scale(tmp_path):
         assert censored_edges.pair_directions(
             pairs, exact, *bounds, transform
         ).iloc[0] == censored_edges.DECREASE
+
+
+def test_a_censored_row_cannot_move_the_property_off_its_scale(tmp_path):
+    """A row the build never indexes must not decide which scale it indexes on.
+
+    ``choose_transform`` reads the values to decide whether a column reported as
+    a percentage behaves like one, so a single censored ``>105`` result was
+    enough to move a genuine percentage property from ``logit`` to ``log10`` in
+    the record while the writer, which resolves on the rows it keeps, held it on
+    ``logit``. The two then disagreed about the scale the relationship is on,
+    and the 0.08 against ``<0.05`` pair was reported as a fall on ``__log`` and
+    ``__z`` although both endpoints clip to the same indexed value.
+    """
+    rows = [("A", 0.08, None), ("B", 0.05, "<"), ("C", 50.0, None)]
+    excluded = ("D", 105.0, ">")
+
+    def directions(record):
+        """The direction on each written scale, as the export would read it."""
+        pairs = pd.DataFrame({"compound1": ["A"], "compound2": ["B"]})
+        exact = censored_edges._exact_by_compound(record, PERCENT_PROPERTY)
+        bounds = censored_edges._bounds(record, PERCENT_PROPERTY)
+        return {
+            scale: censored_edges.pair_directions(
+                pairs, exact, *bounds,
+                censored_edges.transform_for(record, f"{PERCENT_PROPERTY}{suffix}"),
+            ).iloc[0]
+            for scale, suffix in (("raw", ""), ("log", "__log"), ("z", "__z"))
+        }
+
+    without = _percent_record(rows, tmp_path)
+    with_excluded = _percent_record([*rows, excluded], tmp_path)
+
+    # The transform the build will index on, resolved the way the writer
+    # resolves it -- the expression in ``write_properties_file``.
+    for record, frame in (
+        (without, _percent_frame(rows)),
+        (with_excluded, _percent_frame([*rows, excluded])),
+    ):
+        settings = Settings(temp_dir=tmp_path)
+        writer = property_scaling.resolve_transforms(
+            mmpdb_utils.prepared_properties(
+                mmpdb_utils.drop_censored_measurements(frame.copy(), settings)
+            ),
+            settings.property_transforms,
+        )
+        assert record.transforms == writer == {PERCENT_PROPERTY: "logit"}
+
+    # The raw scale proves the fall; the clipped scales cannot. Adding the
+    # excluded row must leave all three exactly as they were.
+    assert directions(without) == {
+        "raw": censored_edges.DECREASE,
+        "log": censored_edges.NO_DIRECTION,
+        "z": censored_edges.NO_DIRECTION,
+    }
+    assert directions(with_excluded) == directions(without)
+
+
+def test_labels_that_sanitise_alike_resolve_as_the_one_property(tmp_path):
+    """The writer pivots them into one column, so they are one property here.
+
+    Resolving before sanitising grouped them apart and then collapsed the two
+    answers into one key, keeping whichever came last. Resolving after it, as
+    the writer does, decides once from both groups' values together.
+    """
+    frame = pd.DataFrame([
+        {
+            "molregno": molregno, "canonical_smiles": "CCO",
+            "standard_value": value, "standard_relation": None,
+            "standard_units": None, "standard_type": "PPB", "assay_id": 1,
+            "assay_organism": None, "assay_concat": label,
+        }
+        # Both sanitise to PERCENT_PROPERTY; the second holds a value that is no
+        # percentage, so merging the groups has to move the pair off ``logit``.
+        for molregno, label, value in (
+            ("A", "1 PPB  Homo sapiens", 40.0),
+            ("B", "1 PPB Homo sapiens", 4000.0),
+        )
+    ])
+    record = censoring.CensoredMeasurements.from_assay_data(
+        frame, Settings(temp_dir=tmp_path)
+    )
+    assert record.transforms == {PERCENT_PROPERTY: "log10"}
 
 
 def test_a_value_with_no_logarithm_proves_nothing_on_the_log_scale():

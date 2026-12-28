@@ -362,6 +362,33 @@ def drop_censored_measurements(
     return kept
 
 
+def prepared_properties(kept: pd.DataFrame) -> pd.DataFrame:
+    """One property frame, prepared the way the properties writer prepares it.
+
+    Shared so that anything resolving a property's transform resolves it on the
+    rows the build actually indexes. :func:`write_properties_file` and
+    :meth:`mmp_kg.utils.censoring.CensoredMeasurements.from_assay_data` both go
+    through this, because
+    :func:`mmp_kg.utils.property_scaling.choose_transform` reads the *values* to
+    decide whether a column reported in ``%`` behaves like a percentage, and a
+    censored row left in the frame carries a value that the build never indexes
+    -- one ``>105`` result is enough to take a genuine percentage column off its
+    ``logit`` scale. It groups on the label as well, since the writer pivots on
+    the sanitised name, so two labels sanitising alike are one property and must
+    be resolved as one.
+
+    Takes a frame whose censored rows are already gone, so that a caller which
+    has split them off does not split again; see
+    :func:`drop_censored_measurements`. ``standard_value`` is coerced only where
+    it is present, for frames that carry no values at all.
+    """
+    frame = kept.copy()
+    frame["assay_concat"] = frame["assay_concat"].map(sanitise_property_name)
+    if "standard_value" in frame:
+        frame["standard_value"] = pd.to_numeric(frame["standard_value"], errors="coerce")
+    return frame
+
+
 def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = None) -> Path:
     """Pivot one column per assay into an mmpdb properties file.
 
@@ -378,10 +405,7 @@ def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = 
     settings = settings or get_settings()
     out = guard_output_path(settings.ensure_temp_dir() / PROPERTIES_FILENAME, settings)
 
-    frame = drop_censored_measurements(assay_data.copy(), settings)
-    frame = frame.copy()
-    frame["assay_concat"] = frame["assay_concat"].map(sanitise_property_name)
-    frame["standard_value"] = pd.to_numeric(frame["standard_value"], errors="coerce")
+    frame = prepared_properties(drop_censored_measurements(assay_data.copy(), settings))
 
     if frame.empty:
         raise ValueError(
