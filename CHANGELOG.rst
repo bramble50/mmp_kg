@@ -114,8 +114,10 @@ Censored pairs reach the graph
   by the loader, rather than extra columns on the statistics frame: a missing
   cell in an export frame is written as ``null``, which **deletes** the stored
   property, so a censored row riding along in the statistics frame with a blank
-  ``avg`` would erase a real statistic. The frame carries no statistics column
-  at all. ``num_pairs`` and ``radius`` are carried through from
+  ``avg`` would erase a real statistic of a row it sat beside. Kept apart, and
+  with the key sets provably disjoint within a build, the censored frame can
+  write the statistics as explicit nulls, and the deletion becomes the wanted
+  one -- see the entry above. ``num_pairs`` and ``radius`` are carried through from
   ``rule_environment`` exactly as the statistics frame carries them, nulls
   included, so the two kinds cannot disagree about either.
 - The censored relationships take the build's whole document set and its
