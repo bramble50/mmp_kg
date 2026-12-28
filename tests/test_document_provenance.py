@@ -530,6 +530,44 @@ def test_radii_are_still_stored_per_radius(built_mmpdb):
     assert per_rule.max() > 1, "radii have been aggregated away"
 
 
+def test_a_shared_scaffold_does_not_spread_documents_to_its_links():
+    """A scaffold is shared by every compound that holds it -- 104 compounds
+    for the most shared one in the CHEMBL3301361 build -- so unioning its
+    documents into each link would give a compound's link the documents of
+    compounds it has nothing to do with."""
+    frames = _shared_target_export()
+    frames["get_compound_constant_edges"] = pd.DataFrame([
+        {"start_id": "1", "end_id": "[*:1]K"},
+        {"start_id": "2", "end_id": "[*:1]K"},
+    ])
+    documents = provenance.BuildDocuments.from_assay_data(
+        [DOC_A, DOC_B], _assay_data(("1", DOC_A), ("2", DOC_B))
+    )
+    links = provenance.attach(frames, documents)["get_compound_constant_edges"]
+
+    by_pair = {
+        (row.start_id, row.end_id): row.documents
+        for row in links.itertuples(index=False)
+    }
+    assert by_pair[("1", "[*:1]K")] == [DOC_A]
+    assert by_pair[("2", "[*:1]K")] == [DOC_B]
+
+
+def test_the_scaffold_export_carries_provenance(built_mmpdb):
+    database, settings, assay_data = built_mmpdb
+    documents = provenance.BuildDocuments.from_assay_data([DOC_A], assay_data)
+    frames = mmpdb_utils.export_graph_elements(
+        database, settings, documents=documents
+    )
+
+    links = frames["get_compound_constant_edges"]
+    assert not links.empty
+    assert links["documents"].map(tuple).unique().tolist() == [(DOC_A,)]
+    # The Constant node itself takes no provenance of its own; see the module
+    # docstring of mmp_kg.utils.provenance.
+    assert "get_constant_document_edges" not in frames
+
+
 def test_a_measurement_carries_both_the_compound_and_the_build(built_mmpdb):
     """``documents`` is the compound's; ``document_key`` is the build's.
 

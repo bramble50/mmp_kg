@@ -39,11 +39,16 @@ def test_keys_are_stable_values_not_mmpdb_row_ids():
         "Compound": "public_id",
         "Fragment": "smiles",
         "Environment": "smarts",
+        "Constant": "smiles",
         "Property": "name",
         "Document": "chembl_id",
     }
     keyed = {prop for _, _, prop in neo4j_loader.CONSTRAINTS}
     assert keyed == {"public_id", "smiles", "smarts", "name", "chembl_id"}
+    # A Fragment and a Constant are both keyed on a SMILES and are different
+    # kinds of thing, so they are separate labels with separate constraints.
+    labels = {label for _, label, _ in neo4j_loader.CONSTRAINTS}
+    assert {"Fragment", "Constant"} <= labels
 
 
 def test_edge_query_matches_both_endpoints():
@@ -1932,6 +1937,175 @@ def test_measured_pair_is_not_canonicalised_like_is_mmp_of(driver):
     assert measured[0]["type"] != neo4j_loader.PAIR_RELATIONSHIP
 
 
+# ---------------------------------------------------- scaffolds (constants)
+#
+# ``(:Compound)-[:HAS_CONSTANT]->(:Constant {smiles})`` is what makes
+# "compounds linked through the scaffolds they share" true of the graph.
+
+TEST_CONSTANT = f"{PREFIX}[*:1]c1ccccc1"
+
+
+def _scaffold_frames(compound, constant=TEST_CONSTANT, documents=(DOC_A,)):
+    """One compound holding one scaffold, with the nodes both ends need."""
+    frames = _frames(compound, TEST_FRAGMENTS[0], TEST_ENVIRONMENTS[0],
+                     "CCO", 0.5, f"{PREFIX}rule-a")
+    frames["get_constant_nodes"] = pd.DataFrame([{"smiles": constant}])
+    frames["get_compound_constant_edges"] = pd.DataFrame(
+        [{"start_id": compound, "end_id": constant,
+          "documents": list(documents)}])
+    return frames
+
+
+def test_edge_query_matches_the_constant_node_on_its_smiles():
+    q = neo4j_loader.edge_query(
+        "HAS_CONSTANT", "Compound", "Constant", ["start_id", "end_id"], ()
+    )
+    assert "MATCH (a:Compound {public_id: row.start_id})" in q
+    assert "MATCH (b:Constant {smiles: row.end_id})" in q
+    assert "MERGE (a)-[r:HAS_CONSTANT]->(b)" in q
+
+
+def test_a_scaffold_link_round_trips(driver):
+    drv, settings = driver
+    written = neo4j_loader.load_frames(
+        _scaffold_frames(TEST_COMPOUNDS[0]), settings, driver=drv)
+    assert written["get_constant_nodes"] == 1
+    assert written["get_compound_constant_edges"] == 1
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = s.run(
+            "MATCH (c:Compound {public_id: $id})-[r:HAS_CONSTANT]->(k:Constant) "
+            "RETURN k.smiles AS smiles, r.documents AS documents, count(r) AS n",
+            id=TEST_COMPOUNDS[0],
+        ).single()
+    assert row["smiles"] == TEST_CONSTANT
+    assert row["documents"] == [DOC_A]
+    assert row["n"] == 1
+
+
+def test_compounds_are_linked_through_the_scaffolds_they_share(driver):
+    """The query the README claims: given a compound, the others sharing a
+    scaffold with it. It is two hops, and it exists only because the scaffold
+    is a node -- the same SMILES as a string property on MEASURED_PAIR cannot
+    join two compounds."""
+    drv, settings = driver
+    neo4j_loader.load_frames(_scaffold_frames(TEST_COMPOUNDS[0]), settings, driver=drv)
+    neo4j_loader.load_frames(_scaffold_frames(TEST_COMPOUNDS[1]), settings, driver=drv)
+    # A third compound on a different scaffold, which must not come back.
+    other = f"{PREFIX}c3"
+    neo4j_loader.load_frames(
+        _scaffold_frames(other, constant=f"{PREFIX}[*:1]CC"), settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        shared = [
+            r["other"] for r in s.run(
+                "MATCH (c:Compound {public_id: $id})-[:HAS_CONSTANT]->"
+                "(k:Constant)<-[:HAS_CONSTANT]-(o:Compound) "
+                "WHERE o <> c RETURN DISTINCT o.public_id AS other",
+                id=TEST_COMPOUNDS[0],
+            )
+        ]
+        constants = s.run(
+            "MATCH (k:Constant) WHERE k.smiles STARTS WITH $p RETURN count(k) AS n",
+            p=PREFIX,
+        ).single()["n"]
+    assert shared == [TEST_COMPOUNDS[1]]
+    assert constants == 2
+
+
+def test_a_shared_scaffold_does_not_imply_a_recorded_pair_across_builds(driver):
+    """Two hops over one scaffold are *not* the recorded pairs, once the graph
+    accumulates.
+
+    Within a single build they coincide, because ``mmpdb index`` enumerates
+    every pair inside a constant group. Across builds it breaks: A-B recorded on
+    scaffold K in one build and C-D on the same K in another leave the shared
+    node holding four compounds, so the two-hop offers all six unordered
+    combinations while only two pairs were ever measured. A reader who needs an
+    observed pair on this scaffold has to say so -- an undirected
+    ``MEASURED_PAIR`` carrying ``constant = k.smiles``, because ``IS_MMP_OF``
+    alone could have been recorded on a different scaffold entirely.
+    """
+    drv, settings = driver
+    marker = f"{PREFIX}{uuid.uuid4().hex}"
+    constant = f"{marker}[*:1]shared"
+    builds = (
+        (f"{marker}a", f"{marker}b", DOC_A),
+        (f"{marker}c", f"{marker}d", DOC_B),
+    )
+    spec = tuple(i for i in mmpdb_utils.GRAPH_SPEC if i["query"] in (
+        "get_compound_nodes", "get_constant_nodes",
+        mmpdb_utils.CONSTANT_EDGE_QUERY, "get_compound_compound_edges",
+        "get_compound_measured_pair_edges",
+    ))
+    for first, second, document in builds:
+        nodes = pd.DataFrame([
+            {"public_id": c, "smiles": "CCO", "input_smiles": "CCO",
+             "num_heavies": 3} for c in (first, second)
+        ])
+        neo4j_loader.load_frames({
+            "get_compound_nodes": nodes,
+            "get_constant_nodes": pd.DataFrame([{"smiles": constant}]),
+            mmpdb_utils.CONSTANT_EDGE_QUERY: pd.DataFrame([
+                {"start_id": c, "end_id": constant, "documents": [document]}
+                for c in (first, second)
+            ]),
+            "get_compound_compound_edges": pd.DataFrame(
+                [{"start_id": first, "end_id": second, "documents": [document]}]),
+            "get_compound_measured_pair_edges": pd.DataFrame([{
+                "start_id": first, "end_id": second,
+                "rule_environment_key": f"{marker}|[#0]|0",
+                "constant": constant, "rule_smiles": f"{marker}>>{marker}",
+                "environment_smarts": "[#0]",
+                "environment_pseudosmiles": "[*:1]", "radius": 0,
+                "documents": [document],
+            }]),
+        }, settings, driver=drv, spec=spec)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        two_hop = s.run(
+            "MATCH (c:Compound)-[:HAS_CONSTANT]->(k:Constant {smiles: $k})"
+            "<-[:HAS_CONSTANT]-(o:Compound) WHERE c.public_id < o.public_id "
+            "RETURN count(*) AS n", k=constant,
+        ).single()["n"]
+        recorded = s.run(
+            "MATCH (c:Compound)-[:IS_MMP_OF]-(o:Compound) "
+            "WHERE c.public_id STARTS WITH $m AND c.public_id < o.public_id "
+            "RETURN count(*) AS n", m=marker,
+        ).single()["n"]
+        on_this_scaffold = sorted(
+            (r["a"], r["b"]) for r in s.run(
+                "MATCH (a:Compound)-[m:MEASURED_PAIR]-(b:Compound) "
+                "WHERE m.constant = $k AND a.public_id < b.public_id "
+                "RETURN DISTINCT a.public_id AS a, b.public_id AS b", k=constant,
+            )
+        )
+
+    assert two_hop == 6
+    assert recorded == 2
+    assert on_this_scaffold == [
+        (f"{marker}a", f"{marker}b"), (f"{marker}c", f"{marker}d"),
+    ]
+
+
+def test_a_shared_scaffold_is_one_node_however_many_compounds_hold_it(driver):
+    """The hub case. ``[*:1]c1ccccc1`` is held by 104 compounds in the build
+    from CHEMBL3301361, so the node is keyed and merged, never duplicated."""
+    drv, settings = driver
+    for compound in (TEST_COMPOUNDS[0], TEST_COMPOUNDS[1], f"{PREFIX}c3"):
+        neo4j_loader.load_frames(_scaffold_frames(compound), settings, driver=drv)
+    # And a replay, which must not add a second relationship either.
+    neo4j_loader.load_frames(_scaffold_frames(TEST_COMPOUNDS[0]), settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = s.run(
+            "MATCH (k:Constant {smiles: $smiles}) "
+            "OPTIONAL MATCH (c:Compound)-[r:HAS_CONSTANT]->(k) "
+            "RETURN count(DISTINCT k) AS nodes, count(r) AS links",
+            smiles=TEST_CONSTANT,
+        ).single()
+    assert row["nodes"] == 1
+    assert row["links"] == 3
 # ------------------------------------------------- compound property values
 #
 # The measurements mmpdb was given, as

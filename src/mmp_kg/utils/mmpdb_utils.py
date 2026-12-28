@@ -48,6 +48,17 @@ PARENT_GAP_QUERY = "get_environment_parent_gaps"
 CONSTANT_GAP_QUERY = "get_pairs_with_unresolvable_constants"
 #: The per-``pair``-row export, which the constant check guards.
 MEASURED_PAIR_QUERY = "get_compound_measured_pair_edges"
+#: The compound-to-scaffold export, which the constant check guards too --
+#: its end node is keyed on the constant's SMILES. Kept free of colons,
+#: because Sphinx reads the text before a colon in one of these comments
+#: as the value's type, and nitpick mode then fails the build on the
+#: class it cannot find.
+CONSTANT_EDGE_QUERY = "get_compound_constant_edges"
+#: The scaffold nodes. Guarded by the same check, because the node query filters
+#: a NULL ``smiles`` out before it can be seen -- an export of the scaffold list
+#: alone would otherwise be short by exactly the unkeyable rows, with nothing
+#: said about them.
+CONSTANT_NODE_QUERY = "get_constant_nodes"
 #: The measured values, and the query that finds a compound measured twice for
 #: one property. Such a row is refused before the export, because HAS_PROPERTY
 #: is keyed on the compound, the property and the document set, so the second
@@ -63,6 +74,9 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     {"kind": "nodes", "label": "Compound", "query": "get_compound_nodes", "key": "public_id"},
     {"kind": "nodes", "label": "Fragment", "query": "get_fragment_nodes", "key": "smiles"},
     {"kind": "nodes", "label": "Environment", "query": "get_environment_nodes", "key": "smarts"},
+    # The scaffold each matched pair holds constant. One node per
+    # ``constant_smiles`` row some ``pair`` row uses.
+    {"kind": "nodes", "label": "Constant", "query": CONSTANT_NODE_QUERY, "key": "smiles"},
     # One node per ``property_name`` row. ``scale_column`` names the column
     # ``property_scaling.annotate_property_scale`` splits into
     # ``base_property`` and ``scale``; this frame's property name is its key,
@@ -76,6 +90,10 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     # after the Compound nodes above, so both endpoints exist.
     {"kind": "edges", "type": "MEASURED_PAIR", "query": "get_compound_measured_pair_edges",
      "start": "Compound", "end": "Compound"},
+    # What makes "compounds linked through the scaffolds they share" true of
+    # the graph. Loaded after the Compound and Constant nodes above.
+    {"kind": "edges", "type": "HAS_CONSTANT", "query": CONSTANT_EDGE_QUERY,
+     "start": "Compound", "end": "Constant"},
     # The measurements themselves, one per ``compound_property`` row. Loaded
     # after the Compound and Property nodes above, so both endpoints exist.
     {"kind": "edges", "type": "HAS_PROPERTY", "query": "get_compound_property_edges",
@@ -835,6 +853,11 @@ def require_resolvable_constants(mmpdb) -> None:
     it holds -- and the documented cross-check, ``count(MEASURED_PAIR)`` equal to
     ``sum(IS_MMP_OF.context_count)``, would quietly stop holding.
 
+    A constant that resolves but whose ``smiles`` is NULL is refused for the
+    same reason and by the same query: mmpdb's schema allows it, ``smiles``
+    being nullable, and it would put a null in MEASURED_PAIR's merge key and
+    ask for a ``Constant`` node keyed on nothing.
+
     No such row appears in a database built by ``mmpdb index`` from this
     pipeline's own fragmentation; this guards the schema's allowance, not an
     observed case.
@@ -842,17 +865,27 @@ def require_resolvable_constants(mmpdb) -> None:
     gaps = mmpdb.make_query(CONSTANT_GAP_QUERY)
     if gaps.empty:
         _logger.info(
-            "Matched pairs: every pair row resolves to a constant, so none is "
-            "dropped from the MEASURED_PAIR export"
+            "Matched pairs: every pair row resolves to a constant with a "
+            "SMILES, so none is dropped from the MEASURED_PAIR or HAS_CONSTANT "
+            "export"
         )
         return
     first = gaps.iloc[0]
+    unheld = int((gaps["resolves"] == 0).sum()) if "resolves" in gaps else len(gaps)
+    blank = len(gaps) - unheld
+    # pandas reads the column as numpy int64 where no row is null, and repr of
+    # one is "np.int64(2)" -- not what a reader fixing the database wants.
+    named = first["constant_id"]
+    named = None if pd.isna(named) else int(named)
     raise UnresolvableConstant(
-        f"{len(gaps)} pair row(s) name a constant this database does not hold, "
-        f"so they cannot be exported as MEASURED_PAIR, which is keyed on the "
-        f"constant. First: pair id {first['pair_id']} "
+        f"{len(gaps)} pair row(s) name a constant this database cannot give a "
+        f"SMILES for ({unheld} naming no constant_smiles row, {blank} naming "
+        f"one whose smiles is NULL), so they cannot be exported as "
+        f"MEASURED_PAIR, which is keyed on the constant, or as HAS_CONSTANT, "
+        f"whose end node is keyed on the SMILES. First: pair id "
+        f"{first['pair_id']} "
         f"({first['compound1']} -> {first['compound2']}) names constant_id "
-        f"{first['constant_id']!r}. Pair ids: "
+        f"{named!r}. Pair ids: "
         f"{', '.join(str(i) for i in gaps['pair_id'].head(20))}"
         f"{' ...' if len(gaps) > 20 else ''}. "
         f"IS_MMP_OF would still count these contexts, so the graph would claim "
@@ -955,7 +988,8 @@ def export_graph_elements(
     if PARENT_EDGE_QUERY in frames:
         report_environment_parent_gaps(mmpdb)
 
-    if MEASURED_PAIR_QUERY in frames:
+    if (MEASURED_PAIR_QUERY in frames or CONSTANT_EDGE_QUERY in frames
+            or CONSTANT_NODE_QUERY in frames):
         require_resolvable_constants(mmpdb)
 
     if PROPERTY_EDGE_QUERY in frames:

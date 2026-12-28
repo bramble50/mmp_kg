@@ -28,6 +28,13 @@ on the element:
     Derived the same way, through ``IS_IN_ENVIRONMENT`` from the fragments in
     it.
 
+``Constant``
+    None of its own, deliberately. A scaffold is shared by every compound that
+    holds it, so attributing the node to documents would make it the union of
+    them all; ``HAS_CONSTANT`` carries the documents of the compound at its
+    start, and a scaffold's documents are read through the compounds attached
+    to it. Deriving it the way a ``Fragment``'s is derived is possible and is
+    left for the document-provenance work rather than taken here.
 ``Property``
     None. A ``Property`` node is the name of a column of the properties file,
     not a measured element: it has no provenance of its own, and the
@@ -156,6 +163,13 @@ _EDGE_SOURCES: dict[str, tuple[str, str | None]] = {
     "get_compound_property_edges": ("compounds", None),
     # Compound -> Fragment: the compound decides.
     "get_compound_fragment_edges": ("compounds", None),
+    # Compound -> Constant: the compound decides, for the same reason. The
+    # scaffold at the other end is shared by every compound that holds it --
+    # 104 compounds for the most shared one in this build -- so unioning its
+    # documents in would give this compound's edge the documents of compounds it
+    # has nothing to do with, and filtering relationships by document would
+    # return another document's evidence.
+    "get_compound_constant_edges": ("compounds", None),
     # Fragment -> Environment: the fragment decides.
     "get_fragment_environment_edges": ("fragments", None),
     # ``get_environment_parent_edges`` is deliberately absent. An environment's

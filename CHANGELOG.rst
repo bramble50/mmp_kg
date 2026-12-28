@@ -5,6 +5,73 @@ Changelog
 Unreleased
 ==========
 
+Scaffolds: the part of a matched pair that does not change
+----------------------------------------------------------
+
+- New node ``Constant``, one per ``constant_smiles`` row some ``pair`` row uses,
+  and new relationship ``(:Compound)-[:HAS_CONSTANT]->(:Constant)``, one per
+  (compound, scaffold). In the database built from CHEMBL3301361 that is 7,021
+  nodes and 20,547 relationships over all 4,190 compounds, verified in Neo4j.
+- This is what makes the first sentence of ``README.rst`` and ``docs/index.rst``
+  -- "compounds linked through the scaffolds they share" -- true of the graph.
+  Until now ``constant_smiles`` reached Neo4j only as a string property on
+  ``MEASURED_PAIR``, and two compounds cannot be joined on a string property.
+  Both sentences now name the relationship, and the Cypher that does the join is
+  in the documentation.
+- Both endpoints of each ``pair`` row contribute, because both compounds of a
+  matched pair hold its constant, so the export is a UNION of ``compound1_id``
+  and ``compound2_id``. A join on one would halve the links and leave every
+  compound that is only ever a ``compound2`` with none.
+- One link per (compound, scaffold), not one per context: a compound holds one
+  scaffold across however many pairs, rule environments and partners. The
+  per-context detail stays on ``MEASURED_PAIR``, whose ``constant`` property
+  holds the same SMILES, so the two can be joined where a query needs both.
+- ``Constant`` and ``Fragment`` are separate labels, both keyed on a SMILES: the
+  fragment is the part that changes, the constant the part that does not, mmpdb
+  keeps them in separate tables, and a SMILES may appear as both.
+- **Scaffold degree is skewed and it is reported rather than assumed away.**
+  ``[*:1]c1ccccc1`` is held by 104 compounds, against a mean of 2.93 and a median
+  of 2; 19 of the 7,021 scaffolds are held by 20 or more. Anchored on a compound
+  that costs nothing -- "which other compounds share a scaffold with this one"
+  is 339 dbHits for a compound on that hub, against 239 for the equivalent
+  ``IS_MMP_OF`` lookup -- but expanding a hub is quadratic in its degree: the
+  benzene node alone yields 10,712 ordered compound pairs, and the whole-graph
+  two-hop takes about 105 ms.
+- **Within one build it adds no adjacency, and the documentation says so --
+  with the limit of that claim.** On this build the unordered compound pairs
+  sharing a scaffold are exactly the ``IS_MMP_OF`` pairs -- 21,481 either way,
+  and 0 share a scaffold without being a matched pair -- because ``mmpdb index``
+  enumerates every pair inside a constant group. The equality does **not**
+  survive accumulation: ``Constant`` nodes merge across builds while pairs are
+  enumerated per build, so A--B on one scaffold in one document and C--D on the
+  same scaffold in another leave four compounds on the node, offering six
+  unordered two-hop combinations against two measured pairs. README, the docs
+  and a regression test now say so, and give the query for "observed as a
+  matched pair on this scaffold" -- an undirected ``MEASURED_PAIR`` with
+  ``m.constant`` equal to the scaffold's SMILES, ``IS_MMP_OF`` alone being able
+  to record a pair measured on a different scaffold. What the node adds is the
+  scaffold itself: which scaffold two compounds share, which compounds sit on
+  one, and something to group, rank or project on.
+- ``get_pairs_with_unresolvable_constants`` now also refuses a ``pair`` row whose
+  constant resolves but whose ``smiles`` is NULL, which mmpdb's schema allows
+  (``smiles VARCHAR(255)``, no NOT NULL). It would put a null in
+  ``MEASURED_PAIR``'s merge key and ask for a node keyed on nothing, which
+  Neo4j's uniqueness constraint does not constrain. The refusal now reports
+  which of the three cases each row is, and names the offending ``constant_id``
+  as a plain integer.
+- The check also guards an export of the ``Constant`` nodes alone. The node
+  query filters a NULL ``smiles`` out before anything can see it, so a spec
+  holding only ``get_constant_nodes`` returned a scaffold list short by exactly
+  the unkeyable rows with nothing said, where the same database exported as
+  ``HAS_CONSTANT`` raised. Reproduced and covered by a regression test.
+- ``tests/conftest.py``'s ``constant_smiles`` fixture declared ``smiles NOT
+  NULL``, which mmpdb does not; corrected, verified against a database built by
+  mmpdb 3.1.6.
+- ``HAS_CONSTANT`` carries the ``documents`` of the compound at its start. The
+  ``Constant`` node takes no provenance of its own: a scaffold is shared by
+  every compound that holds it, so unioning their documents in would give one
+  compound's link the documents of compounds it has nothing to do with.
+
 Compound property values: the measurements themselves
 -----------------------------------------------------
 

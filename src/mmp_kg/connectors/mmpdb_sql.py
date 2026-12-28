@@ -83,6 +83,27 @@ QUERIES: dict[str, str] = {
         FROM environment_fingerprint ef
         WHERE ef.id IN (SELECT environment_fingerprint_id FROM rule_environment)
     """,
+    # The constant part of each matched pair -- the scaffold the two compounds
+    # hold in common while the fragment at the attachment point changes.
+    #
+    # Only the constants some ``pair`` row uses, which in the database built
+    # from CHEMBL3301361 is all 7,021 of them. The filter is not thrift: a
+    # constant no pair uses would be a node with no compound attached to it,
+    # and ``constant_smiles`` can hold such a row -- mmpdb writes it during
+    # fragmentation, before indexing decides which fragmentations become pairs.
+    #
+    # DISTINCT because ``constant_smiles.smiles`` carries no UNIQUE constraint
+    # in mmpdb's schema -- "smiles VARCHAR(255)", nullable at that -- and two
+    # rows with the same SMILES are one scaffold, so they must not count or
+    # export twice. 7,021 rows and 7,021 distinct values in this build.
+    # ``get_pairs_with_unresolvable_constants`` refuses the NULL case before any
+    # export, because a node keyed on NULL is not a node.
+    "get_constant_nodes": """
+        SELECT DISTINCT cs.smiles AS smiles
+        FROM constant_smiles cs
+        WHERE cs.id IN (SELECT constant_id FROM pair)
+          AND cs.smiles IS NOT NULL
+    """,
     # The properties mmpdb indexed, one node per ``property_name`` row.
     #
     # Every row is exported, not only the ones some compound has a value for.
@@ -311,17 +332,61 @@ QUERIES: dict[str, str] = {
     # The constant is part of MEASURED_PAIR's merge key, so a LEFT JOIN is not
     # the answer either; that would write a null key. There is nothing to do
     # with such a row but refuse it and name it.
+    #
+    # A third case joins the two now that the constant is a node as well: a
+    # ``constant_smiles`` row that resolves but whose ``smiles`` is NULL.
+    # mmpdb's schema allows it -- "smiles VARCHAR(255)", with no NOT NULL --
+    # and it is no better than the other two. ``MEASURED_PAIR`` would carry a
+    # null in its merge key, and ``get_constant_nodes`` would be asked for a
+    # node keyed on nothing, which Neo4j's uniqueness constraint does not even
+    # constrain. ``resolves`` says which case a row is, so the refusal can name
+    # it.
     "get_pairs_with_unresolvable_constants": """
         SELECT p.id          AS pair_id,
                cp1.public_id AS compound1,
                cp2.public_id AS compound2,
-               p.constant_id AS constant_id
+               p.constant_id AS constant_id,
+               CASE WHEN cs.id IS NULL THEN 0 ELSE 1 END AS resolves
         FROM pair p
         JOIN compound cp1 ON cp1.id = p.compound1_id
         JOIN compound cp2 ON cp2.id = p.compound2_id
         LEFT JOIN constant_smiles cs ON cs.id = p.constant_id
-        WHERE cs.id IS NULL
+        WHERE cs.id IS NULL OR cs.smiles IS NULL
         ORDER BY p.id
+    """,
+    # Compound -> Constant : HAS_CONSTANT (the scaffolds compounds share)
+    #
+    # This is what makes "compounds linked through the scaffolds they share"
+    # -- the first claim in README.rst and docs/index.rst -- true of the graph;
+    # until now ``constant_smiles`` reached it only as a string property on
+    # MEASURED_PAIR, which two compounds cannot be joined on.
+    #
+    # Both compounds of every ``pair`` row hold that row's constant: that is
+    # what a matched pair is. So the row contributes two (compound, constant)
+    # links, which is why this is a UNION of the two endpoints rather than a
+    # join on one. 264,432 pair rows give 20,547 distinct links over 7,021
+    # constants and 4,190 compounds in this build.
+    #
+    # DISTINCT over the union: a compound holds one constant across however
+    # many pairs, rule environments and partners -- the most shared constant
+    # here, ``[*:1]c1ccccc1``, is held by 104 compounds and appears in far more
+    # rows than that -- and "holds this scaffold" is one fact however many times
+    # it is recorded. The per-context detail is MEASURED_PAIR's.
+    "get_compound_constant_edges": """
+        SELECT DISTINCT t.public_id AS start_id,
+                        t.smiles    AS end_id
+        FROM (
+            SELECT cp.public_id AS public_id, cs.smiles AS smiles
+            FROM pair p
+            JOIN compound cp ON cp.id = p.compound1_id
+            JOIN constant_smiles cs ON cs.id = p.constant_id
+            UNION
+            SELECT cp.public_id AS public_id, cs.smiles AS smiles
+            FROM pair p
+            JOIN compound cp ON cp.id = p.compound2_id
+            JOIN constant_smiles cs ON cs.id = p.constant_id
+        ) t
+        WHERE t.smiles IS NOT NULL
     """,
     # Compound -> Property : HAS_PROPERTY (the measurements themselves)
     #
