@@ -571,6 +571,117 @@ A normal run never trips this, because the export filters the rows that would:
 roots and unused parents are dropped from the environment hierarchy before the
 loader sees them.
 
+Choosing documents to build from
+================================
+
+The schema now carries document provenance, the environment hierarchy, measured
+values, scaffolds, per-pair deltas and censoring counts. What limits the graph
+is the number of matched pairs that carry a measured value — on a
+single-document build of ``CHEMBL3301361``, 22,495 usable deltas across fifteen
+assays, of which one property holds 13,421 and the clearance endpoints between
+138 and 693. ``tools/rank_candidate_documents.py`` ranks the documents of a
+ChEMBL dump as candidates for adding to that build, and tests whether two
+documents' assays may be pooled.
+
+Aggregation is impossible through the ChEMBL REST API, and
+``tools/build_test_fixture.py`` materialises one document at a time, so the
+ranking needs the full SQLite dump (``tools/fetch_chembl_dump.sh``). The
+*shape* of every query is exercised against ``tests/data/chembl_fixture.db``,
+which holds one real document, and against synthetic databases in
+``tests/test_document_ranking.py``.
+
+.. code-block:: console
+
+    python tools/rank_candidate_documents.py \
+        --chembl-db /data/chembl/chembl_37.db rank -o ranking.csv
+
+    python tools/rank_candidate_documents.py \
+        --chembl-db /data/chembl/chembl_37.db \
+        --output comparability.csv compare \
+        --document CHEMBL3301361 --document CHEMBL1234567
+
+    python tools/rank_candidate_documents.py \
+        --chembl-db /data/chembl/chembl_37.db \
+        --output pair_yield.csv pairs --document CHEMBL1234567
+
+Three stages, separate because their costs differ by orders of magnitude.
+``rank`` is one grouped pass over ``docs``, ``assays`` and ``activities``.
+``compare`` reads the measurements of a named document set and pairs up the
+assays that measure the same quantity. ``pairs`` fragments and indexes a
+document's compounds with mmpdb, and so costs minutes to hours per document.
+
+The identifier column on ``docs`` is read from the database rather than
+assumed. The published ChEMBL 37 schema documentation names it ``chembl_id``;
+the fixture built from the REST API names it ``document_chembl_id``, after the
+REST API's own field. ``source`` and ``assays.src_id`` exist only in the dump,
+so the depositor columns are reported as empty against the fixture rather than
+failing the query.
+
+What the ranking reports
+------------------------
+
+====================== =====================================================
+Column                 Criterion
+====================== =====================================================
+``compounds_per_assay`` Matched-pair analysis needs many compounds on *one*
+                       protocol. 5,000 compounds across 15 assays beats
+                       5,000 across 400.
+``doc_type``           A deposited ``DATASET`` carries one depositor's
+                       calibration; assays extracted from a publication
+                       carry that paper's.
+``property_types``     A coherent panel of endpoints rather than a single
+                       measurement.
+``censored``,          Bounded measurements, counted by the same definition
+``censored_pct``       the build uses — see `Censored measurements`_, and
+                       note that ``~`` and ``!=`` are excluded, being
+                       inexact without being bounds.
+``shared_compounds``   Compounds in common with the documents already
+                       loaded. Needed to join two datasets at all, and the
+                       only thing that makes pooling testable.
+====================== =====================================================
+
+The sixth criterion, **structural relatedness**, cannot be answered in SQL: a
+document of 5,000 unrelated screening hits yields almost no matched pairs, and
+a congeneric series of 500 yields a great many. The ``pairs`` stage measures it
+instead of inferring it, fragmenting and indexing without properties so the
+figure is the document's structural yield and does not depend on which assays
+survived censoring. For ``CHEMBL3301361`` that is 265,152 pairs from 5,794
+compounds, 4,211 of which fragmented — 45.8 pairs per compound, the number a
+candidate has to be judged against.
+
+Why another document adds no supervision to an existing property
+----------------------------------------------------------------
+
+An assay belongs to exactly one document, and
+:mod:`mmp_kg.connectors.chembl_sql` builds each property column from
+``assay_id``, ``standard_type``, ``standard_units`` and ``assay_organism``
+together. A second document measuring intrinsic clearance in human liver
+microsomes therefore produces a **second property column**, not more rows in
+the existing one, even for compounds both documents measured.
+
+That is the direct consequence of keeping calibrations separable, which is why
+the column key is what it is — but it means a build of ten documents holds ten
+columns of roughly the size of the one it started with, rather than one column
+ten times larger. Three ways to respond, and the choice is not this tool's to
+make:
+
+(a) **Pool on** ``(standard_type, standard_units, assay_organism)``, dropping
+    ``assay_id`` from the column key and keeping document provenance on each
+    measurement. Maximum volume; mixes calibrations.
+(b) **Keep per-assay columns** and treat each as a separate task. Nothing is
+    mixed and every column stays honestly calibrated, but each task stays
+    small.
+(c) **Pool only where comparability is demonstrated.** The ``compare`` stage
+    produces the evidence: for each pair of assays sharing ``standard_type``,
+    units and organism, the compounds measured in **both**, their correlation,
+    the mean of the per-compound difference and its spread. Pool where
+    agreement holds, keep separate where it does not, and record which.
+
+``compare`` emits a row for an assay pair with no shared compounds as well, and
+those rows decide whether (c) is available at all. Where two assays share no
+compounds there is nothing to test, and (c) can only keep them apart for want
+of evidence, which is (b) by another name.
+
 Configuration
 =============
 

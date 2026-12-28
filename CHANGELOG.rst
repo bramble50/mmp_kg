@@ -5,6 +5,41 @@ Changelog
 Unreleased
 ==========
 
+Ranking candidate documents, and testing whether their assays may be pooled
+--------------------------------------------------------------------------
+
+- **New tool** ``tools/rank_candidate_documents.py``, which ranks the documents
+  of a ChEMBL SQLite dump as candidates for expanding a build. Analysis only:
+  it writes CSV and changes nothing about the graph or the pipeline. Three
+  stages, separate because their costs differ by orders of magnitude.
+  ``rank`` is one grouped pass over ``docs``/``assays``/``activities``, giving
+  compounds per assay, ``doc_type``, distinct property types, the censoring
+  rate and the compound overlap with the documents already loaded. ``compare``
+  pairs up assays that measure the same quantity and reports whether they
+  agree. ``pairs`` fragments and indexes a document's compounds with mmpdb and
+  counts the matched pairs that actually form.
+- **The censoring rate is counted by the repository's own definition**, not a
+  second one: the tool imports ``BELOW`` and ``ABOVE`` from
+  ``mmp_kg.utils.censoring``, so ``<<`` and ``>>`` count and ``~`` and ``!=``
+  do not. A ranking that drew its own line would report a rate the build does
+  not recognise.
+- **The** ``docs`` **identifier column is read from the database rather than
+  assumed.** The published ChEMBL 37 schema documentation names it
+  ``chembl_id``; ``tools/build_test_fixture.py`` names it
+  ``document_chembl_id``, after the REST API field it is built from. ``source``
+  and ``assays.src_id`` exist only in the full dump, so the depositor columns
+  report empty against the fixture instead of failing the query.
+- **An assay pair with no shared compounds still gets a row** in the
+  comparability table, carrying ``n_shared = 0`` and no statistics. Those rows
+  are what says whether pooling-on-evidence is possible at all; dropping them
+  would make a thin overlap look like no candidate pairs, which is a different
+  and far more encouraging statement.
+- Bounded measurements are left out of the comparison. A ``<3`` and a ``3`` are
+  not two measurements that can be compared, and letting the limit stand in for
+  a value is the imputation this repository refuses to perform.
+- Replicates are averaged per ``(assay, compound)`` before any statistic, so a
+  compound measured twice in one assay does not weigh twice.
+
 Censored pairs reach the graph
 ------------------------------
 
