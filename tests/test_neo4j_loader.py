@@ -2793,6 +2793,9 @@ def _censored_frame(rule_key, censored_pairs=4, **extra):
         "count": 0, "censored_pairs": censored_pairs,
         "censored_pairs_decrease": 1, "censored_pairs_increase": 1,
         "censored_pairs_no_direction": censored_pairs - 2,
+        # Every statistic as an explicit null: a censored row supersedes the
+        # statistics it lands on rather than leaving them beside count = 0.
+        **dict.fromkeys(censored_edges.SUPERSEDED_STATISTICS),
     }
     row.update(extra)
     # Tied to the real frame's columns, so that a statistics column added to it
@@ -2828,30 +2831,97 @@ def test_a_censored_rule_relationship_is_told_apart_by_its_count(driver, tiny_fr
     assert censored["censored"] == 4 and censored["decrease"] == 1
 
 
-def test_a_censored_row_cannot_erase_a_statistic_it_merges_onto(driver, tiny_frames):
+def _censored_only(key):
+    """Just the censored frame, for a load of its own."""
+    return {mmpdb_utils.CENSORED_SPEC[0]["query"]: _censored_frame(
+        key, start_id=TEST_FRAGMENTS[0], end_id=TEST_FRAGMENTS[0])}
+
+
+def _rule_row(session, key, document_key=None):
+    where = " AND r.document_key = $d" if document_key is not None else ""
+    return session.run(
+        f"MATCH ()-[r:MMP_RULE_ENVIRONMENT {{rule_key: $k}}]->() WHERE true{where} "
+        "RETURN r.count AS count, r.avg AS avg, r.median AS median, "
+        "r.p_value AS p_value, r.censored_pairs AS censored, count(r) AS n",
+        k=key, d=document_key,
+    ).single()
+
+
+def test_a_censored_row_supersedes_the_statistic_it_merges_onto(driver, tiny_frames):
     """The cross-build case: the same key measured once, censored later.
 
     Within one export the censored frame holds no key the statistics frame
-    holds, so this cannot arise; across builds it can, and a frame carrying a
-    blank ``avg`` would delete the stored one, because a missing cell is
-    written as ``null``. The frame carries no statistics column at all, so
-    there is nothing to delete.
+    holds -- :func:`censored_edges.attach` asks the database, not the frames --
+    so this arises only across builds, when the source data changed. The
+    incoming build is authoritative for its document set, so its ``count = 0``
+    must not be published beside the previous build's ``avg``: that row is
+    absent from the documented ``r.count > 0`` queries while still looking
+    measured to anything reading ``avg``. The statistics go with the count.
     """
     drv, settings = driver
     key = f"{PREFIX}rule-a"
     neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
+    with drv.session(database=settings.neo4j_database) as s:
+        before = _rule_row(s, key)
+    assert before["count"] == 2 and before["avg"] == 0.5
+
     neo4j_loader.load_frames(
-        {mmpdb_utils.CENSORED_SPEC[0]["query"]: _censored_frame(
-            key, start_id=TEST_FRAGMENTS[0], end_id=TEST_FRAGMENTS[0])},
-        settings, driver=drv, spec=mmpdb_utils.CENSORED_SPEC,
-    )
+        _censored_only(key), settings, driver=drv, spec=mmpdb_utils.CENSORED_SPEC)
 
     with drv.session(database=settings.neo4j_database) as s:
-        row = s.run(
-            "MATCH ()-[r:MMP_RULE_ENVIRONMENT {rule_key: $k}]->() "
-            "RETURN r.avg AS avg, r.median AS median, r.censored_pairs AS censored, "
-            "count(r) AS n", k=key,
-        ).single()
+        row = _rule_row(s, key)
     assert row["n"] == 1, "one relationship, merged, not a parallel second"
-    assert row["avg"] == 0.5 and row["median"] == 0.5
+    # The whole combination, not avg alone: count and statistics agree.
+    assert row["count"] == 0
+    assert row["avg"] is None and row["median"] is None and row["p_value"] is None
     assert row["censored"] == 4
+
+
+def test_the_measured_statistic_wins_when_it_lands_second(driver, tiny_frames):
+    """The other load order: a later measured build restores the statistics."""
+    drv, settings = driver
+    key = f"{PREFIX}rule-a"
+    # The endpoints first: a relationship frame MATCHes both before merging, so
+    # a censored load with no Fragment nodes in the graph would write nothing.
+    nodes = tuple(
+        item for item in mmpdb_utils.NODE_EDGE_SPEC
+        if item["query"] == "get_fragment_nodes"
+    )
+    neo4j_loader.load_frames(tiny_frames, settings, driver=drv, spec=nodes)
+    neo4j_loader.load_frames(
+        _censored_only(key), settings, driver=drv, spec=mmpdb_utils.CENSORED_SPEC)
+    neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = _rule_row(s, key)
+    assert row["n"] == 1
+    assert row["count"] == 2 and row["avg"] == 0.5 and row["median"] == 0.5
+    # The censored counts stay: they are this build's, and the statistics
+    # frame does not carry them, so nothing overwrites them.
+    assert row["censored"] == 4
+
+
+def test_a_different_document_key_is_a_different_relationship(driver, tiny_frames):
+    """A censored build must not supersede another document set's statistics."""
+    drv, settings = driver
+    key = f"{PREFIX}rule-a"
+    measured = {
+        name: frame.copy() for name, frame in tiny_frames.items()
+    }
+    documents = provenance.BuildDocuments(ids=(f"{PREFIX}doc-measured",))
+    provenance.attach(measured, documents)
+    neo4j_loader.load_frames(measured, settings, driver=drv)
+
+    censored = _censored_only(key)
+    other = provenance.BuildDocuments(ids=(f"{PREFIX}doc-censored",))
+    provenance.attach(censored, other)
+    assert other.key != documents.key
+    neo4j_loader.load_frames(
+        censored, settings, driver=drv, spec=mmpdb_utils.CENSORED_SPEC)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        kept = _rule_row(s, key, documents.key)
+        added = _rule_row(s, key, other.key)
+    # Untouched: a different document set is a different relationship.
+    assert kept["count"] == 2 and kept["avg"] == 0.5
+    assert added["count"] == 0 and added["avg"] is None

@@ -1723,7 +1723,12 @@ candidate pair for a property has no statistics row, so before this it had no
 relationship for that property and the graph could not be asked about it. It
 now gets one, keyed the same way, carrying ``count = 0`` and **no statistics
 property whatsoever** -- no ``avg``, no ``p_value``, no quartiles, because none
-was computed. Hence the one rule a query against this graph must follow:
+was computed. Those are written as explicit nulls, which removes any a previous
+build stored under the same key: a transformation that this build finds wholly
+censored must not keep an older build's ``avg`` beside ``count = 0``, since
+such a row is absent from the query below while still looking measured to
+anything reading ``avg``. Hence the one rule a query against this graph must
+follow:
 
 .. code-block:: cypher
 
@@ -1781,7 +1786,11 @@ is an inequality the reported bounds entail -- 7.0 to ``<3.0`` fell, by more
 than 4.0 and by an unknown amount -- not a substituted value. The inequality is
 read strictly: ``<`` and ``>`` exclude their limit, ``<=`` and ``>=`` do not, so
 an exact 3.0 against a partner reported as ``<=3.0`` proves nothing at all
-while ``<3.0`` proves a fall. (ChEMBL document 3301361 carries only ``<`` and
+while ``<3.0`` proves a fall. Where a compound has several censored results the
+bound is on the **mean** of them, because that is what the build indexes:
+``<3.0`` and ``<15.0`` permit true values of 2 and 14, whose mean is 8, so
+against an exact 5.0 they prove nothing, though the tighter of the two limits
+would appear to. (ChEMBL document 3301361 carries only ``<`` and
 ``>``, so the distinction changes no figure here; the policy accepts the
 others.) No number is
 invented for a censored measurement anywhere in the pipeline, and a direction

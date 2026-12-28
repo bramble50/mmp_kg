@@ -34,6 +34,10 @@ relationship has no ``avg``, ``std``, ``p_value`` or quartiles, because none was
 computed. ``r.avg IS NULL`` is the truthful reading, and a query that means "a
 transformation we measured" should say ``r.count > 0``.
 
+Those statistics are written as explicit nulls rather than left out, so that
+``count`` and the statistics always agree on a relationship -- see
+:data:`SUPERSEDED_STATISTICS`.
+
 Why a frame of its own, writing the same type
 =============================================
 
@@ -163,10 +167,28 @@ DIRECTION_COLUMNS = (DECREASE, INCREASE, NO_DIRECTION)
 
 #: Columns of the frame, in order. Deliberately holds no statistics column --
 #: see this module's docstring on why they are absent rather than null.
+#: The statistics ``get_fragment_fragment_edges`` writes, other than ``count``.
+#: A censored relationship carries every one of them as an explicit **null**,
+#: which the loader writes as ``SET r.<p> = null`` and which therefore removes
+#: whatever an earlier build stored under that key. That deletion is the point.
+#: Within one build the two frames never share a key -- :func:`attach` takes
+#: the answer from the database -- so the only relationship a censored row can
+#: land on is one an earlier build wrote, whose statistics describe pairs that
+#: this build finds censored. Leaving them would publish ``count = 0`` beside a
+#: live ``avg``: absent from the ``r.count > 0`` queries this module documents,
+#: yet still measured to anything reading ``avg``. Clearing them keeps the pair
+#: consistent, and ``r.avg IS NULL`` true wherever ``count`` is nought.
+SUPERSEDED_STATISTICS = (
+    "avg", "std", "kurtosis", "skewness", "min", "q1", "median", "q3", "max",
+    "paired_t", "p_value",
+)
+
+
 EDGE_COLUMNS = (
     "start_id", "end_id", "rule_key", "property_name",
     "environment_smarts", "environment_pseudosmiles", "radius", "num_pairs",
     "count", CENSORED_PAIRS, DECREASE, INCREASE, NO_DIRECTION,
+    *SUPERSEDED_STATISTICS,
 )
 
 
@@ -182,6 +204,8 @@ COUNTED_COLUMNS = ("count", CENSORED_PAIRS, *DIRECTION_COLUMNS)
 def empty_edge_frame() -> pd.DataFrame:
     """An empty censored-edge frame, with the columns a populated one carries."""
     frame = pd.DataFrame({name: [] for name in EDGE_COLUMNS})
+    for name in SUPERSEDED_STATISTICS:
+        frame[name] = frame[name].astype("object")
     for name in COUNTED_COLUMNS:
         frame[name] = frame[name].astype("int64")
     return property_scaling.annotate_property_scale(frame, "property_name")
@@ -225,9 +249,9 @@ def _bounds(
         return {}, {}
     below = rows.loc[rows[censoring.DIRECTION] == "below"]
     above = rows.loc[rows[censoring.DIRECTION] == "above"]
-    # The tightest bound: the smallest "<" limit and the largest ">" one.
-    upper = _tightest(below, "min")
-    lower = _tightest(above, "max")
+    # A bound on the *mean* of the compound's measurements; see _mean_bound.
+    upper = _mean_bound(below)
+    lower = _mean_bound(above)
     both = set(upper) & set(lower)
     for compound in both:
         del upper[compound]
@@ -235,22 +259,34 @@ def _bounds(
     return upper, lower
 
 
-def _tightest(rows: pd.DataFrame, how: str) -> dict[str, Bound]:
-    """The tightest bound each compound carries, and whether it is strict.
+def _mean_bound(rows: pd.DataFrame) -> dict[str, Bound]:
+    """A bound on the **mean** of each compound's measurements for a property.
 
-    Strictness has to be kept because the policy accepts ``<=`` and ``>=`` as
-    well as ``<`` and ``>`` (:data:`mmp_kg.utils.censoring.BELOW` and
-    ``ABOVE``): ``<=3`` against an exact 3.0 permits equality, so it proves no
-    decrease, while ``<3`` does. Where two rows name the same limit and one is
-    strict, the strict one is the tighter and wins.
+    The quantity being bounded is the one the build would have indexed, and the
+    build indexes the *mean* of a compound's replicates
+    (``write_properties_file``, ``aggfunc="mean"``). So the bound is the mean
+    of the limits, not the tightest of them: if every measurement satisfies
+    ``v_i < L_i`` then ``mean(v) < mean(L)``, and nothing stronger follows.
+
+    Taking the smallest limit instead would treat separate observations as
+    constraints on one identical value. Measurements of ``<3`` and ``<15``
+    permit true values of 2 and 14, whose mean is 8 -- so against an exact 5.0
+    the smallest limit claims a decrease that the data does not support, while
+    the mean of the limits, 9.0, correctly proves nothing.
+
+    Strictness is kept because the policy accepts ``<=`` and ``>=`` as well as
+    ``<`` and ``>`` (:data:`mmp_kg.utils.censoring.BELOW` and ``ABOVE``):
+    ``<=3`` against an exact 3.0 permits equality, so it proves no decrease,
+    while ``<3`` does. One strict row makes the sum strictly less than the sum
+    of limits, so the bound on the mean is strict if **any** row is.
     """
     if rows.empty:
         return {}
-    limits = getattr(rows.groupby(censoring.COMPOUND)[censoring.VALUE], how)()
-    strict = rows[censoring.RELATION].isin(STRICT)
-    at_limit = rows[censoring.VALUE] == rows[censoring.COMPOUND].map(limits)
+    grouped = rows.groupby(censoring.COMPOUND)
+    limits = grouped[censoring.VALUE].mean()
     any_strict = (
-        rows.assign(_s=strict & at_limit).groupby(censoring.COMPOUND)["_s"].any()
+        rows.assign(_s=rows[censoring.RELATION].isin(STRICT))
+        .groupby(censoring.COMPOUND)["_s"].any()
     )
     return {
         str(compound): Bound(float(limit), bool(any_strict[compound]))
@@ -519,6 +555,8 @@ def censored_edges(counts: pd.DataFrame) -> pd.DataFrame:
     if out.empty:
         return empty_edge_frame()
     out["count"] = NO_USABLE_PAIRS
+    for name in SUPERSEDED_STATISTICS:
+        out[name] = None
     for name in COUNTED_COLUMNS:
         out[name] = out[name].astype("int64")
     out = out[list(EDGE_COLUMNS)].reset_index(drop=True)

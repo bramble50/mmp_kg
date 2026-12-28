@@ -61,6 +61,23 @@ Censored pairs reach the graph
   a bare number rather than a ``Bound`` is read as non-strict, which proves
   less rather than more. ChEMBL document 3301361 carries only ``<`` and ``>``,
   so no figure in this release depends on it.
+- **Several censored results bound the mean of themselves, not the tightest of
+  them.** The quantity being bounded is the one the build would have indexed,
+  and the build indexes the mean of a compound's replicates, so
+  ``mean(v) < mean(L)`` is all that follows: ``<3.0`` and ``<15.0`` permit true
+  values of 2 and 14, whose mean is 8, and against an exact 5.0 they prove
+  nothing -- while the smallest limit would claim a fall, treating two separate
+  observations as constraints on one identical value. One strict row makes the
+  bound on the mean strict.
+- **A censored relationship supersedes the statistics it lands on**, writing
+  every one of them as an explicit null rather than leaving it. Within a build
+  the two frames share no key, so the only relationship a ``count = 0`` row can
+  merge onto is one an earlier build wrote, whose statistics describe pairs
+  this build finds censored; the incoming build is authoritative for its
+  document set. Leaving them would publish ``count = 0`` beside a live ``avg``:
+  absent from the ``r.count > 0`` queries this release documents, yet still
+  measured to anything reading ``avg``. A different document set remains a
+  different relationship and is untouched.
 - **A compound's replicate measurements are averaged**, as
   ``write_properties_file`` averages them with ``aggfunc="mean"`` before
   indexing. Reading the last row instead would judge a direction against a
