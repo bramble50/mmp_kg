@@ -2890,15 +2890,76 @@ def test_the_measured_statistic_wins_when_it_lands_second(driver, tiny_frames):
     neo4j_loader.load_frames(tiny_frames, settings, driver=drv, spec=nodes)
     neo4j_loader.load_frames(
         _censored_only(key), settings, driver=drv, spec=mmpdb_utils.CENSORED_SPEC)
-    neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
+
+    # The statistics frame as an export with no censoring record emits it: the
+    # four columns present and null. A frame without the columns at all is not
+    # something the pipeline writes, and the loader, which knows nothing of
+    # these columns, would leave the earlier values in place.
+    replacement = dict(tiny_frames)
+    replacement["get_fragment_fragment_edges"] = censored_edges.clear_counts(
+        tiny_frames["get_fragment_fragment_edges"].copy())
+    neo4j_loader.load_frames(replacement, settings, driver=drv)
 
     with drv.session(database=settings.neo4j_database) as s:
         row = _rule_row(s, key)
     assert row["n"] == 1
     assert row["count"] == 2 and row["avg"] == 0.5 and row["median"] == 0.5
-    # The censored counts stay: they are this build's, and the statistics
-    # frame does not carry them, so nothing overwrites them.
-    assert row["censored"] == 4
+    # And the earlier build's censored counts do NOT stay. ``tiny_frames`` is a
+    # statistics frame with no censoring columns, standing for an export that
+    # carried no record; it cannot substantiate the 4 the censored load wrote,
+    # whose pairs this count and avg may already include. A test asserting the
+    # 4 survived was the first version of this, and asserted the wrong thing.
+    assert row["censored"] is None
+
+
+def test_a_counted_build_writes_its_own_counts_including_nought(driver, tiny_frames):
+    """A measured export *with* a record publishes its figures, nought and all.
+
+    The counterpart to the test above: null means "this build counted
+    nothing", and nought means "this build counted, and nothing was blocked".
+    A replacement build that counted must say so rather than inherit.
+    """
+    drv, settings = driver
+    key = f"{PREFIX}rule-a"
+    nodes = tuple(
+        item for item in mmpdb_utils.NODE_EDGE_SPEC
+        if item["query"] == "get_fragment_nodes"
+    )
+    neo4j_loader.load_frames(tiny_frames, settings, driver=drv, spec=nodes)
+    neo4j_loader.load_frames(
+        _censored_only(key), settings, driver=drv, spec=mmpdb_utils.CENSORED_SPEC)
+
+    counted = dict(tiny_frames)
+    counted["get_fragment_fragment_edges"] = tiny_frames[
+        "get_fragment_fragment_edges"].copy()
+    censored_edges.annotate_measured(
+        counted["get_fragment_fragment_edges"], censored_edges._empty_counts())
+    neo4j_loader.load_frames(counted, settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = _rule_row(s, key)
+    assert row["count"] == 2 and row["avg"] == 0.5
+    # Nought, written by this build -- not the 4 the censored load left.
+    assert row["censored"] == 0
+
+
+def test_an_export_with_no_record_clears_the_counts_it_cannot_substantiate(
+    delta_mmpdb, tmp_path
+):
+    """``censored=None`` writes the columns as nulls, not as noughts."""
+    database = delta_mmpdb(
+        ["A", "B"], [(1, 1, 2, 1)], ["1_CL_mL.min-1.g-1_Homo_sapiens"],
+        [(1, 1, 7.0), (2, 1, 4.0)], statistics=[(1, 1, 1, -3.0)],
+    )
+    frames = mmpdb_utils.export_graph_elements(
+        database, Settings(temp_dir=tmp_path), censored=None,
+    )
+    measured = frames["get_fragment_fragment_edges"]
+    assert not measured.empty
+    for column in (censored_edges.CENSORED_PAIRS,
+                   *censored_edges.DIRECTION_COLUMNS):
+        assert column in measured.columns
+        assert measured[column].isna().all(), column
 
 
 def test_a_different_document_key_is_a_different_relationship(driver, tiny_frames):

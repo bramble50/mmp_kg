@@ -80,6 +80,13 @@ Censored pairs reach the graph
   ``property_scaling.is_order_faithful``, and the measurement record carries
   the transform each property was resolved to. ``censored_pairs`` itself is the
   same on every scale -- a missing value is missing whatever the units.
+- **An export with no censoring record clears the columns rather than writing
+  nought.** It counted nothing, so it asserts nothing: nought would claim that
+  nothing was blocked, and leaving the columns out would let an earlier build's
+  counts stay attached to statistics this build recomputed, whose ``count`` and
+  ``avg`` may already include the pairs those counts describe. So the columns
+  have three readings -- a positive number and nought both mean counted, null
+  means not counted by the build that wrote these statistics.
 - **A censored relationship supersedes the statistics it lands on**, writing
   every one of them as an explicit null rather than leaving it. Within a build
   the two frames share no key, so the only relationship a ``count = 0`` row can

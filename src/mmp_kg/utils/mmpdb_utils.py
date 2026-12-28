@@ -1422,6 +1422,11 @@ def export_graph_elements(
         # earlier export's censored relationships sitting beside these CSVs
         # would be read as this export's.
         frames[censored_edges.CENSORED_EDGE_QUERY] = censored_edges.empty_edge_frame()
+        # And its statistics carry the censoring columns as nulls, for the same
+        # reason: this export counted nothing, so it asserts nothing, and an
+        # earlier build's counts must not stay attached to statistics this one
+        # recomputed.
+        censored_edges.clear_counts(frames.get("get_fragment_fragment_edges"))
 
     if documents is not None:
         provenance.attach(frames, documents)
