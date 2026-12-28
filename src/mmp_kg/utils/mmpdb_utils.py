@@ -493,6 +493,7 @@ def attach_censored_edges(
     pairs = mmpdb.make_query(PAIR_COMPOUND_QUERY)
     pairs = pairs.astype({"compound1": "string", "compound2": "string"})
     contexts = mmpdb.make_query(censored_edges.CONTEXT_QUERY)
+    statistic_keys = mmpdb.make_query(censored_edges.STATISTIC_KEY_QUERY)
 
     measured_by_property: dict[str, set[str]] = {}
     if not values.empty:
@@ -502,7 +503,7 @@ def attach_censored_edges(
     return censored_edges.attach(
         frames, record, pairs, contexts,
         [str(name) for name in properties.get("name", [])],
-        measured_by_property,
+        measured_by_property, statistic_keys,
     )
 
 

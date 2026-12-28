@@ -103,6 +103,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 import pandas as pd
 
@@ -119,10 +120,36 @@ CENSORED_EDGE_QUERY = "get_censored_rule_environment_edges"
 #: The mmpdb queries this module reads.
 CONTEXT_QUERY = "get_rule_environment_contexts"
 
+#: The query naming the (rule environment, property) pairs that have a
+#: statistic. Those keep their censored counts on the statistics relationship
+#: and must not be given a second, ``count = 0`` one.
+STATISTIC_KEY_QUERY = "get_rule_environment_statistic_keys"
+
 #: ``count`` on a censored relationship. Written, rather than left out, so a
 #: query can select on it: a relationship with no statistics is one with no
 #: usable pair, and that is a number rather than an absence.
 NO_USABLE_PAIRS = 0
+
+#: The relations that exclude their limit. ``<=`` and ``>=`` do not, so a pair
+#: that only touches such a bound has moved by an unknown amount **or not at
+#: all**, and no direction is proved. Kept as the complement of what
+#: :data:`mmp_kg.utils.censoring.BELOW` and ``ABOVE`` accept rather than as a
+#: list of its own, so a relation added to the policy is non-strict here until
+#: it is declared strict.
+STRICT = frozenset({"<", "<<", ">", ">>"})
+
+
+@dataclass(frozen=True)
+class Bound:
+    """A limit a compound's value is known to lie beyond, and how.
+
+    ``strict`` says whether the limit itself is excluded -- true for ``<`` and
+    ``>``, false for ``<=`` and ``>=``. Two values that merely touch are equal
+    unless at least one bound excludes the point they meet at.
+    """
+
+    limit: float
+    strict: bool
 
 #: The relationship properties this module adds. ``censored_pairs`` is the
 #: total; the three directions partition it.
@@ -199,13 +226,36 @@ def _bounds(
     below = rows.loc[rows[censoring.DIRECTION] == "below"]
     above = rows.loc[rows[censoring.DIRECTION] == "above"]
     # The tightest bound: the smallest "<" limit and the largest ">" one.
-    upper = below.groupby(censoring.COMPOUND)[censoring.VALUE].min().to_dict()
-    lower = above.groupby(censoring.COMPOUND)[censoring.VALUE].max().to_dict()
+    upper = _tightest(below, "min")
+    lower = _tightest(above, "max")
     both = set(upper) & set(lower)
     for compound in both:
         del upper[compound]
         del lower[compound]
     return upper, lower
+
+
+def _tightest(rows: pd.DataFrame, how: str) -> dict[str, Bound]:
+    """The tightest bound each compound carries, and whether it is strict.
+
+    Strictness has to be kept because the policy accepts ``<=`` and ``>=`` as
+    well as ``<`` and ``>`` (:data:`mmp_kg.utils.censoring.BELOW` and
+    ``ABOVE``): ``<=3`` against an exact 3.0 permits equality, so it proves no
+    decrease, while ``<3`` does. Where two rows name the same limit and one is
+    strict, the strict one is the tighter and wins.
+    """
+    if rows.empty:
+        return {}
+    limits = getattr(rows.groupby(censoring.COMPOUND)[censoring.VALUE], how)()
+    strict = rows[censoring.RELATION].isin(STRICT)
+    at_limit = rows[censoring.VALUE] == rows[censoring.COMPOUND].map(limits)
+    any_strict = (
+        rows.assign(_s=strict & at_limit).groupby(censoring.COMPOUND)["_s"].any()
+    )
+    return {
+        str(compound): Bound(float(limit), bool(any_strict[compound]))
+        for compound, limit in limits.items()
+    }
 
 
 def _exact_by_compound(
@@ -218,7 +268,14 @@ def _exact_by_compound(
     rows = exact.loc[exact[censoring.BASE_PROPERTY] == str(base_property)]
     if rows.empty:
         return {}
-    return rows.set_index(censoring.COMPOUND)[censoring.VALUE].to_dict()
+    # The **mean** of a compound's replicates, because that is the value mmpdb
+    # was given: ``write_properties_file`` pivots with ``aggfunc="mean"``
+    # (:func:`mmp_kg.utils.mmpdb_utils.write_properties_file`). Taking the last
+    # row instead would compare a bound against a value the build never
+    # indexed, and would change the direction counts when the input rows
+    # arrived in a different order.
+    means = rows.groupby(censoring.COMPOUND)[censoring.VALUE].mean()
+    return {str(compound): float(value) for compound, value in means.items()}
 
 
 def pair_directions(
@@ -239,24 +296,62 @@ def pair_directions(
     neither exists the bound is missing, and a comparison against a missing
     bound is false -- so an unbounded side proves nothing, without a case of
     its own.
+
+    ``upper`` and ``lower`` hold :class:`Bound`, or a bare number for a bound
+    taken as non-strict. **Two bounds that merely touch prove nothing unless
+    one of them excludes the point they meet at**: ``<=3`` against an exact 3.0
+    permits the two values to be equal, so no decrease follows, while ``<3``
+    rules equality out. An exact value is not a bound and excludes nothing, so
+    two equal exact values are no change -- which is why a pair needs a strict
+    bound on one side, not merely a censored member, before equality counts as
+    movement.
     """
-    def ceiling(column: str) -> pd.Series:
+    def side(column: str, bounds: Mapping[str, object]) -> tuple[pd.Series, pd.Series]:
+        """The column's limit on this side, and whether that limit is strict."""
         values = pairs[column].map(exact)
-        return values.where(values.notna(), pairs[column].map(upper))
+        fallback = pairs[column].map(
+            {key: _limit(bound) for key, bound in bounds.items()}
+        )
+        strict = pairs[column].map(
+            {key: _is_strict(bound) for key, bound in bounds.items()}
+        )
+        # An exact value wins over a bound, and is never strict.
+        return (
+            values.where(values.notna(), fallback),
+            strict.where(values.isna(), False).fillna(False).astype(bool),
+        )
 
-    def floor(column: str) -> pd.Series:
-        values = pairs[column].map(exact)
-        return values.where(values.notna(), pairs[column].map(lower))
+    to_ceiling, to_ceiling_strict = side("compound2", upper)
+    from_floor, from_floor_strict = side("compound1", lower)
+    to_floor, to_floor_strict = side("compound2", lower)
+    from_ceiling, from_ceiling_strict = side("compound1", upper)
 
-    # Proved down when the most the 'to' side can be is no more than the least
-    # the 'from' side can be, and up in the mirror image. At least one side of
-    # a blocked pair is a strict bound, so equality still proves the direction.
-    down = ceiling("compound2") <= floor("compound1")
-    up = floor("compound2") >= ceiling("compound1")
+    # Proved down when the most the 'to' side can be is *less* than the least
+    # the 'from' side can be -- or no more than it, with one of the two bounds
+    # excluding the point they meet at. Up is the mirror image.
+    down = (to_ceiling < from_floor) | (
+        (to_ceiling == from_floor) & (to_ceiling_strict | from_floor_strict)
+    )
+    up = (to_floor > from_ceiling) | (
+        (to_floor == from_ceiling) & (to_floor_strict | from_ceiling_strict)
+    )
     out = pd.Series(NO_DIRECTION, index=pairs.index, dtype="object")
     out[up.fillna(False)] = INCREASE
     out[down.fillna(False)] = DECREASE
     return out
+
+
+def _limit(bound: object) -> float:
+    """The number a bound names, whether it is a :class:`Bound` or a float."""
+    return float(bound.limit if isinstance(bound, Bound) else bound)
+
+
+def _is_strict(bound: object) -> bool:
+    """Whether a bound excludes its own limit; a bare number is taken as not.
+
+    Non-strict is the cautious reading: it proves less, never more.
+    """
+    return bool(bound.strict) if isinstance(bound, Bound) else False
 
 
 def blocked_pairs(
@@ -387,18 +482,40 @@ def annotate_measured(
     return measured
 
 
-def censored_edges(counts: pd.DataFrame, existing_keys: frozenset[str]) -> pd.DataFrame:
+def _has_statistic(counts: pd.DataFrame, statistic_keys: pd.DataFrame) -> pd.Series:
+    """Which counted rows belong to a (rule environment, property) with a statistic."""
+    if counts.empty:
+        return pd.Series([], dtype="bool")
+    if statistic_keys is None or statistic_keys.empty:
+        return pd.Series(False, index=counts.index)
+    keyed = set(
+        zip(
+            statistic_keys["rule_environment_id"].astype("int64"),
+            statistic_keys["property_name"].astype(str),
+            strict=True,
+        )
+    )
+    pairs = zip(
+        counts["rule_environment_id"].astype("int64"),
+        counts["property_name"].astype(str),
+        strict=True,
+    )
+    return pd.Series([pair in keyed for pair in pairs], index=counts.index)
+
+
+def censored_edges(counts: pd.DataFrame) -> pd.DataFrame:
     """One relationship per (rule environment, property) with no statistics.
 
-    ``existing_keys`` holds the ``rule_key`` of every relationship the measured
-    export is writing; those rule environments carry their censored counts on
-    the statistics relationship instead, added by :func:`annotate_measured`.
-    What is left is the transformations the graph would otherwise not mention
-    for this property at all.
+    ``counts`` has already had the rows with a statistic removed, by
+    :func:`attach`, from the database's own answer rather than from the
+    export's frames. Those rule environments carry their censored counts on the
+    statistics relationship instead, added by :func:`annotate_measured`; what
+    is left is the transformations the graph would otherwise not mention for
+    this property at all.
     """
     if counts.empty:
         return empty_edge_frame()
-    out = counts.loc[~counts["rule_key"].astype(str).isin(existing_keys)].copy()
+    out = counts.copy()
     if out.empty:
         return empty_edge_frame()
     out["count"] = NO_USABLE_PAIRS
@@ -415,22 +532,22 @@ def attach(
     contexts: pd.DataFrame,
     property_names: Sequence[str],
     measured_by_property: Mapping[str, frozenset[str] | set[str]],
+    statistic_keys: pd.DataFrame,
 ) -> dict[str, pd.DataFrame]:
     """Add the censored relationships to an export, in place, and return it.
 
-    The rule keys already being written are taken from the export's own
-    measured frame where the spec produced one, so a transformation that has a
-    statistic for the property is never given a second relationship.
+    ``statistic_keys`` names every (rule environment, property) mmpdb computed
+    a statistic for, read from the database. It is **not** taken from the
+    export's own statistics frame: a caller may select a spec that omits that
+    frame, and then every measured transformation would look unmeasured and be
+    written a ``count = 0`` relationship, whose load would overwrite its real
+    ``count`` with nought. The database answers the question whatever the spec
+    asked for.
     """
     counts = counts_by_rule_key(
         record, pairs, contexts, property_names, measured_by_property
     )
     measured_frame = frames.get("get_fragment_fragment_edges")
-    existing = frozenset(
-        measured_frame["rule_key"].astype(str)
-        if measured_frame is not None and not measured_frame.empty
-        else ()
-    )
     if measured_frame is not None and not measured_frame.empty:
         annotate_measured(measured_frame, counts)
         carried = int(measured_frame[CENSORED_PAIRS].sum())
@@ -442,7 +559,10 @@ def attach(
             int((measured_frame[CENSORED_PAIRS] > 0).sum()),
             len(measured_frame), carried,
         )
-    frame = censored_edges(counts, existing)
+    # Filtered only now: ``annotate_measured`` above wants exactly the rows
+    # removed here, since those are the transformations whose censored pairs
+    # belong beside a statistic rather than on a relationship of their own.
+    frame = censored_edges(counts.loc[~_has_statistic(counts, statistic_keys)])
     frames[CENSORED_EDGE_QUERY] = frame
     if frame.empty:
         _logger.info(

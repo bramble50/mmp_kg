@@ -689,6 +689,18 @@ QUERIES: dict[str, str] = {
         JOIN rule_smiles rs_to ON rs_to.id = r.to_smiles_id
         JOIN environment_fingerprint ef ON ef.id = re.environment_fingerprint_id
     """,
+    # Which (rule environment, property) pairs mmpdb computed a statistic for,
+    # read from the database rather than inferred from whichever export frames
+    # a run selected: a caller may export a spec without the statistics frame,
+    # and a censored relationship must never be written for a transformation
+    # that has a statistic, whose ``count`` it would overwrite with nought.
+    # See :mod:`mmp_kg.utils.censored_edges`.
+    "get_rule_environment_statistic_keys": """
+        SELECT res.rule_environment_id AS rule_environment_id,
+               pn.name                 AS property_name
+        FROM rule_environment_statistics res
+        JOIN property_name pn ON pn.id = res.property_name_id
+    """,
     "get_dataset": """
         SELECT d.id, d.mmpdb_version, d.title, d.num_compounds, d.num_rules,
                d.num_pairs, d.num_rule_environments, d.num_rule_environment_stats
