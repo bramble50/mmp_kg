@@ -456,15 +456,28 @@ def write_censoring_report(
     record: censoring.CensoredMeasurements,
     properties: dict[str, dict],
     settings: Settings | None = None,
+    protected: tuple[Path, ...] = (),
 ) -> Path:
     """Record what censoring cost, beside the property scaling report.
 
     Written whatever the figures are, zeros included. A report that appears
     only when something was lost cannot be told apart from a build that was
     never asked, and "no measurement was censored" is itself worth stating.
+
+    ``protected`` names files this write must not land on, for the reason the
+    CSV writer passes the mmpdb database through: by the time the report is
+    written that database exists, so filesystem identity catches a report path
+    that names it under another spelling, which the up-front
+    :func:`validate_paths` cannot do while neither file exists yet -- and a
+    direct :func:`export_graph_elements` call never runs that check at all.
+    Without it, exporting a database that happens to sit at
+    ``<temp_dir>/property_censoring.json`` replaced the database with the
+    report.
     """
     settings = settings or get_settings()
-    out = guard_output_path(settings.ensure_temp_dir() / CENSORING_FILENAME, settings)
+    out = guard_output_path(
+        settings.ensure_temp_dir() / CENSORING_FILENAME, settings, extra=protected
+    )
     payload = censoring.report_payload(record, properties)
     atomic_write(
         out,
@@ -475,10 +488,44 @@ def write_censoring_report(
     return out
 
 
+def discard_censoring_report(
+    settings: Settings | None = None, protected: tuple[Path, ...] = ()
+) -> Path | None:
+    """Remove a censoring report this export is not in a position to replace.
+
+    An absent report means "this export counted nothing", which is the
+    contract :func:`export_graph_elements` documents. A report left behind by
+    an earlier export breaks it: a reader of the working directory sees a
+    valid-looking file of unrelated counts beside this export's CSVs, with
+    nothing in it to say which dataset it describes. This is the case
+    :func:`mmp_kg.utils.provenance.empty_document_frames` exists for, answered
+    the same way -- the stale file does not get to stand for this export.
+
+    Returns the path removed, or ``None`` where there was nothing to remove.
+    """
+    settings = settings or get_settings()
+    # Guarded before the unlink, not only before a write: a report path that
+    # resolves to the database being exported would otherwise be deleted.
+    out = guard_output_path(
+        settings.ensure_temp_dir() / CENSORING_FILENAME, settings, extra=protected
+    )
+    if not out.exists():
+        return None
+    out.unlink()
+    _logger.warning(
+        "Removed the censoring report at %s: this export carries no censoring "
+        "record, and the report it found describes an earlier one. An absent "
+        "report means nothing was counted; a stale one would be read as this "
+        "export's figures.", out,
+    )
+    return out
+
+
 def report_censoring(
     mmpdb,
     record: censoring.CensoredMeasurements,
     settings: Settings | None = None,
+    protected: tuple[Path, ...] = (),
 ) -> tuple[dict[str, dict], Path]:
     """Count the censoring loss, log it per property and write the report."""
     settings = settings or get_settings()
@@ -501,7 +548,7 @@ def report_censoring(
             "Censored measurements: none of the %d measurements in this build "
             "was censored", totals["measurements_seen"],
         )
-    out = write_censoring_report(record, properties, settings)
+    out = write_censoring_report(record, properties, settings, protected)
     _logger.info("  wrote %s", out)
     return properties, out
 
@@ -1263,9 +1310,11 @@ def export_graph_elements(
 
     ``censored`` carries the measurements the exact-value policy excluded
     before indexing. Given, the censoring report is written beside the scaling
-    report and the loss is logged per property; left out, nothing is written,
-    because a report of no censoring and a report made without the record are
-    not the same statement. See :mod:`mmp_kg.utils.censoring`.
+    report and the loss is logged per property; left out, no report is written
+    and any report already in the working directory is removed, because a
+    report of no censoring and a report made without the record are not the
+    same statement, and an earlier export's figures must not pass for this
+    one's. See :mod:`mmp_kg.utils.censoring`.
     """
     settings = settings or get_settings()
     mmpdb = get_dbase("mmpdb", db_path=mmpdb_file)
@@ -1302,9 +1351,12 @@ def export_graph_elements(
 
     # After the checks that can refuse the export and before the CSVs: a run
     # that is going to be refused should not leave a censoring report behind
-    # describing a graph it never wrote.
+    # describing a graph it never wrote. The database is passed as a protected
+    # input for the reason the CSV writer passes it.
     if censored is not None:
-        report_censoring(mmpdb, censored, settings)
+        report_censoring(mmpdb, censored, settings, protected=(mmpdb_file,))
+    else:
+        discard_censoring_report(settings, protected=(mmpdb_file,))
 
     if documents is not None:
         provenance.attach(frames, documents)

@@ -300,6 +300,87 @@ def test_no_report_is_written_without_the_record(censored_pairs_mmpdb, tmp_path)
     assert not (settings.ensure_temp_dir() / mmpdb_utils.CENSORING_FILENAME).exists()
 
 
+def test_an_earlier_report_is_not_left_to_stand_for_this_export(
+    censored_pairs_mmpdb, tmp_path
+):
+    """An export with no record removes the report it finds.
+
+    Reachable through ``--skip-mmpdb --force-reuse`` after a provenance
+    mismatch, which exports without a censoring record: the previous build's
+    figures would otherwise sit beside this export's CSVs, describing a dataset
+    the reader has no way to identify. The same case
+    ``provenance.empty_document_frames`` exists for.
+    """
+    settings = Settings(temp_dir=tmp_path / "work")
+    report = settings.ensure_temp_dir() / mmpdb_utils.CENSORING_FILENAME
+    mmpdb_utils.export_graph_elements(
+        censored_pairs_mmpdb, settings, spec=(),
+        censored=_record_for(["C", "E"], measured=["A", "B"]),
+    )
+    assert json.loads(report.read_text())["totals"]["censored"] == 2
+
+    mmpdb_utils.export_graph_elements(censored_pairs_mmpdb, settings, spec=())
+    assert not report.exists()
+
+
+def test_the_report_does_not_overwrite_the_database_it_describes(
+    censored_pairs_mmpdb, tmp_path
+):
+    """A database sitting at the report's own path is an input, not a target.
+
+    ``build_graph`` catches the collision up front, but a direct export never
+    runs that check, and the writer guarded only the ChEMBL database.
+    """
+    work = tmp_path / "work"
+    work.mkdir()
+    database = work / mmpdb_utils.CENSORING_FILENAME
+    database.write_bytes(censored_pairs_mmpdb.read_bytes())
+    settings = Settings(temp_dir=work)
+
+    with pytest.raises(ValueError, match="an input file"):
+        mmpdb_utils.export_graph_elements(
+            database, settings, spec=(),
+            censored=_record_for(["C", "E"], measured=["A", "B"]),
+        )
+    assert database.read_bytes() == censored_pairs_mmpdb.read_bytes()
+
+    # And the discard path is guarded too, or the database would be unlinked.
+    with pytest.raises(ValueError, match="an input file"):
+        mmpdb_utils.export_graph_elements(database, settings, spec=())
+    assert database.exists()
+
+
+def test_the_policy_recorded_is_the_policy_applied(tmp_path):
+    """Leaving ``settings`` out must not label strict counts "default".
+
+    The split resolves the process-wide settings for itself, so it filtered
+    strictly while the record read ``require_exact_relation`` off the ``None``
+    it was handed and reported the loose policy.
+    """
+    from mmp_kg.settings import set_settings
+
+    strict = Settings(temp_dir=tmp_path, require_exact_relation=True)
+    set_settings(strict)
+    try:
+        record = censoring.CensoredMeasurements.from_assay_data(_measurements())
+    finally:
+        set_settings(Settings(temp_dir=tmp_path))
+
+    # Strict mode keeps only '=', and this frame holds none.
+    assert len(record.frame) == len(_measurements())
+    assert record.strict is True
+    assert censoring.report_payload(record, {})["policy"] == "strict"
+
+
+def test_an_empty_frame_still_records_the_policy(tmp_path):
+    settings = Settings(temp_dir=tmp_path, require_exact_relation=True)
+    record = censoring.CensoredMeasurements.from_assay_data(
+        pd.DataFrame(), settings
+    )
+    assert record.frame.empty
+    assert censoring.report_payload(record, {})["policy"] == "strict"
+
+
 def test_the_report_path_is_validated_before_anything_is_written(tmp_path):
     """It is an output like any other, so it cannot be an input or a twin."""
     settings = Settings(temp_dir=tmp_path, chembl_sqlite_db=tmp_path / "chembl.db")

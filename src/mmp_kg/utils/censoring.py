@@ -71,7 +71,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
-from mmp_kg.settings import Settings
+from mmp_kg.settings import Settings, get_settings
 from mmp_kg.utils import property_scaling
 
 _logger = logging.getLogger(__name__)
@@ -195,13 +195,22 @@ class CensoredMeasurements:
         # module scope would be a cycle.
         from mmp_kg.utils import mmpdb_utils
 
+        # Resolved once, here, and then passed to the split. Reading
+        # ``require_exact_relation`` off the argument instead recorded
+        # ``strict=False`` whenever a caller left ``settings`` out while the
+        # process-wide settings had it set -- the split resolving them for
+        # itself and filtering strictly all the same. The report then labelled
+        # strict counts "default", which is the one thing it must not get
+        # wrong, the two policies censoring different rows.
+        settings = settings or get_settings()
         if assay_data is None or assay_data.empty:
-            return cls.empty()
+            return cls(frame=empty_frame(), strict=settings.require_exact_relation)
         kept, censored = mmpdb_utils.split_censored_measurements(
             assay_data, settings
         )
-        strict = bool(getattr(settings, "require_exact_relation", False))
-        return cls.from_split(kept, censored, strict=strict)
+        return cls.from_split(
+            kept, censored, strict=settings.require_exact_relation
+        )
 
     @property
     def base_properties(self) -> tuple[str, ...]:

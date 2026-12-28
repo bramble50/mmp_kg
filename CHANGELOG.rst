@@ -57,7 +57,16 @@ Censored measurements are counted and reported
   mean a Tobit or survival model over the per-pair deltas ``PROPERTY_DELTA``
   carries, which is separate, planned work and is not started here.
 - ``property_censoring.json`` is validated as an output before the run starts,
-  like every other path the pipeline writes.
+  like every other path the pipeline writes, and the database being exported is
+  passed to the writer as a protected input as well -- by then it exists, so
+  filesystem identity catches a report path naming it under another spelling,
+  which the up-front check cannot while neither file exists, and which a direct
+  ``export_graph_elements`` call does not run at all.
+- An export carrying no censoring record **removes** a report it finds rather
+  than leaving it. An absent report means "this export counted nothing"; an
+  earlier export's figures sitting beside these CSVs, with nothing in them to
+  say which dataset they describe, would be read as these. This is the case
+  ``provenance.empty_document_frames`` exists for, answered the same way.
 
 Scaffolds: the part of a matched pair that does not change
 ----------------------------------------------------------
