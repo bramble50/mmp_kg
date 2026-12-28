@@ -464,3 +464,43 @@ def test_statistics_on_the_z_scale_are_the_raw_statistics_in_standard_deviations
             assert value * spread == pytest.approx(raw[raw_key], rel=1e-6)
             compared += 1
     assert compared, "no rule statistic could be compared across scales"
+
+
+def test_faithfulness_at_the_lower_clipping_endpoint_is_one_sided():
+    """0.1% collapses what is below it and nothing above it.
+
+    ``0.1 / 100`` is exactly ``0.001``, so this endpoint is reachable from a
+    percentage; the upper one is not, which the next test pins down.
+    """
+    lower = pd.Series([0.1])
+    assert bool(property_scaling.is_order_faithful(
+        lower, "logit", property_scaling.ABOVE).iloc[0])
+    assert not bool(property_scaling.is_order_faithful(
+        lower, "logit", property_scaling.BELOW).iloc[0])
+
+
+def test_no_percentage_lands_on_the_upper_clipping_endpoint():
+    """So the ``BELOW`` branch's equality is correct but never exercised here.
+
+    ``99.9 / 100`` is ``0.9990000000000001``, above ``1 - 1e-3`` rather than on
+    it, so 99.9% is clipped and faithful in neither direction. A test asserting
+    the mirror of the lower endpoint would be asserting the arithmetic away.
+    """
+    assert 99.9 / 100.0 > 1.0 - 1e-3
+    for direction in (property_scaling.ABOVE, property_scaling.BELOW):
+        assert not bool(property_scaling.is_order_faithful(
+            pd.Series([99.9]), "logit", direction).iloc[0])
+
+
+def test_beyond_a_clipping_endpoint_neither_direction_is_faithful():
+    """Past the endpoint the values collapse whichever way the bound points."""
+    for value in (0.05, 99.95, 99.9, 105.0, -1.0):
+        for direction in (property_scaling.ABOVE, property_scaling.BELOW):
+            assert not bool(property_scaling.is_order_faithful(
+                pd.Series([value]), "logit", direction).iloc[0]), (value, direction)
+
+
+def test_a_direction_is_required_rather_than_defaulted():
+    """Defaulting it would silently answer the conservative question."""
+    with pytest.raises(ValueError, match="direction must be"):
+        property_scaling.is_order_faithful(pd.Series([50.0]), "logit", "either")

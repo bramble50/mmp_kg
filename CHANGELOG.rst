@@ -80,6 +80,17 @@ Censored pairs reach the graph
   ``property_scaling.is_order_faithful``, and the measurement record carries
   the transform each property was resolved to. ``censored_pairs`` itself is the
   same on every scale -- a missing value is missing whatever the units.
+- **A bound's strictness survives the clipping endpoint it points away from.**
+  ``is_order_faithful`` excluded both of the logit's clipping endpoints
+  whatever direction the bound pointed, but the collapse there is one-sided:
+  every valid percentage above 0.1% has a strictly larger logit, so a
+  ``>0.1%`` result proves an increase on the indexed scale, and only the values
+  *below* 0.1% come out together. The symmetric test discarded that evidence.
+  It now takes a required ``direction``. Only the lower endpoint is reachable
+  from a percentage -- ``0.1 / 100`` is exactly ``0.001`` while ``99.9 / 100``
+  is a hair above ``1 - 1e-3`` -- so the upper endpoint's equality is the
+  correct condition but is not exercised by percentage data, and 99.9% is
+  clipped like anything past it.
 - **The record resolves a property's transform on the rows the build indexes.**
   It resolved on the whole of ``assay_data``, censored rows included, while
   ``write_properties_file`` resolves on the rows it keeps. ``choose_transform``

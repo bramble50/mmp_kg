@@ -366,16 +366,25 @@ def pair_directions(
     injective: ``log10`` sends a non-positive value to NaN and ``logit`` clips
     the fraction, so two distinct raw percentages below 0.1% are one number on
     the ``log`` and ``z`` scales. Where the transform collapses the two sides
-    the raw difference is not a difference there, and nothing is claimed; see
+    the raw difference is not a difference there, and nothing is claimed. That
+    collapse is one-sided at the logit's clipping endpoints -- a ``>0.1%``
+    result still proves an increase, since only the values below 0.1% come out
+    together -- so each bound is asked about its own direction; see
     :func:`mmp_kg.utils.property_scaling.is_order_faithful`.
     """
-    def side(column: str, bounds: Mapping[str, object]) -> tuple[pd.Series, pd.Series]:
+    def side(
+        column: str, bounds: Mapping[str, object], direction: str
+    ) -> tuple[pd.Series, pd.Series]:
         """The column's limit on this side, on ``transform``'s scale.
 
         Returns the transformed limit, and whether a strict raw bound is still
         strict there -- which it is only where the transform is faithful at
-        that value, since a strict inequality across a flat stretch of the
-        transform becomes an equality on the scale.
+        that value *in the direction the bound points*, since a strict
+        inequality across a flat stretch of the transform becomes an equality
+        on the scale. ``direction`` is :data:`property_scaling.ABOVE` for a
+        floor and :data:`property_scaling.BELOW` for a ceiling: at the logit's
+        clipping endpoints only one of the two collapses, so asking about both
+        would discard evidence the scale does carry.
         """
         values = pairs[column].map(exact)
         fallback = pairs[column].map(
@@ -387,17 +396,18 @@ def pair_directions(
         # An exact value wins over a bound, and is never strict.
         raw = values.where(values.notna(), fallback)
         scaled = property_scaling.apply_transform(raw, transform)
-        faithful = property_scaling.is_order_faithful(raw, transform)
+        faithful = property_scaling.is_order_faithful(raw, transform, direction)
         return (
             scaled,
             (strict.where(values.isna(), False).fillna(False).astype(bool)
              & faithful.fillna(False)),
         )
 
-    to_ceiling, to_ceiling_strict = side("compound2", upper)
-    from_floor, from_floor_strict = side("compound1", lower)
-    to_floor, to_floor_strict = side("compound2", lower)
-    from_ceiling, from_ceiling_strict = side("compound1", upper)
+    above, below = property_scaling.ABOVE, property_scaling.BELOW
+    to_ceiling, to_ceiling_strict = side("compound2", upper, below)
+    from_floor, from_floor_strict = side("compound1", lower, above)
+    to_floor, to_floor_strict = side("compound2", lower, above)
+    from_ceiling, from_ceiling_strict = side("compound1", upper, below)
 
     # Proved down when the most the 'to' side can be is *less* than the least
     # the 'from' side can be -- or no more than it, with one of the two bounds
