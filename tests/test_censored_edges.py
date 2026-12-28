@@ -169,6 +169,65 @@ def test_replicate_exact_values_are_averaged_as_the_build_averages_them(tmp_path
     assert direction.iloc[0] == censored_edges.NO_DIRECTION
 
 
+def test_two_censored_replicates_bound_their_mean_not_the_tightest_limit(tmp_path):
+    """``<3`` and ``<15`` permit 2 and 14, whose mean of 8 is no decrease.
+
+    The build indexes the mean of a compound's replicates, so the bound has to
+    be a bound on that mean: ``mean(v) < mean(L)``, and nothing stronger
+    follows. Taking the smallest limit would treat two separate observations as
+    constraints on one identical value, and would claim a fall from an exact
+    5.0 that the data does not support.
+    """
+    record = _record([
+        ("A", FLOOR, 5.0, None),
+        ("B", FLOOR, 3.0, "<"),
+        ("B", FLOOR, 15.0, "<"),
+    ], tmp_path)
+    upper, _ = censored_edges._bounds(record, FLOOR_PROPERTY)
+    assert upper["B"] == censored_edges.Bound(9.0, strict=True)
+    pairs = pd.DataFrame({"compound1": ["A"], "compound2": ["B"]})
+    assert censored_edges.pair_directions(
+        pairs, {"A": 5.0}, upper, {}
+    ).iloc[0] == censored_edges.NO_DIRECTION
+    # Below the bound on the mean it still proves a fall.
+    assert censored_edges.pair_directions(
+        pd.DataFrame({"compound1": ["A2"], "compound2": ["B"]}),
+        {"A2": 20.0}, upper, {},
+    ).iloc[0] == censored_edges.DECREASE
+
+
+def test_the_mirror_case_bounds_the_mean_of_lower_limits(tmp_path):
+    """``>150`` and ``>10`` bound the mean at 80, not at 150."""
+    record = _record([
+        ("A", FLOOR, 100.0, None),
+        ("B", FLOOR, 150.0, ">"),
+        ("B", FLOOR, 10.0, ">"),
+    ], tmp_path)
+    _, lower = censored_edges._bounds(record, FLOOR_PROPERTY)
+    assert lower["B"] == censored_edges.Bound(80.0, strict=True)
+    pairs = pd.DataFrame({"compound1": ["A"], "compound2": ["B"]})
+    assert censored_edges.pair_directions(
+        pairs, {"A": 100.0}, {}, lower
+    ).iloc[0] == censored_edges.NO_DIRECTION
+    assert censored_edges.pair_directions(
+        pd.DataFrame({"compound1": ["A2"], "compound2": ["B"]}),
+        {"A2": 50.0}, {}, lower,
+    ).iloc[0] == censored_edges.INCREASE
+
+
+def test_one_strict_replicate_makes_the_bound_on_the_mean_strict(tmp_path):
+    """``v1 < L1`` and ``v2 <= L2`` give ``mean(v) < mean(L)``."""
+    record = _record([
+        ("B", FLOOR, 3.0, "<"),
+        ("B", FLOOR, 15.0, "<="),
+        ("C", FLOOR, 3.0, "<="),
+        ("C", FLOOR, 15.0, "<="),
+    ], tmp_path)
+    upper, _ = censored_edges._bounds(record, FLOOR_PROPERTY)
+    assert upper["B"] == censored_edges.Bound(9.0, strict=True)
+    assert upper["C"] == censored_edges.Bound(9.0, strict=False)
+
+
 def test_a_spec_without_the_statistics_frame_writes_no_count_zero_row(
     delta_mmpdb, tmp_path
 ):
@@ -274,27 +333,40 @@ def test_a_transformation_with_no_usable_pair_becomes_a_relationship(
     assert row["radius"] == 1
 
 
-def test_a_censored_relationship_carries_no_statistics_column(
+def test_a_censored_relationship_carries_every_statistic_as_an_explicit_null(
     delta_mmpdb, tmp_path
 ):
-    """A blank statistic is a deletion, so the columns are absent, not null.
+    """``count = 0`` and a live ``avg`` must never appear on one relationship.
 
-    ``edge_query`` emits ``SET r.<p> = row.<p>`` for every column of the frame
-    and a missing cell becomes ``null``, which removes whatever the
-    relationship held. A censored row riding along with a blank ``avg`` would
-    erase a real statistic the next time a build merged onto its ``rule_key``.
+    A missing cell is written as ``SET r.<p> = null``, which removes whatever
+    the relationship held -- and here that removal is wanted. Within one build
+    the two frames share no key (:func:`attach` asks the database, not the
+    frames), so the only relationship a censored row can land on is one an
+    earlier build wrote, whose statistics describe pairs this build finds
+    censored. Leaving them would publish a row absent from the documented
+    ``r.count > 0`` queries yet still measured to anything reading ``avg``.
     """
     record = _record([("A", FLOOR, 7.0, None), ("C", FLOOR, 3.0, "<")], tmp_path)
     database = delta_mmpdb(
         ["A", "C"], [(1, 1, 2, 1)], [FLOOR_PROPERTY], [(1, 1, 7.0)],
     )
     censored = _attach(database, record)[censored_edges.CENSORED_EDGE_QUERY]
-    for statistic in ("avg", "std", "p_value", "median", "min", "max",
-                      "q1", "q3", "kurtosis", "skewness", "paired_t"):
-        assert statistic not in censored.columns, statistic
-    # Nothing this module computes is null either. ``num_pairs`` is excluded:
-    # it is carried through from ``rule_environment`` exactly as the measured
-    # frame carries it, nulls included, so the two cannot disagree -- and this
+    for statistic in censored_edges.SUPERSEDED_STATISTICS:
+        assert statistic in censored.columns, statistic
+        assert censored[statistic].isna().all(), statistic
+    # Every statistic the measured frame writes is accounted for: either
+    # superseded as a null, or `count`, which is set to nought.
+    from mmp_kg.connectors.mmpdb_sql import QUERIES
+
+    selected = {
+        line.split(" AS ")[-1].strip().rstrip(",")
+        for line in QUERIES["get_fragment_fragment_edges"].splitlines()
+        if " AS " in line and "res." in line
+    }
+    assert selected == {*censored_edges.SUPERSEDED_STATISTICS, "count"}
+    # Nothing this module computes is null. ``num_pairs`` is excluded: it is
+    # carried through from ``rule_environment`` exactly as the measured frame
+    # carries it, nulls included, so the two cannot disagree -- and this
     # fixture leaves it unset.
     computed = [
         "start_id", "end_id", "rule_key", "property_name", "count",
