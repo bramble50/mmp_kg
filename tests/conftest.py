@@ -214,13 +214,28 @@ CREATE TABLE compound_property (
 #: mmpdb's aggregate statistics, read by the delta-versus-statistic agreement
 #: check. Layered on a database :data:`_PAIR_SCHEMA` built, which holds the
 #: ``rule_environment`` table this references.
+#: The whole statistics table, as mmpdb declares it (mmpdblib/schema.sql), not
+#: only the two columns the agreement check reads: ``get_fragment_fragment_edges``
+#: selects every one of them, so a fixture holding a subset cannot be exported.
+#: The extra columns are nullable and every insert names its columns, so a test
+#: still writes only ``count`` and ``avg`` unless it wants more.
 _STATISTICS_SCHEMA = """
 CREATE TABLE rule_environment_statistics (
     id INTEGER PRIMARY KEY,
     rule_environment_id INTEGER NOT NULL REFERENCES rule_environment (id),
     property_name_id INTEGER NOT NULL REFERENCES property_name (id),
     count INTEGER NOT NULL,
-    avg FLOAT
+    avg FLOAT,
+    std FLOAT,
+    kurtosis FLOAT,
+    skewness FLOAT,
+    min FLOAT,
+    q1 FLOAT,
+    median FLOAT,
+    q3 FLOAT,
+    max FLOAT,
+    paired_t FLOAT,
+    p_value FLOAT
 );
 """
 

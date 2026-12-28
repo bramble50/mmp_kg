@@ -1,0 +1,463 @@
+"""The pairs censoring cost, as relationships rather than as an absence.
+
+:mod:`mmp_kg.utils.censoring` counts what the detection limits cost and writes
+it beside the build. The count answers a question about a *property*; it cannot
+answer one about a transformation, and a transformation is what an analyst --
+or a model -- asks about.
+
+The absence this module fills
+=============================
+
+``mmpdb index`` computes a ``rule_environment_statistics`` row only where at
+least one pair of the rule environment has a value for the property on both
+sides, and ``get_fragment_fragment_edges`` exports one relationship per
+statistics row. So a transformation whose every candidate pair was blocked by
+censoring has **no relationship for that property at all**, and a query cannot
+tell it apart from a transformation nobody ever had data for. On the
+CHEMBL3301361 build, for human liver microsome clearance, that is 9,802 of the
+10,237 rule environments censoring touched.
+
+So the loss is surfaced twice, in the two places it falls.
+
+**On the statistics that exist.** Every ``MMP_RULE_ENVIRONMENT`` relationship
+gains ``censored_pairs`` and its three direction counts, nought included, so a
+reader can put what was measured beside what was lost on one relationship: the
+worked example reads ``count = 3, censored_pairs = 11``. ``avg`` and
+``p_value`` are untouched -- they are what mmpdb computed over the pairs it
+had, and this change does not correct them.
+
+**Where no statistic exists at all.** The relationship written here is the same
+relationship, for the same transformation, in the same environment, at the same
+radius, on the same property and scale, keyed on the same ``rule_key``. It
+differs in carrying ``count = 0`` and in holding **no statistics**: a censored
+relationship has no ``avg``, ``std``, ``p_value`` or quartiles, because none was
+computed. ``r.avg IS NULL`` is the truthful reading, and a query that means "a
+transformation we measured" should say ``r.count > 0``.
+
+Why a frame of its own, writing the same type
+=============================================
+
+The statistics columns are *absent* rather than null because in this codebase a
+null cell is a deletion: ``edge_query`` emits ``SET r.<p> = row.<p>`` for every
+column of the frame, so a blank ``avg`` riding along in the measured frame
+would erase a real statistic the next time a build merged onto the same
+``rule_key``. Frames are keyed by query name and
+:data:`mmp_kg.utils.neo4j_loader.TYPE_MERGE_KEYS` by relationship type, so two
+frames write one type, merge on one key, and neither carries the other's
+columns.
+
+What is counted, and in what unit
+=================================
+
+Only pairs **censoring alone** blocked: every member of the pair without a
+value for the property had one, and it was a detection-limit threshold. A pair
+whose partner was never measured for the property at all would be unusable
+whatever the instrument reported, and is not counted here; see
+:mod:`mmp_kg.utils.censoring` for both readings and why the report gives each.
+
+Counted in ``pair`` **rows**, which is the unit ``count`` uses: verified on
+this dataset, where ``rule_environment_statistics.count`` equals the number of
+``pair`` rows having a value on both sides for all 674,873 statistics, and the
+number of *distinct* unordered pairs in all but 819 of them. A reader comparing
+``censored_pairs`` with ``count`` is therefore comparing like with like. The
+per-property report counts distinct unordered pairs as well, and says which is
+which.
+
+Direction, which is evidence and not an imputation
+==================================================
+
+A bound and an exact value together can prove which way a pair moved, without
+saying how far. If the ``from`` compound reads 7.0 and the ``to`` compound reads
+``<3.0``, the property fell -- by more than 4.0, by an unknown amount. That is
+a fact, not an estimate, and it is the fact a Tobit or survival model would
+later need.
+
+So the total is split three ways, and the parts sum to it:
+
+``censored_pairs_decrease``
+    The pair can be proved to have gone **down** in the transformation's own
+    direction, the one ``avg`` is signed in.
+
+``censored_pairs_increase``
+    Proved to have gone **up**.
+
+``censored_pairs_no_direction``
+    Neither can be proved. Both members against the same bound is the common
+    case -- two results of ``<3.0`` may differ either way by almost anything.
+
+A direction is proved from the bounds alone: the pair went down when the
+highest value the ``to`` compound can hold is no greater than the lowest the
+``from`` compound can hold, and up in the mirror case. A missing bound proves
+nothing, which falls out of the comparison rather than being special-cased. The
+comparison is made on the **raw** ChEMBL values, and holds on every scale: the
+transforms ``mmp_kg.utils.property_scaling`` applies -- log10, logit, and
+standardisation by a positive spread -- are monotonically increasing, so each
+preserves the sign of a difference even though none preserves its size.
+
+Nothing here imputes a value. No censored measurement is replaced by its limit,
+by half its limit or by anything else; the limits are read only to decide
+whether an inequality can be proved.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping, Sequence
+
+import pandas as pd
+
+from mmp_kg.utils import censoring, property_scaling
+
+_logger = logging.getLogger(__name__)
+
+#: The export query name this module's frame is attached under, and the spec
+#: entry that declares it. Not an mmpdb query: the frame is derived from the
+#: run's own assay data and the database together, as the document provenance
+#: is, so it is attached to the export rather than read out of it.
+CENSORED_EDGE_QUERY = "get_censored_rule_environment_edges"
+
+#: The mmpdb queries this module reads.
+CONTEXT_QUERY = "get_rule_environment_contexts"
+
+#: ``count`` on a censored relationship. Written, rather than left out, so a
+#: query can select on it: a relationship with no statistics is one with no
+#: usable pair, and that is a number rather than an absence.
+NO_USABLE_PAIRS = 0
+
+#: The relationship properties this module adds. ``censored_pairs`` is the
+#: total; the three directions partition it.
+CENSORED_PAIRS = "censored_pairs"
+DECREASE = "censored_pairs_decrease"
+INCREASE = "censored_pairs_increase"
+NO_DIRECTION = "censored_pairs_no_direction"
+
+#: The directions, in the order the frame's columns take.
+DIRECTION_COLUMNS = (DECREASE, INCREASE, NO_DIRECTION)
+
+#: Columns of the frame, in order. Deliberately holds no statistics column --
+#: see this module's docstring on why they are absent rather than null.
+EDGE_COLUMNS = (
+    "start_id", "end_id", "rule_key", "property_name",
+    "environment_smarts", "environment_pseudosmiles", "radius", "num_pairs",
+    "count", CENSORED_PAIRS, DECREASE, INCREASE, NO_DIRECTION,
+)
+
+
+#: The columns this module *computes*, which are therefore never null and are
+#: written as integers. ``radius`` and ``num_pairs`` are not among them: they
+#: are carried through from ``rule_environment`` exactly as
+#: ``get_fragment_fragment_edges`` carries them, so a transformation's two
+#: kinds of relationship cannot disagree about either, and a database that left
+#: ``num_pairs`` unset is reported as unset rather than as nought.
+COUNTED_COLUMNS = ("count", CENSORED_PAIRS, *DIRECTION_COLUMNS)
+
+
+def empty_edge_frame() -> pd.DataFrame:
+    """An empty censored-edge frame, with the columns a populated one carries."""
+    frame = pd.DataFrame({name: [] for name in EDGE_COLUMNS})
+    for name in COUNTED_COLUMNS:
+        frame[name] = frame[name].astype("int64")
+    return property_scaling.annotate_property_scale(frame, "property_name")
+
+
+def rule_key(
+    start_id: pd.Series, end_id: pd.Series, smarts: pd.Series,
+    radius: pd.Series, property_name: pd.Series | str,
+) -> pd.Series:
+    """The identity ``get_fragment_fragment_edges`` gives a rule statistic.
+
+    Spelled here as well as in SQL because a censored relationship must land on
+    the *same* relationship a later measured build would write, and the two are
+    only the same if the keys match character for character. See
+    ``mmp_kg.connectors.mmpdb_sql._RULE_KEY``.
+    """
+    return (
+        start_id.astype(str) + ">>" + end_id.astype(str) + "|"
+        + smarts.astype(str) + "|" + radius.astype(str) + "|"
+        + (property_name if isinstance(property_name, str)
+           else property_name.astype(str))
+    )
+
+
+def _bounds(
+    record: censoring.CensoredMeasurements, base_property: str
+) -> tuple[dict[str, float], dict[str, float]]:
+    """The tightest bound each censored compound has, in each direction.
+
+    Returns ``(upper, lower)`` -- the greatest value a compound can hold and
+    the least -- for the compounds whose only result for this property was a
+    bound. A compound bounded on *both* sides without an exact value appears in
+    neither: the two bounds cannot both be read as evidence, and claiming a
+    direction from them would be claiming more than was measured.
+    """
+    rows = record.frame
+    if rows.empty:
+        return {}, {}
+    rows = rows.loc[rows[censoring.BASE_PROPERTY] == str(base_property)]
+    if rows.empty:
+        return {}, {}
+    below = rows.loc[rows[censoring.DIRECTION] == "below"]
+    above = rows.loc[rows[censoring.DIRECTION] == "above"]
+    # The tightest bound: the smallest "<" limit and the largest ">" one.
+    upper = below.groupby(censoring.COMPOUND)[censoring.VALUE].min().to_dict()
+    lower = above.groupby(censoring.COMPOUND)[censoring.VALUE].max().to_dict()
+    both = set(upper) & set(lower)
+    for compound in both:
+        del upper[compound]
+        del lower[compound]
+    return upper, lower
+
+
+def _exact_by_compound(
+    record: censoring.CensoredMeasurements, base_property: str
+) -> dict[str, float]:
+    """The raw value each compound kept for this property, by compound id."""
+    exact = record.exact
+    if exact.empty:
+        return {}
+    rows = exact.loc[exact[censoring.BASE_PROPERTY] == str(base_property)]
+    if rows.empty:
+        return {}
+    return rows.set_index(censoring.COMPOUND)[censoring.VALUE].to_dict()
+
+
+def pair_directions(
+    pairs: pd.DataFrame,
+    exact: Mapping[str, float],
+    upper: Mapping[str, float],
+    lower: Mapping[str, float],
+) -> pd.Series:
+    """Which way each pair row can be proved to have moved, or ``no_direction``.
+
+    ``pairs`` carries ``compound1`` -- the transformation's *from* side -- and
+    ``compound2``, its *to* side; see
+    ``mmp_kg.connectors.mmpdb_sql.QUERIES["get_pair_compounds"]`` for why that
+    is the orientation ``avg`` is signed in.
+
+    A compound's ceiling is its exact value where it has one and its ``<``
+    limit otherwise; its floor is its exact value or its ``>`` limit. Where
+    neither exists the bound is missing, and a comparison against a missing
+    bound is false -- so an unbounded side proves nothing, without a case of
+    its own.
+    """
+    def ceiling(column: str) -> pd.Series:
+        values = pairs[column].map(exact)
+        return values.where(values.notna(), pairs[column].map(upper))
+
+    def floor(column: str) -> pd.Series:
+        values = pairs[column].map(exact)
+        return values.where(values.notna(), pairs[column].map(lower))
+
+    # Proved down when the most the 'to' side can be is no more than the least
+    # the 'from' side can be, and up in the mirror image. At least one side of
+    # a blocked pair is a strict bound, so equality still proves the direction.
+    down = ceiling("compound2") <= floor("compound1")
+    up = floor("compound2") >= ceiling("compound1")
+    out = pd.Series(NO_DIRECTION, index=pairs.index, dtype="object")
+    out[up.fillna(False)] = INCREASE
+    out[down.fillna(False)] = DECREASE
+    return out
+
+
+def blocked_pairs(
+    record: censoring.CensoredMeasurements,
+    pairs: pd.DataFrame,
+    property_name: str,
+    measured: frozenset[str],
+) -> pd.DataFrame:
+    """The ``pair`` rows censoring alone made unusable, with their direction.
+
+    ``measured`` names the compounds that reached mmpdb with a value for this
+    *written* property, which is what decides usability; the direction is read
+    from the raw values, which is what decides sign. The two differ by design:
+    a non-positive value is dropped from a log column but still orders.
+    """
+    base, _ = property_scaling.split_scale(property_name)
+    censored_only = record.censored_only(base)
+    if pairs.empty or not censored_only:
+        return pairs.iloc[0:0].assign(direction=pd.Series(dtype="object"))
+
+    first_has = pairs["compound1"].isin(measured)
+    second_has = pairs["compound2"].isin(measured)
+    first_censored = pairs["compound1"].isin(censored_only)
+    second_censored = pairs["compound2"].isin(censored_only)
+    usable = first_has & second_has
+    # Censoring alone: every member without a value had one, and it was a bound.
+    narrow = (
+        (~usable)
+        & (first_has | first_censored)
+        & (second_has | second_censored)
+    )
+    out = pairs.loc[narrow].copy()
+    if out.empty:
+        return out.assign(direction=pd.Series(dtype="object"))
+    out["direction"] = pair_directions(
+        out, _exact_by_compound(record, base), *_bounds(record, base)
+    )
+    return out
+
+
+def counts_by_rule_key(
+    record: censoring.CensoredMeasurements,
+    pairs: pd.DataFrame,
+    contexts: pd.DataFrame,
+    property_names: Sequence[str],
+    measured_by_property: Mapping[str, frozenset[str] | set[str]],
+) -> pd.DataFrame:
+    """Blocked ``pair`` rows per (rule environment, property), keyed and split.
+
+    Computed once for *every* rule environment the censoring touched, whether
+    or not it has statistics for the property, because the two cases want the
+    same numbers: a transformation that was measured carries them beside its
+    statistics, and one that was not becomes a relationship of its own. Keyed on
+    ``rule_key`` so either can be matched without mmpdb's row ids reaching the
+    graph.
+    """
+    if pairs.empty or contexts.empty:
+        return _empty_counts()
+
+    context = contexts.set_index("rule_environment_id")
+    collected: list[pd.DataFrame] = []
+    for name in property_names:
+        measured = frozenset(str(c) for c in measured_by_property.get(name, ()))
+        blocked = blocked_pairs(record, pairs, str(name), measured)
+        if blocked.empty:
+            continue
+        counts = (
+            blocked.pivot_table(
+                index="rule_environment_id", columns="direction",
+                values="compound1", aggfunc="size", fill_value=0,
+            )
+            .reindex(columns=list(DIRECTION_COLUMNS), fill_value=0)
+        )
+        counts[CENSORED_PAIRS] = counts[list(DIRECTION_COLUMNS)].sum(axis=1)
+        frame = counts.join(context, how="inner")
+        frame["property_name"] = str(name)
+        collected.append(frame.reset_index())
+
+    if not collected:
+        return _empty_counts()
+
+    out = pd.concat(collected, ignore_index=True)
+    out["rule_key"] = rule_key(
+        out["start_id"], out["end_id"], out["environment_smarts"],
+        out["radius"], out["property_name"],
+    )
+    for name in (CENSORED_PAIRS, *DIRECTION_COLUMNS):
+        out[name] = out[name].astype("int64")
+    return out
+
+
+def _empty_counts() -> pd.DataFrame:
+    """An empty count table, with the columns a populated one carries."""
+    frame = empty_edge_frame().drop(columns=["count"])
+    frame["rule_environment_id"] = pd.Series([], dtype="int64")
+    return frame
+
+
+def annotate_measured(
+    measured: pd.DataFrame, counts: pd.DataFrame
+) -> pd.DataFrame:
+    """Add the censored counts to the statistics frame, in place.
+
+    Every measured relationship gets the columns, **nought included**: a
+    transformation censoring cost nothing is a different statement from one
+    nobody counted, and leaving the column off some relationships would make
+    ``r.censored_pairs IS NULL`` mean both. This is the brief's first
+    requirement, and the reason a reader can now put ``count`` and
+    ``censored_pairs`` side by side on the same relationship -- the worked
+    example reads ``count = 3, censored_pairs = 11``.
+    """
+    if measured is None or measured.empty:
+        return measured
+    columns = (CENSORED_PAIRS, *DIRECTION_COLUMNS)
+    lookup = (
+        counts.set_index("rule_key")[list(columns)]
+        if not counts.empty
+        else pd.DataFrame(columns=list(columns))
+    )
+    keys = measured["rule_key"].astype(str)
+    for name in columns:
+        values = keys.map(lookup[name]) if not lookup.empty else None
+        measured[name] = (
+            pd.Series(0, index=measured.index, dtype="int64")
+            if values is None
+            else values.fillna(0).astype("int64")
+        )
+    return measured
+
+
+def censored_edges(counts: pd.DataFrame, existing_keys: frozenset[str]) -> pd.DataFrame:
+    """One relationship per (rule environment, property) with no statistics.
+
+    ``existing_keys`` holds the ``rule_key`` of every relationship the measured
+    export is writing; those rule environments carry their censored counts on
+    the statistics relationship instead, added by :func:`annotate_measured`.
+    What is left is the transformations the graph would otherwise not mention
+    for this property at all.
+    """
+    if counts.empty:
+        return empty_edge_frame()
+    out = counts.loc[~counts["rule_key"].astype(str).isin(existing_keys)].copy()
+    if out.empty:
+        return empty_edge_frame()
+    out["count"] = NO_USABLE_PAIRS
+    for name in COUNTED_COLUMNS:
+        out[name] = out[name].astype("int64")
+    out = out[list(EDGE_COLUMNS)].reset_index(drop=True)
+    return property_scaling.annotate_property_scale(out, "property_name")
+
+
+def attach(
+    frames: dict[str, pd.DataFrame],
+    record: censoring.CensoredMeasurements,
+    pairs: pd.DataFrame,
+    contexts: pd.DataFrame,
+    property_names: Sequence[str],
+    measured_by_property: Mapping[str, frozenset[str] | set[str]],
+) -> dict[str, pd.DataFrame]:
+    """Add the censored relationships to an export, in place, and return it.
+
+    The rule keys already being written are taken from the export's own
+    measured frame where the spec produced one, so a transformation that has a
+    statistic for the property is never given a second relationship.
+    """
+    counts = counts_by_rule_key(
+        record, pairs, contexts, property_names, measured_by_property
+    )
+    measured_frame = frames.get("get_fragment_fragment_edges")
+    existing = frozenset(
+        measured_frame["rule_key"].astype(str)
+        if measured_frame is not None and not measured_frame.empty
+        else ()
+    )
+    if measured_frame is not None and not measured_frame.empty:
+        annotate_measured(measured_frame, counts)
+        carried = int(measured_frame[CENSORED_PAIRS].sum())
+        _logger.warning(
+            "Censored pairs: %d of the %d rule statistic relationship(s) carry "
+            "censored_pairs > 0, %d censored pair row(s) in all. Those pairs "
+            "are absent from count, avg and p_value; nothing is imputed for "
+            "them.",
+            int((measured_frame[CENSORED_PAIRS] > 0).sum()),
+            len(measured_frame), carried,
+        )
+    frame = censored_edges(counts, existing)
+    frames[CENSORED_EDGE_QUERY] = frame
+    if frame.empty:
+        _logger.info(
+            "Censored pairs: no transformation lost every pair of a property, "
+            "so no censored rule relationship is written."
+        )
+        return frames
+    _logger.warning(
+        "Censored pairs: %d rule relationship(s) carry count=0 for a property "
+        "whose every candidate pair censoring blocked -- %d censored pair row(s), "
+        "of which %d proved a decrease, %d an increase and %d no direction. They "
+        "are MMP_RULE_ENVIRONMENT relationships with no statistics; a query "
+        "meaning \"measured\" should say r.count > 0.",
+        len(frame), int(frame[CENSORED_PAIRS].sum()),
+        int(frame[DECREASE].sum()), int(frame[INCREASE].sum()),
+        int(frame[NO_DIRECTION].sum()),
+    )
+    return frames

@@ -5,6 +5,90 @@ Changelog
 Unreleased
 ==========
 
+Censored pairs reach the graph
+------------------------------
+
+- **Every** ``MMP_RULE_ENVIRONMENT`` **relationship now carries**
+  ``censored_pairs``, nought included, beside the ``count`` it cost. Nought and
+  "nobody counted" are different statements, so the column is on every
+  relationship rather than only the affected ones. The worked example reads
+  ``count = 3, num_pairs = 123, censored_pairs = 11``. ``avg``, ``std`` and
+  ``p_value`` are untouched -- they are what mmpdb computed over the pairs it
+  had, and this does not correct them.
+- **A transformation that lost every candidate pair for a property now has a
+  relationship at all.** It has no statistics row, so it had none: the graph
+  could not be asked about the case censoring hit hardest. It is written as the
+  same relationship type, on the same ``rule_key``, carrying ``count = 0`` and
+  **no statistics property whatsoever** -- no ``avg``, no ``p_value``, no
+  quartiles, because none was computed. ``r.avg IS NULL`` is therefore the
+  truthful reading, and **a query that means "a transformation we measured"
+  must say** ``r.count > 0``. A GDS projection weighted on ``r.avg`` must say
+  it as well.
+- On the CHEMBL3301361 build that is 45,792 further relationships, 6.8% more
+  than the 674,873 the statistics produce. They are not new transformations:
+  92.9% of the rule environments they belong to already carry a relationship
+  for another property, and they are separate only because the relationship is
+  keyed per property. 127 pairs of fragments, 0.4% of the 29,962 connected, are
+  newly connected by any relationship. 1,611 of the measured relationships
+  carry ``censored_pairs`` above nought, 3,096 pair rows in all.
+- ``censored_pairs`` is the **narrow** reading, ``blocked_by_censoring``: every
+  member without a value had one, and it was a threshold. It is counted in
+  ``pair`` **rows** rather than distinct unordered pairs, because ``count``
+  is -- verified on this build, where ``rule_environment_statistics.count``
+  equals the number of ``pair`` rows with a value on both sides for all 674,873
+  statistics, and the number of distinct pairs for all but 819. Mixing the two
+  units on one relationship would make the pair of numbers incomparable. The
+  two halves reconcile with the report: for
+  ``3301370_CL_mL.min-1.g-1_Homo_sapiens``, 875 pair rows on measured
+  relationships and 10,825 on ``count = 0`` ones sum to the 11,700 the
+  per-property report counts.
+- ``censored_pairs_decrease``, ``censored_pairs_increase`` and
+  ``censored_pairs_no_direction`` partition that total by what the reported
+  bounds entail: 7.0 against ``<3.0`` fell, by more than 4.0 and by an unknown
+  amount, while both members at ``<3.0`` settle nothing, and so does an exact
+  value inside the limit. **This is not imputation** -- a direction is an
+  inequality, not a substituted value, and says nothing about magnitude. A
+  compound bounded in both directions in the same assay contributes to none of
+  the three. Across the build the 49,260 censored pair rows split 14,943
+  decrease, 15,093 increase and 19,224 no direction, which is itself why no
+  direction is claimed for the bias: the loss is substantial at both tails.
+- New module ``mmp_kg.utils.censored_edges``. The censored relationships are a
+  frame of their own writing the same relationship type, merged on the same key
+  by the loader, rather than extra columns on the statistics frame: a missing
+  cell in an export frame is written as ``null``, which **deletes** the stored
+  property, so a censored row riding along in the statistics frame with a blank
+  ``avg`` would erase a real statistic. The frame carries no statistics column
+  at all. ``num_pairs`` and ``radius`` are carried through from
+  ``rule_environment`` exactly as the statistics frame carries them, nulls
+  included, so the two kinds cannot disagree about either.
+- The censored relationships take the build's whole document set and its
+  ``document_key``, as the statistics do: which pairs censoring blocked is a
+  fact about this build's measurements, not about either document alone. An
+  export with no censoring record writes the frame **empty** rather than
+  omitting it, for the reason the provenance frames are written empty.
+- This still does not correct the bias. Nothing is imputed, no statistic is
+  adjusted, and using the censored information properly means a Tobit or
+  survival model over the per-pair deltas ``PROPERTY_DELTA`` carries, which is
+  machine-learning work, separately planned, and **not started here**.
+
+The analysis notebooks are removed
+----------------------------------
+
+- ``notebooks/mmpkg_analysis.ipynb`` and ``notebooks/nodes2020.ipynb`` are
+  deleted. Neither was executed by any test or CI step, and a worked example
+  that encodes a schema still under revision teaches the wrong one -- the
+  change above is the second schema change in two releases, and
+  ``mmpkg_analysis.ipynb``'s GDS projection weighted on ``r.avg`` is precisely
+  what the new ``count = 0`` relationships would have entered with a null
+  weight. They will be written again once the schema has settled.
+- The two rules such a notebook has to follow are kept in the README instead of
+  in a cell: filter on ``r.scale`` before ranking or counting rule
+  relationships, and say ``r.count > 0`` where "measured" is meant.
+- The ``notebook`` extra stays in ``pyproject.toml`` for the replacements; the
+  ruff ``extend-exclude`` for the directory, the GDS requirement line and the
+  CI comment that referred to them are gone. The installation instructions no
+  longer install the extra by default.
+
 Censored measurements are counted and reported
 ----------------------------------------------
 
@@ -61,9 +145,6 @@ Censored measurements are counted and reported
   whose database could not be verified as this request's gets no report at all:
   counting this request's censored measurements against another dataset's pairs
   would describe neither.
-- Nothing in the graph changes in this release. Correcting for censoring would
-  mean a Tobit or survival model over the per-pair deltas ``PROPERTY_DELTA``
-  carries, which is separate, planned work and is not started here.
 - ``property_censoring.json`` is validated as an output before the run starts,
   like every other path the pipeline writes, and the database being exported is
   passed to the writer as a protected input as well -- by then it exists, so

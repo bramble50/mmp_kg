@@ -503,9 +503,30 @@ alone made unusable, and 1,775 with a censored member. See
 :mod:`mmp_kg.utils.censoring` for the two readings of "blocked", and why both
 are reported.
 
-The report describes the loss; it does not correct it. Using a censored value
-properly means a Tobit or survival model over the per-pair deltas
-``PROPERTY_DELTA`` carries, which is separate, planned work.
+The graph records the same loss where a query can act on it, in the two places
+it falls. Every ``MMP_RULE_ENVIRONMENT`` relationship carries
+``censored_pairs``, nought included, beside the ``count`` it cost -- the worked
+example in the README reads ``count = 3, censored_pairs = 11``. And a
+transformation that lost *every* candidate pair for a property, which therefore
+has no statistics row and had no relationship at all, now gets one: same key,
+``count = 0``, and **no statistics property whatsoever**, because none was
+computed. So a query that means "a transformation we measured" must say
+``r.count > 0``, and a GDS projection weighted on ``r.avg`` must as well. On
+the CHEMBL3301361 build those are 45,792 relationships, 6.8% more than the
+674,873 the statistics produce, in rule environments that 92.9% of the time
+already carry a relationship for another property.
+
+``censored_pairs`` counts ``pair`` rows, as ``count`` does, and counts only the
+pairs censoring *alone* blocked. ``censored_pairs_decrease``,
+``censored_pairs_increase`` and ``censored_pairs_no_direction`` partition it by
+what the reported bounds entail -- 7.0 against ``<3.0`` fell, by more than 4.0
+and by an unknown amount. That is an inequality, not an imputation: no value is
+substituted for a censored measurement, and the counts say nothing about
+magnitude. See :mod:`mmp_kg.utils.censored_edges`.
+
+None of this corrects the bias; it counts the loss and bounds its direction.
+Using a censored value properly means a Tobit or survival model over the
+per-pair deltas ``PROPERTY_DELTA`` carries, which is separate, planned work.
 
 Element identity
 ----------------

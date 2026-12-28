@@ -89,7 +89,13 @@ def test_environment_query_uses_pseudosmiles_not_fingerprint():
 
 def test_export_produces_every_element(built_mmpdb):
     frames = mmpdb_utils.export_graph_elements(built_mmpdb)
-    assert set(frames) == {item["query"] for item in mmpdb_utils.NODE_EDGE_SPEC}
+    # CENSORED_SPEC too: the censored rule relationships are written whether or
+    # not this export carried a censoring record -- empty where it did not, so
+    # an earlier export's cannot be left to stand for this one.
+    assert set(frames) == {
+        item["query"]
+        for item in mmpdb_utils.NODE_EDGE_SPEC + mmpdb_utils.CENSORED_SPEC
+    }
     assert not frames["get_compound_nodes"].empty
     assert not frames["get_fragment_nodes"].empty
     assert not frames["get_compound_compound_edges"].empty

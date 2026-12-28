@@ -108,6 +108,13 @@ RELATION = "relation"
 #: every count here turns on it.
 DIRECTION = "direction"
 
+#: Column holding the number ChEMBL reported, which for a censored row is the
+#: *limit* and not a measurement -- 3.0 for ``<3.0``. Kept because a bound and
+#: an exact value together can prove which way a blocked pair moved, even
+#: though neither gives the size of the move. Nothing is imputed from it: see
+#: :func:`mmp_kg.utils.censored_edges.pair_directions`.
+VALUE = "value"
+
 #: Relations grouped as "below the assay's floor" and "above its ceiling", for
 #: reporting the loss by direction. A direction is what an analyst needs --
 #: a floor truncates the good tail of a clearance assay and a ceiling the bad
@@ -161,6 +168,11 @@ class CensoredMeasurements:
 
     frame: pd.DataFrame
     measured: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    #: The retained measurements as (compound, base property, value) rows --
+    #: the same compounds ``measured`` names, with the numbers. Carried because
+    #: a bound and an exact value together can prove which way a blocked pair
+    #: moved, which a set of names cannot.
+    exact: pd.DataFrame = field(default_factory=lambda: empty_exact_frame())
     seen: int = 0
     seen_by_property: Mapping[str, int] = field(default_factory=dict)
     #: Whether ``MMPKG_REQUIRE_EXACT_RELATION`` was in force. Recorded because
@@ -171,7 +183,7 @@ class CensoredMeasurements:
     @classmethod
     def empty(cls) -> CensoredMeasurements:
         """A record of no censoring at all, for a build that saw none."""
-        return cls(frame=empty_frame())
+        return cls(frame=empty_frame(), exact=empty_exact_frame())
 
     @classmethod
     def from_split(
@@ -199,14 +211,15 @@ class CensoredMeasurements:
                 seen_by_property[str(name)] = (
                     seen_by_property.get(str(name), 0) + int(count)
                 )
-        if kept is not None and not kept.empty and assay_column in kept.columns:
-            exact = _triples(kept, assay_column)
-            for name, group in exact.groupby(BASE_PROPERTY):
+        exact_values = _exact_values(kept, assay_column)
+        if not exact_values.empty:
+            for name, group in exact_values.groupby(BASE_PROPERTY):
                 measured[str(name)] = frozenset(group[COMPOUND])
         seen = int(len(kept) if kept is not None else 0) + len(frame)
         return cls(
             frame=frame,
             measured=measured,
+            exact=exact_values,
             seen=seen,
             seen_by_property=seen_by_property,
             strict=bool(strict),
@@ -239,7 +252,11 @@ class CensoredMeasurements:
         # wrong, the two policies censoring different rows.
         settings = settings or get_settings()
         if assay_data is None or assay_data.empty:
-            return cls(frame=empty_frame(), strict=settings.require_exact_relation)
+            return cls(
+                frame=empty_frame(),
+                exact=empty_exact_frame(),
+                strict=settings.require_exact_relation,
+            )
         kept, censored = mmpdb_utils.split_censored_measurements(
             assay_data, settings
         )
@@ -330,9 +347,18 @@ class CensoredMeasurements:
 
 def empty_frame() -> pd.DataFrame:
     """An empty record, with the columns a populated one carries."""
-    return pd.DataFrame(
+    frame = pd.DataFrame(
         {COMPOUND: [], BASE_PROPERTY: [], RELATION: [], DIRECTION: []}
     ).astype(str)
+    frame[VALUE] = pd.Series([], dtype="float64")
+    return frame
+
+
+def empty_exact_frame() -> pd.DataFrame:
+    """An empty frame of retained measurements, with a populated one's columns."""
+    frame = pd.DataFrame({COMPOUND: [], BASE_PROPERTY: []}).astype(str)
+    frame[VALUE] = pd.Series([], dtype="float64")
+    return frame
 
 
 def _base_properties(frame: pd.DataFrame, assay_column: str) -> pd.Series:
@@ -359,7 +385,37 @@ def _triples(frame: pd.DataFrame, assay_column: str) -> pd.DataFrame:
         ),
     })
     out[DIRECTION] = [direction_of(value) for value in out[RELATION]]
+    out[VALUE] = _numeric_values(frame)
     return out.reset_index(drop=True)
+
+
+def _exact_values(frame: pd.DataFrame, assay_column: str) -> pd.DataFrame:
+    """The (compound, property, value) rows of the measurements that were kept."""
+    if (
+        frame is None
+        or frame.empty
+        or assay_column not in frame.columns
+        or "molregno" not in frame.columns
+    ):
+        return empty_exact_frame()
+    out = pd.DataFrame({
+        COMPOUND: frame["molregno"].astype(str),
+        BASE_PROPERTY: _base_properties(frame, assay_column),
+        VALUE: _numeric_values(frame),
+    })
+    return out.reset_index(drop=True)
+
+
+def _numeric_values(frame: pd.DataFrame) -> pd.Series:
+    """``standard_value`` as a number, or all-missing where there is no column.
+
+    A caller building a record from a frame of its own need not carry the
+    values: the counts do not use them, only the direction of a blocked pair
+    does, and a pair with no value on either side has no provable direction.
+    """
+    if "standard_value" in frame.columns:
+        return pd.to_numeric(frame["standard_value"], errors="coerce").to_numpy()
+    return pd.Series([float("nan")] * len(frame), dtype="float64").to_numpy()
 
 
 #: What the per-property entry of the report calls each count, so the report,

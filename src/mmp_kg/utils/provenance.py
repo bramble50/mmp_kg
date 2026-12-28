@@ -154,6 +154,17 @@ DOCUMENT_KEY_PROPERTY = "chembl_id"
 #: sharing a fragment would then give both their ``IS_FRAGMENT_OF`` edges
 #: ``[A, B]``, and filtering relationships by document would return another
 #: document's evidence.
+#: The export frames writing ``MMP_RULE_ENVIRONMENT``: the statistics mmpdb
+#: computed, and the relationships
+#: :mod:`mmp_kg.utils.censored_edges` adds for the properties it computed none
+#: for. Both are attributed to the build's whole document set, and both are
+#: keyed on it, so they are listed together rather than the second being
+#: discovered by its columns.
+RULE_FRAMES: tuple[str, ...] = (
+    "get_fragment_fragment_edges",
+    "get_censored_rule_environment_edges",
+)
+
 _EDGE_SOURCES: dict[str, tuple[str, str | None]] = {
     # Both endpoints are measured compounds: the pair involves data from the
     # documents of either, so the union is what it came from.
@@ -360,11 +371,15 @@ def attach(
         frame[DOCUMENTS] = [sorted(docs) for docs in documents_for]
 
     # Rule statistics belong to the build's document set as a whole; see this
-    # module's docstring.
-    rules = frames.get("get_fragment_fragment_edges")
-    if rules is not None and not rules.empty:
-        rules[DOCUMENTS] = [list(documents.ids)] * len(rules)
-        rules[DOCUMENT_KEY] = documents.key
+    # module's docstring. The censored rule relationships are the same
+    # relationship for the same transformation and property, so they take the
+    # same attribution: which pairs censoring blocked is a fact about this
+    # build's measurements, not about either document alone.
+    for name in RULE_FRAMES:
+        rules = frames.get(name)
+        if rules is not None and not rules.empty:
+            rules[DOCUMENTS] = [list(documents.ids)] * len(rules)
+            rules[DOCUMENT_KEY] = documents.key
 
     # A measurement's *identity* is the build's document set too, for the
     # reason given on DOCUMENT_KEYED_QUERIES, so it takes the same key. Its

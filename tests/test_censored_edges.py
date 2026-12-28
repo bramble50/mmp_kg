@@ -1,0 +1,363 @@
+"""The pairs censoring cost, where the graph can be asked about them.
+
+Every test here fails against the commit before this change: the counts
+reached no relationship, and a transformation whose every pair was blocked had
+none at all.
+"""
+
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+
+from mmp_kg.connectors import get_dbase
+from mmp_kg.settings import Settings
+from mmp_kg.utils import censored_edges, censoring, mmpdb_utils, provenance
+
+#: Assay labels, standing in for the two kinds: one with a detection limit and
+#: one without. ``FLOOR`` is shaped like ChEMBL assay 3301370, which reads from
+#: 3 to 150 and reports ``<3.0`` below that.
+FLOOR = "1 CL mL.min-1.g-1 Homo sapiens"
+FLOOR_PROPERTY = "1_CL_mL.min-1.g-1_Homo_sapiens"
+
+
+def _assay_data(rows) -> pd.DataFrame:
+    """A frame shaped like the ChEMBL query's."""
+    return pd.DataFrame([
+        {
+            "molregno": molregno,
+            "canonical_smiles": "CCO",
+            "standard_value": value,
+            "standard_relation": relation,
+            "standard_units": "none",
+            "standard_type": "CL",
+            "assay_id": 1,
+            "assay_organism": None,
+            "assay_concat": assay,
+        }
+        for molregno, assay, value, relation in rows
+    ])
+
+
+def _record(rows, tmp_path) -> censoring.CensoredMeasurements:
+    return censoring.CensoredMeasurements.from_assay_data(
+        _assay_data(rows), Settings(temp_dir=tmp_path)
+    )
+
+
+def _attach(database, record) -> dict[str, pd.DataFrame]:
+    """Run the export's two rule frames over a built database."""
+    mmpdb = get_dbase("mmpdb", db_path=database)
+    frames = {
+        "get_fragment_fragment_edges": mmpdb.make_query(
+            "get_fragment_fragment_edges"
+        )
+    }
+    mmpdb_utils.attach_censored_edges(mmpdb, frames, record)
+    return frames
+
+
+# --------------------------------------------------- proving a direction
+#
+# ``pair_directions`` is exercised directly: the inequality it decides is the
+# one claim in this change that is about evidence rather than about counting,
+# and each case below is a different shape of evidence.
+def _direction(exact, upper, lower) -> str:
+    pairs = pd.DataFrame({"compound1": ["F"], "compound2": ["T"]})
+    return censored_edges.pair_directions(pairs, exact, upper, lower).iloc[0]
+
+
+def test_an_exact_value_above_a_ceiling_bound_proves_a_decrease():
+    """7.0 -> "<3.0" fell, by more than 4.0 and by an unknown amount."""
+    assert _direction({"F": 7.0}, {"T": 3.0}, {}) == censored_edges.DECREASE
+
+
+def test_an_exact_value_below_a_floor_bound_proves_an_increase():
+    """7.0 -> ">150.0" rose, by more than 143.0."""
+    assert _direction({"F": 7.0}, {}, {"T": 150.0}) == censored_edges.INCREASE
+
+
+def test_a_bound_on_the_from_side_proves_the_mirror_case():
+    assert _direction({"T": 7.0}, {"F": 3.0}, {}) == censored_edges.INCREASE
+    assert _direction({"T": 7.0}, {}, {"F": 150.0}) == censored_edges.DECREASE
+
+
+def test_two_bounds_on_the_same_side_prove_nothing():
+    """Two results of "<3.0" may differ either way by almost anything."""
+    assert _direction({}, {"F": 3.0, "T": 3.0}, {}) == censored_edges.NO_DIRECTION
+    assert _direction({}, {}, {"F": 150.0, "T": 150.0}) == censored_edges.NO_DIRECTION
+
+
+def test_two_bounds_on_opposite_sides_do_prove_a_direction():
+    """"<3.0" -> ">150.0" is a rise of more than 147, the value unknown.
+
+    The case the first draft of the documentation got wrong by calling every
+    doubly bounded pair directionless.
+    """
+    assert _direction({}, {"F": 3.0}, {"T": 150.0}) == censored_edges.INCREASE
+    assert _direction({}, {"T": 3.0}, {"F": 150.0}) == censored_edges.DECREASE
+
+
+def test_a_bound_that_does_not_settle_it_proves_nothing():
+    """1.0 -> "<3.0": the second value may be above or below the first."""
+    assert _direction({"F": 1.0}, {"T": 3.0}, {}) == censored_edges.NO_DIRECTION
+
+
+def test_a_compound_bounded_both_ways_proves_nothing(tmp_path):
+    """Reading both of its bounds as evidence would claim more than was measured."""
+    record = _record([
+        ("A", FLOOR, 7.0, None),
+        ("B", FLOOR, 3.0, "<"),
+        ("B", FLOOR, 150.0, ">"),
+    ], tmp_path)
+    upper, lower = censored_edges._bounds(record, FLOOR_PROPERTY)
+    assert "B" not in upper and "B" not in lower
+    pairs = pd.DataFrame({"compound1": ["A"], "compound2": ["B"]})
+    assert censored_edges.pair_directions(
+        pairs, {"A": 7.0}, upper, lower
+    ).iloc[0] == censored_edges.NO_DIRECTION
+
+
+# ------------------------------------- the counts reach both kinds of row
+def test_a_measured_relationship_carries_what_censoring_cost_it(
+    delta_mmpdb, tmp_path
+):
+    """The brief's first requirement: ``censored_pairs`` beside ``count``.
+
+    One rule environment, one property, three compounds: A and B measured --
+    so the statistic exists -- and C censored, blocking the pair it makes with
+    A. The statistic is not touched; the cost is recorded beside it.
+    """
+    record = _record([
+        ("A", FLOOR, 7.0, None),
+        ("B", FLOOR, 4.0, None),
+        ("C", FLOOR, 3.0, "<"),
+    ], tmp_path)
+    database = delta_mmpdb(
+        ["A", "B", "C"],
+        [(1, 1, 2, 1), (1, 1, 3, 1)],
+        [FLOOR_PROPERTY],
+        [(1, 1, 7.0), (2, 1, 4.0)],
+        statistics=[(1, 1, 1, -3.0)],
+    )
+    frames = _attach(database, record)
+    measured = frames["get_fragment_fragment_edges"]
+    censored = frames[censored_edges.CENSORED_EDGE_QUERY]
+
+    assert len(measured) == 1
+    row = measured.iloc[0]
+    assert row["count"] == 1 and row["avg"] == -3.0
+    assert row[censored_edges.CENSORED_PAIRS] == 1
+    assert row[censored_edges.DECREASE] == 1
+    # The rule environment already has its relationship, so it gets no second.
+    assert censored.empty
+
+
+def test_a_transformation_with_no_usable_pair_becomes_a_relationship(
+    delta_mmpdb, tmp_path
+):
+    """The 97.5% case: without this the graph does not mention it at all."""
+    record = _record([
+        ("A", FLOOR, 7.0, None),
+        ("C", FLOOR, 3.0, "<"),
+    ], tmp_path)
+    database = delta_mmpdb(
+        ["A", "C"], [(1, 1, 2, 1)], [FLOOR_PROPERTY], [(1, 1, 7.0)],
+    )
+    frames = _attach(database, record)
+    assert frames["get_fragment_fragment_edges"].empty
+
+    censored = frames[censored_edges.CENSORED_EDGE_QUERY]
+    assert len(censored) == 1
+    row = censored.iloc[0]
+    assert row["count"] == censored_edges.NO_USABLE_PAIRS == 0
+    assert row[censored_edges.CENSORED_PAIRS] == 1
+    assert row[censored_edges.DECREASE] == 1
+    assert row["property_name"] == FLOOR_PROPERTY
+    assert row["start_id"] == "[*:1]from1" and row["end_id"] == "[*:1]to1"
+    assert row["radius"] == 1
+
+
+def test_a_censored_relationship_carries_no_statistics_column(
+    delta_mmpdb, tmp_path
+):
+    """A blank statistic is a deletion, so the columns are absent, not null.
+
+    ``edge_query`` emits ``SET r.<p> = row.<p>`` for every column of the frame
+    and a missing cell becomes ``null``, which removes whatever the
+    relationship held. A censored row riding along with a blank ``avg`` would
+    erase a real statistic the next time a build merged onto its ``rule_key``.
+    """
+    record = _record([("A", FLOOR, 7.0, None), ("C", FLOOR, 3.0, "<")], tmp_path)
+    database = delta_mmpdb(
+        ["A", "C"], [(1, 1, 2, 1)], [FLOOR_PROPERTY], [(1, 1, 7.0)],
+    )
+    censored = _attach(database, record)[censored_edges.CENSORED_EDGE_QUERY]
+    for statistic in ("avg", "std", "p_value", "median", "min", "max",
+                      "q1", "q3", "kurtosis", "skewness", "paired_t"):
+        assert statistic not in censored.columns, statistic
+    # Nothing this module computes is null either. ``num_pairs`` is excluded:
+    # it is carried through from ``rule_environment`` exactly as the measured
+    # frame carries it, nulls included, so the two cannot disagree -- and this
+    # fixture leaves it unset.
+    computed = [
+        "start_id", "end_id", "rule_key", "property_name", "count",
+        censored_edges.CENSORED_PAIRS, *censored_edges.DIRECTION_COLUMNS,
+    ]
+    assert not censored[computed].isna().to_numpy().any()
+
+
+def test_every_measured_relationship_carries_the_columns_including_nought(
+    delta_mmpdb, tmp_path
+):
+    """Nought and "nobody counted" must not read the same."""
+    record = _record([("A", FLOOR, 7.0, None), ("B", FLOOR, 4.0, None)], tmp_path)
+    database = delta_mmpdb(
+        ["A", "B"], [(1, 1, 2, 1)], [FLOOR_PROPERTY],
+        [(1, 1, 7.0), (2, 1, 4.0)], statistics=[(1, 1, 1, -3.0)],
+    )
+    measured = _attach(database, record)["get_fragment_fragment_edges"]
+    for column in (censored_edges.CENSORED_PAIRS, *censored_edges.DIRECTION_COLUMNS):
+        assert column in measured.columns
+        assert measured[column].tolist() == [0]
+        assert measured[column].dtype == "int64"
+
+
+def test_the_directions_partition_the_total(delta_mmpdb, tmp_path):
+    """A pair is counted once, under exactly one direction."""
+    record = _record([
+        ("A", FLOOR, 7.0, None),      # measured
+        ("C", FLOOR, 3.0, "<"),       # below the floor: A -> C proves a fall
+        ("D", FLOOR, 150.0, ">"),     # above the ceiling: A -> D proves a rise
+        ("E", FLOOR, 3.0, "<"),       # C -> E proves nothing, both at the floor
+    ], tmp_path)
+    database = delta_mmpdb(
+        ["A", "C", "D", "E"],
+        [(1, 1, 2, 1), (1, 1, 3, 1), (1, 2, 4, 1)],
+        [FLOOR_PROPERTY], [(1, 1, 7.0)],
+    )
+    censored = _attach(database, record)[censored_edges.CENSORED_EDGE_QUERY]
+    row = censored.iloc[0]
+    assert row[censored_edges.DECREASE] == 1
+    assert row[censored_edges.INCREASE] == 1
+    assert row[censored_edges.NO_DIRECTION] == 1
+    assert row[censored_edges.CENSORED_PAIRS] == 3
+    assert (
+        censored[censored_edges.DECREASE]
+        + censored[censored_edges.INCREASE]
+        + censored[censored_edges.NO_DIRECTION]
+        == censored[censored_edges.CENSORED_PAIRS]
+    ).all()
+
+
+def test_pairs_are_counted_as_rows_not_as_distinct_pairs(delta_mmpdb, tmp_path):
+    """``count`` counts ``pair`` rows, so ``censored_pairs`` must as well.
+
+    Verified on the CHEMBL3301361 build, where
+    ``rule_environment_statistics.count`` equals the number of ``pair`` rows
+    with a value on both sides for all 674,873 statistics, and the number of
+    distinct unordered pairs in all but 819. Counting distinct pairs here would
+    put two different units side by side on one relationship.
+    """
+    record = _record([("A", FLOOR, 7.0, None), ("C", FLOOR, 3.0, "<")], tmp_path)
+    # The same unordered pair twice, under two constants, as a rule environment
+    # holding one pair of compounds across two contexts does.
+    database = delta_mmpdb(
+        ["A", "C"], [(1, 1, 2, 1), (1, 1, 2, 2)], [FLOOR_PROPERTY], [(1, 1, 7.0)],
+    )
+    censored = _attach(database, record)[censored_edges.CENSORED_EDGE_QUERY]
+    assert censored.iloc[0][censored_edges.CENSORED_PAIRS] == 2
+
+
+def test_a_pair_whose_partner_was_never_measured_is_not_counted(
+    delta_mmpdb, tmp_path
+):
+    """Only the pairs censoring *alone* blocked, which is the owner's choice.
+
+    D was never measured for the property, so the pair it makes with the
+    censored C would be unusable whatever the instrument reported. The wider
+    reading is in the per-property report; the relationship carries the narrow
+    one.
+    """
+    record = _record([("C", FLOOR, 3.0, "<")], tmp_path)
+    database = delta_mmpdb(
+        ["C", "D"], [(1, 1, 2, 1)], [FLOOR_PROPERTY], [],
+    )
+    censored = _attach(database, record)[censored_edges.CENSORED_EDGE_QUERY]
+    assert censored.empty
+
+
+# ------------------------------------------------------------- identity
+def test_the_python_rule_key_matches_the_one_the_sql_builds(delta_mmpdb):
+    """The two must agree or a censored row is a parallel relationship.
+
+    The censored relationship has to land on the relationship a later measured
+    build would write for the same transformation and property, and they are
+    the same relationship only if the keys match character for character.
+    """
+    database = delta_mmpdb(
+        ["A", "B", "C"], [(1, 1, 2, 1), (1, 1, 3, 1)], [FLOOR_PROPERTY],
+        [(1, 1, 7.0), (2, 1, 4.0)], statistics=[(1, 1, 1, -3.0)],
+    )
+    mmpdb = get_dbase("mmpdb", db_path=database)
+    from_sql = mmpdb.make_query("get_fragment_fragment_edges")["rule_key"].iloc[0]
+    contexts = mmpdb.make_query(censored_edges.CONTEXT_QUERY)
+    from_python = censored_edges.rule_key(
+        contexts["start_id"], contexts["end_id"], contexts["environment_smarts"],
+        contexts["radius"], FLOOR_PROPERTY,
+    ).iloc[0]
+    assert from_python == from_sql
+
+
+def test_the_censored_relationships_take_the_builds_document_key(
+    delta_mmpdb, tmp_path
+):
+    """Without a key the one row merges into every attributed copy at once."""
+    record = _record([("A", FLOOR, 7.0, None), ("C", FLOOR, 3.0, "<")], tmp_path)
+    database = delta_mmpdb(
+        ["A", "C"], [(1, 1, 2, 1)], [FLOOR_PROPERTY], [(1, 1, 7.0)],
+    )
+    frames = _attach(database, record)
+    documents = provenance.BuildDocuments(ids=("CHEMBL1",))
+    provenance.attach(frames, documents)
+    censored = frames[censored_edges.CENSORED_EDGE_QUERY]
+    assert censored[provenance.DOCUMENT_KEY].tolist() == [documents.key]
+    assert censored[provenance.DOCUMENTS].tolist() == [["CHEMBL1"]]
+
+
+# ----------------------------------------------------------- the export
+def test_an_export_with_no_record_writes_the_frame_empty(delta_mmpdb, tmp_path):
+    """An earlier export's censored relationships must not stand for this one."""
+    database = delta_mmpdb(
+        ["A", "B"], [(1, 1, 2, 1)], [FLOOR_PROPERTY],
+        [(1, 1, 7.0), (2, 1, 4.0)], statistics=[(1, 1, 1, -3.0)],
+    )
+    # The default spec, as ``create_graph`` passes it: the censored frame is
+    # attached to the export rather than queried from mmpdb, as the document
+    # provenance frames are, so it is in the graph spec but not the query spec.
+    frames = mmpdb_utils.export_graph_elements(
+        database, Settings(temp_dir=tmp_path), censored=None,
+    )
+    assert censored_edges.CENSORED_EDGE_QUERY in frames
+    frame = frames[censored_edges.CENSORED_EDGE_QUERY]
+    assert frame.empty
+    assert list(frame.columns)[:len(censored_edges.EDGE_COLUMNS)] == list(
+        censored_edges.EDGE_COLUMNS
+    )
+
+
+def test_the_spec_writes_both_frames_as_one_relationship_type():
+    """Two frames, one type, one merge key: the whole reason this works."""
+    from mmp_kg.utils import neo4j_loader
+
+    types = {item["type"] for item in mmpdb_utils.CENSORED_SPEC}
+    assert types == {"MMP_RULE_ENVIRONMENT"}
+    assert "MMP_RULE_ENVIRONMENT" in neo4j_loader.TYPE_MERGE_KEYS
+    # Declared in the graph spec, so its CSV path is validated up front.
+    assert mmpdb_utils.CENSORED_SPEC[0] in mmpdb_utils.GRAPH_SPEC
+
+
+@pytest.mark.parametrize("name", [censored_edges.CENSORED_EDGE_QUERY])
+def test_the_censored_frame_is_attributed_like_the_statistics(name):
+    assert name in provenance.RULE_FRAMES
+    assert "get_fragment_fragment_edges" in provenance.RULE_FRAMES
