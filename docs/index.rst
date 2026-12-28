@@ -470,13 +470,23 @@ not a measurement of 3.0. Nothing is imputed in their place, here or anywhere
 else.
 
 The loss that follows is **not** a random sample. A matched pair needs a value
-for both compounds, and a transformation that pushes a compound out of the
-assay's window is a transformation that worked: for human liver microsome
-clearance (ChEMBL assay 3301370), low is the good outcome. So the pairs that
-disappear are disproportionately the ones with the largest effect, in either
-direction. Effect sizes are compressed towards zero, variance is understated,
-and significance is inverted -- "insufficient evidence" lands where the
-evidence was strongest.
+for both compounds, and whether a pair survives depends on where its two
+measurements fell -- the quantity the statistics are about. For human liver
+microsome clearance (ChEMBL assay 3301370) low is the good outcome, so a
+transformation pushing a compound below the floor produces a pair that
+vanishes, and the same holds at the ceiling. This is selection on the outcome,
+in both tails, and an affected rule's ``count``, ``avg``, ``std``, ``p_value``
+and ``num_pairs`` are therefore computed over a subset chosen partly by the
+outcome.
+
+The **direction and size of that bias are not claimed here**, and the counts
+cannot establish them. Truncation bounds the measurements, not the paired
+differences: two results both reported as ``<3.0`` may differ by almost
+nothing, while a pair running from 10 to 100 survives, and discarding pairs
+whose difference was near zero can raise the mean magnitude of what remains.
+Where both members are censored the delta is not knowable at all, so those rows
+give no direction. What a corrected ``p_value`` would have been is likewise
+unknown from this report.
 
 How much of this a build lost is now counted rather than left to be inferred.
 ``property_censoring.json``, written beside ``property_scaling.json``, holds

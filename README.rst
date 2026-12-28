@@ -1586,20 +1586,36 @@ Why the loss is not ordinary missing data
 
 A matched pair needs a value for *both* of its compounds, so a pair with one
 censored member contributes nothing. The pairs that disappear are **not a
-random sample**. Low clearance is the good outcome, so a transformation that
-pushes a compound below the assay's floor is a transformation that worked --
-and that is precisely the pair that vanishes. What survives is the subset where
-the change was modest enough to stay inside the window. Both ends of the window
-are truncated, so for any rule the largest effects in either direction are the
-ones removed.
+random sample**: whether a pair survives depends on where its two measurements
+fell, which is the very quantity the statistics are about. Low clearance is the
+good outcome, so a transformation pushing a compound below the assay's floor
+produces a pair that vanishes, and the same holds at the ceiling. That is
+selection on the outcome, in both tails.
 
-Three consequences follow, and they are not conservative:
+What that selection did to any particular rule's statistics is **not settled by
+these counts, and no direction is claimed for it here**. Three reasons to be
+careful:
 
-- **Effect sizes are compressed towards zero**, the extremes having gone from
-  both tails.
-- **Variance is understated**, for the same reason.
-- **Significance is inverted**: a rule reports "insufficient evidence" exactly
-  where the evidence was strongest.
+- Truncation bounds the *measurements*, not the paired differences. Two results
+  both reported as ``<3.0`` may differ by almost nothing, while a pair running
+  from 10 to 100 survives intact. A removed pair is not necessarily a large
+  difference, nor a surviving one a small difference.
+- Discarding pairs whose difference was near zero -- both members against the
+  same bound -- can *raise* the mean magnitude of what remains rather than
+  lower it, so compression towards zero is not a safe assumption.
+- Where both members are censored the delta is not knowable at all, so those
+  rows carry **no direction**. In the worked example below, eight of the eleven
+  blocked rows are of that kind.
+
+What can be said is this: for an affected rule, ``count``, ``avg``, ``std``,
+``p_value`` and ``num_pairs`` are computed over a subset selected partly by the
+outcome, and for the clearance assays that subset is a minority of the
+candidate pairs. The size of the resulting bias, its **direction**, and what
+any ``p_value`` would have been on the complete data are all **unknown from
+this report**, and settling them needs a model that uses the censored
+information -- see the section below on what this release does not do. What the
+report does give is the size of the discarded fraction per property, so a
+reader can see which rules rest on a small selected subset and which do not.
 
 Worked example
 --------------
@@ -1694,8 +1710,11 @@ One trap worth naming, because it looks like a bug and is not.
 ``standard_relation`` in this dataset is **never** ``=``: 10,917 of the 11,649
 selected rows carry no relation at all, 504 are ``<`` and 228 are ``>``. An
 exact measurement carries a null relation, which the default policy keeps. So
-``MMPKG_REQUIRE_EXACT_RELATION=1`` rejects **every row** and produces an empty
-build. That is strict mode behaving as documented.
+``MMPKG_REQUIRE_EXACT_RELATION=1`` rejects **every row**, and the run stops
+before indexing: ``write_properties_file`` raises ``No exact measurements
+remain after excluding censored values; nothing to index.`` rather than writing
+an empty properties file or producing an empty build. That is strict mode
+behaving as documented, not a broken dataset.
 
 Property scales
 ===============

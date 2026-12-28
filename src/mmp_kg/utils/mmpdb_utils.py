@@ -423,8 +423,13 @@ PAIR_COMPOUND_QUERY = "get_pair_compounds"
 
 def censoring_summary(
     mmpdb, record: censoring.CensoredMeasurements
-) -> dict[str, dict]:
+) -> tuple[dict[str, dict], dict[str, dict]]:
     """Per-property figures for what the censored measurements cost.
+
+    Returns ``(properties, unindexed)`` -- the properties the build indexed,
+    keyed as the graph names them, and the assays it indexed none for, keyed by
+    base property. See :func:`mmp_kg.utils.censoring.summarise_unindexed` for
+    why the second cannot come from the first.
 
     The measurement counts come from ``record``, which was taken before
     indexing; the pair counts need the mmpdb, because only the built database
@@ -444,11 +449,10 @@ def censoring_summary(
         for name, group in values.groupby("property_name"):
             measured_by_property[str(name)] = set(group["start_id"].astype(str))
 
-    return censoring.summarise(
-        record,
-        [str(name) for name in properties.get("name", [])],
-        measured_by_property,
-        pairs,
+    names = [str(name) for name in properties.get("name", [])]
+    return (
+        censoring.summarise(record, names, measured_by_property, pairs),
+        censoring.summarise_unindexed(record, names, pairs),
     )
 
 
@@ -457,6 +461,7 @@ def write_censoring_report(
     properties: dict[str, dict],
     settings: Settings | None = None,
     protected: tuple[Path, ...] = (),
+    unindexed: dict[str, dict] | None = None,
 ) -> Path:
     """Record what censoring cost, beside the property scaling report.
 
@@ -478,7 +483,7 @@ def write_censoring_report(
     out = guard_output_path(
         settings.ensure_temp_dir() / CENSORING_FILENAME, settings, extra=protected
     )
-    payload = censoring.report_payload(record, properties)
+    payload = censoring.report_payload(record, properties, unindexed)
     atomic_write(
         out,
         lambda target: Path(target).write_text(
@@ -529,26 +534,29 @@ def report_censoring(
 ) -> tuple[dict[str, dict], Path]:
     """Count the censoring loss, log it per property and write the report."""
     settings = settings or get_settings()
-    properties = censoring_summary(mmpdb, record)
+    properties, unindexed = censoring_summary(mmpdb, record)
     totals = record.totals()
-    if totals["censored"]:
+    if totals["censored"] or unindexed:
         _logger.warning(
             "Censored measurements: %d of %d (%.1f%%) were excluded as "
-            "thresholds rather than values (below: %d, above: %d), so the "
-            "pairs below are absent from the graph. Nothing is imputed in "
-            "their place.",
+            "thresholds rather than values (below: %d, above: %d), and a "
+            "further %d as inexact for another reason. Nothing is imputed in "
+            "their place; the pairs below are absent from the graph.",
             totals["censored"], totals["measurements_seen"],
             100.0 * totals["censored"] / totals["measurements_seen"]
             if totals["measurements_seen"] else 0.0,
-            totals["below"], totals["above"],
+            totals["below"], totals["above"], totals["excluded_other"],
         )
-        censoring.log_property_losses(record, properties)
+        censoring.log_property_losses(record, properties, unindexed)
     else:
         _logger.info(
             "Censored measurements: none of the %d measurements in this build "
-            "was censored", totals["measurements_seen"],
+            "was censored (%d were excluded as inexact for another reason)",
+            totals["measurements_seen"], totals["excluded_other"],
         )
-    out = write_censoring_report(record, properties, settings, protected)
+    out = write_censoring_report(
+        record, properties, settings, protected, unindexed
+    )
     _logger.info("  wrote %s", out)
     return properties, out
 

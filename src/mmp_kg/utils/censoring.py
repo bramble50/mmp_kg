@@ -13,23 +13,32 @@ because nothing recorded it
 A matched pair needs a value for *both* of its compounds, so a pair with one
 censored member contributes nothing. Which pairs those are is not a random
 sample. An assay has a window -- ChEMBL assay 3301370, human liver microsome
-clearance, reads from 3 to 150 -- and a transformation that pushes a compound
-out of the window is exactly a transformation that worked. Low clearance is the
-good outcome, so the pairs that disappear are disproportionately the ones where
-the change had the largest effect, in either direction. What survives is the
-subset where it had the least.
+clearance, reads from 3 to 150 -- and whether a pair survives depends on where
+its two measurements fell, which is the quantity the statistics are about. Low
+clearance is the good outcome, so a transformation pushing a compound below the
+floor produces a pair that vanishes, and the same holds at the ceiling. The
+selection is on the outcome, in both tails.
 
-Three consequences, which the documentation states and this module's figures
-let a reader size:
+What that selection did to a given rule's ``count``, ``avg``, ``std``,
+``p_value`` and ``num_pairs`` is **not determined by the figures here, and this
+module claims no direction for it**:
 
-* effect sizes are compressed towards zero, both tails of the window being
-  truncated;
-* variance is understated, the extremes having gone;
-* significance is inverted -- "insufficient evidence" is reported exactly where
-  the evidence was strongest.
+* truncation bounds the measurements, not the paired differences -- two results
+  both reported as ``<3.0`` may differ by almost nothing, while a pair running
+  from 10 to 100 survives;
+* discarding pairs whose difference was near zero, both members against the
+  same bound, can raise the mean magnitude of what remains rather than lower
+  it;
+* a pair with both members censored has no knowable delta, so it carries no
+  direction at all.
 
-Before this module the only signal was one aggregate log line covering all 15
-assays at once, and censoring is not spread evenly across them: on the
+So the bias is potential, its direction and magnitude unknown from these counts
+alone, and what any ``p_value`` would have been on complete data is unknown with
+them. Establishing either needs a model that uses the censored information,
+which is the separately planned work named below. What this module does is size
+the discarded fraction, so a reader can see which rules rest on a small
+selected subset. Before it the only signal was one aggregate log line covering
+all 15 assays at once, and censoring is not spread evenly across them: on the
 CHEMBL3301361 build it is 6.3% of measurements overall and 32.5% of assay
 3301370's.
 
@@ -88,8 +97,13 @@ COMPOUND = "public_id"
 #: written from it.
 BASE_PROPERTY = "base_property"
 
-#: Column holding the ChEMBL ``standard_relation`` that made the row censored.
+#: Column holding the ChEMBL ``standard_relation`` that excluded the row.
 RELATION = "relation"
+
+#: Column holding which kind of exclusion the row is -- ``below``, ``above`` or
+#: ``other``. Derived from the relation once, when the record is built, because
+#: every count here turns on it.
+DIRECTION = "direction"
 
 #: Relations grouped as "below the assay's floor" and "above its ceiling", for
 #: reporting the loss by direction. A direction is what an analyst needs --
@@ -113,11 +127,20 @@ def direction_of(relation: str | None) -> str:
 class CensoredMeasurements:
     """The measurements the exact-value policy removed, kept for counting.
 
-    ``frame`` is one row per censored measurement, carrying the (compound,
-    property, relation) triple. ``measured`` names, per base property, the
-    compounds that kept an exact measurement for it, which is what makes
-    "this compound's *only* result was censored" answerable: a compound with
-    both a censored row and an exact one has lost nothing.
+    ``frame`` is one row per *excluded* measurement, carrying the (compound,
+    property, relation) triple and the direction derived from the relation.
+    ``measured`` names, per base property, the compounds that kept an exact
+    measurement for it, which is what makes "this compound's *only* result was
+    censored" answerable: a compound with both a censored row and an exact one
+    has lost nothing.
+
+    **Not every excluded row is a censored one, and they are kept apart.** The
+    exact-value policy also removes ``~`` and ``!=``, and under
+    ``MMPKG_REQUIRE_EXACT_RELATION`` it removes rows with no relation at all --
+    which is most of ChEMBL. None of those is evidence of a detection limit, so
+    they are counted as ``excluded_other`` and take no part in the censored
+    compound sets or the pair counts. Counting them as censoring attributed
+    blocked pairs to an assay window that was never reached.
 
     ``seen`` is the number of measurements the policy examined, and
     ``seen_by_property`` the same per base property, so the loss can be
@@ -219,44 +242,85 @@ class CensoredMeasurements:
             return ()
         return tuple(sorted(set(self.frame[BASE_PROPERTY])))
 
+    def _rows_for(self, base_property: str, directions: tuple[str, ...]) -> pd.DataFrame:
+        """Excluded rows for one property, of the given kinds."""
+        if self.frame.empty:
+            return self.frame
+        return self.frame.loc[
+            (self.frame[BASE_PROPERTY] == str(base_property))
+            & self.frame[DIRECTION].isin(directions)
+        ]
+
     def censored_only(self, base_property: str) -> frozenset[str]:
-        """Compounds whose *only* result for this property was censored.
+        """Compounds whose *only* result for this property was a **bound**.
 
         A compound measured both ways keeps its exact value, so it is not in
-        this set: its pairs are unaffected.
+        this set: its pairs are unaffected. Nor is a compound excluded for a
+        relation that is not a bound -- ``~``, ``!=``, or, under strict mode, no
+        relation at all. Those rows say nothing about the assay's window, so
+        counting them here attributed pairs to censoring that no detection limit
+        had touched: under strict mode a compound whose one measurement carried
+        no relation, which is most of ChEMBL, blocked its pairs "by censoring".
+        They are reported by :meth:`excluded_other_only` instead.
         """
-        if self.frame.empty:
+        rows = self._rows_for(base_property, ("below", "above"))
+        if rows.empty:
             return frozenset()
-        rows = self.frame.loc[self.frame[BASE_PROPERTY] == str(base_property)]
-        return frozenset(rows[COMPOUND]) - self.measured.get(str(base_property), frozenset())
+        return frozenset(rows[COMPOUND]) - self.measured.get(
+            str(base_property), frozenset()
+        )
+
+    def excluded_other_only(self, base_property: str) -> frozenset[str]:
+        """Compounds left with no value by an exclusion that is not a bound.
+
+        Reported, and kept out of every censoring count: the measurement was
+        rejected as inexact, which is not the same finding and does not say the
+        result was outside the assay's range.
+        """
+        rows = self._rows_for(base_property, ("other",))
+        if rows.empty:
+            return frozenset()
+        return (
+            frozenset(rows[COMPOUND])
+            - self.measured.get(str(base_property), frozenset())
+            - self.censored_only(base_property)
+        )
 
     def directions(self, base_property: str) -> dict[str, int]:
-        """Censored measurements for one property, counted by direction."""
+        """Excluded measurements for one property, counted by kind.
+
+        ``below`` and ``above`` are the censored ones; ``other`` is every
+        further exclusion the exact-value policy made.
+        """
         out = {"below": 0, "above": 0, "other": 0}
         if self.frame.empty:
             return out
         rows = self.frame.loc[self.frame[BASE_PROPERTY] == str(base_property)]
-        for relation in rows[RELATION]:
-            out[direction_of(relation)] += 1
+        for direction in rows[DIRECTION]:
+            out[direction] += 1
         return out
 
     def totals(self) -> dict[str, int]:
-        """Censored measurements over the whole build, by direction."""
-        out = {
-            "measurements_seen": int(self.seen),
-            "censored": len(self.frame),
-            "below": 0,
-            "above": 0,
-            "other": 0,
-        }
-        for relation in self.frame[RELATION] if not self.frame.empty else ():
-            out[direction_of(relation)] += 1
+        """Excluded measurements over the whole build, by kind.
+
+        ``censored`` is the bounded rows alone -- the detection-limit results
+        this module is about. ``excluded_other`` is the rest of what the
+        exact-value policy removed, kept separate because it is not evidence of
+        an assay window.
+        """
+        out = {"measurements_seen": int(self.seen), "below": 0, "above": 0,
+               "excluded_other": 0}
+        for direction in self.frame[DIRECTION] if not self.frame.empty else ():
+            out["excluded_other" if direction == "other" else direction] += 1
+        out["censored"] = out["below"] + out["above"]
         return out
 
 
 def empty_frame() -> pd.DataFrame:
     """An empty record, with the columns a populated one carries."""
-    return pd.DataFrame({COMPOUND: [], BASE_PROPERTY: [], RELATION: []}).astype(str)
+    return pd.DataFrame(
+        {COMPOUND: [], BASE_PROPERTY: [], RELATION: [], DIRECTION: []}
+    ).astype(str)
 
 
 def _base_properties(frame: pd.DataFrame, assay_column: str) -> pd.Series:
@@ -282,6 +346,7 @@ def _triples(frame: pd.DataFrame, assay_column: str) -> pd.DataFrame:
             else ""
         ),
     })
+    out[DIRECTION] = [direction_of(value) for value in out[RELATION]]
     return out.reset_index(drop=True)
 
 
@@ -344,6 +409,35 @@ def unordered_pair_key(pairs: pd.DataFrame) -> pd.Series:
     return both.min(axis=1) + "|" + both.max(axis=1)
 
 
+def _entry(
+    record: CensoredMeasurements,
+    base: str,
+    scale: str | None,
+    measured: frozenset[str],
+    pairs: pd.DataFrame,
+    indexed: bool,
+) -> dict:
+    """One report entry, for an indexed property or an unindexed assay."""
+    lost = record.censored_only(base)
+    distinct, rows = _pair_counts(pairs, measured, lost)
+    directions = record.directions(base)
+    return {
+        "base_property": base,
+        "scale": scale,
+        "indexed": indexed,
+        "measurements_seen": int(record.seen_by_property.get(base, 0)),
+        "censored": directions["below"] + directions["above"],
+        "censored_below": directions["below"],
+        "censored_above": directions["above"],
+        "excluded_other": directions["other"],
+        "compounds_censored_only": len(lost),
+        "compounds_excluded_other_only": len(record.excluded_other_only(base)),
+        "compounds_measured": len(measured),
+        "pairs": distinct,
+        "pair_rows": rows,
+    }
+
+
 def summarise(
     record: CensoredMeasurements,
     property_names: Sequence[str],
@@ -368,58 +462,94 @@ def summarise(
     for name in property_names:
         base, scale = property_scaling.split_scale(name)
         measured = frozenset(str(c) for c in measured_by_property.get(name, ()))
-        lost = record.censored_only(base)
-        distinct, rows = _pair_counts(pairs, measured, lost)
-        directions = record.directions(base)
-        out[str(name)] = {
-            "base_property": base,
-            "scale": scale,
-            "measurements_seen": int(record.seen_by_property.get(base, 0)),
-            "censored": int(directions["below"] + directions["above"]
-                            + directions["other"]),
-            "censored_below": directions["below"],
-            "censored_above": directions["above"],
-            "censored_other": directions["other"],
-            "compounds_censored_only": len(lost),
-            "compounds_measured": len(measured),
-            "pairs": distinct,
-            "pair_rows": rows,
-        }
+        out[str(name)] = _entry(record, base, scale, measured, pairs, indexed=True)
     return out
 
 
+def summarise_unindexed(
+    record: CensoredMeasurements,
+    property_names: Sequence[str],
+    pairs: pd.DataFrame,
+) -> dict[str, dict]:
+    """Figures for assays that reached the graph as no property at all.
+
+    An assay every one of whose measurements was excluded has no column in the
+    properties file, so ``mmpdb index`` never sees it, there is no
+    ``property_name`` row for it and :func:`summarise` -- which walks the
+    database's own property names -- cannot report it. That is the *worst* case
+    the report exists to describe, and it was the one case missing from it: the
+    totals counted the rows while the per-property section passed over the
+    assay in silence.
+
+    Keyed on the base property, in a section of its own, and carrying
+    ``scale: null`` with ``indexed: false``. No property name, node or scale is
+    invented for an assay the graph does not hold; what is reported is the
+    exclusions, and the pairs that would have been usable had the assay been
+    readable -- which is none of them, every member being without a value.
+    """
+    indexed = {property_scaling.split_scale(name)[0] for name in property_names}
+    return {
+        base: _entry(record, base, None, frozenset(), pairs, indexed=False)
+        for base in record.base_properties
+        if base not in indexed
+    }
+
+
 def report_payload(
-    record: CensoredMeasurements, properties: Mapping[str, dict]
+    record: CensoredMeasurements,
+    properties: Mapping[str, dict],
+    unindexed: Mapping[str, dict] | None = None,
 ) -> dict:
     """The censoring report, as JSON-ready data.
 
     Shaped like :func:`mmp_kg.utils.property_scaling.scaling_report`, which is
     the established pattern for a report written beside the properties file.
+
+    ``unindexed`` holds the assays the build indexed no property for, keyed by
+    base property; see :func:`summarise_unindexed`. Always present, empty where
+    every assay kept at least one measurement.
     """
     return {
         "policy": "strict" if record.strict else "default",
         "totals": record.totals(),
         "properties": {name: dict(entry) for name, entry in sorted(properties.items())},
+        "unindexed_properties": {
+            name: dict(entry) for name, entry in sorted((unindexed or {}).items())
+        },
         "note": (
             "A censored measurement is a detection-limit threshold, not a "
             "value, and is excluded before indexing; nothing here is imputed. "
-            "'blocked_by_censoring' counts pairs whose every unmeasured member "
-            "had only a censored result, so censoring alone is why the pair "
-            "contributes nothing; 'blocked_with_a_censored_member' also counts "
-            "pairs whose other member was never measured for the property, so "
-            "it is the wider figure. Counts repeat across the scales of one "
-            "assay because censoring is a property of the measurement."
+            "'censored' counts the bounded rows alone; 'excluded_other' counts "
+            "the further rows the exact-value policy removed ('~', '!=', and "
+            "under the strict policy a row with no relation), which are not "
+            "evidence of a detection limit and take no part in the pair "
+            "counts. 'blocked_by_censoring' counts pairs whose every unmeasured "
+            "member had only a bounded result, so censoring alone is why the "
+            "pair contributes nothing; 'blocked_with_a_censored_member' also "
+            "counts pairs whose other member was never measured for the "
+            "property, so it is the wider figure. Counts repeat across the "
+            "scales of one assay because censoring is a property of the "
+            "measurement. 'unindexed_properties' holds assays the build "
+            "indexed no property for at all, which carry no graph node or "
+            "scale. These counts size a potential selection bias; they do not "
+            "measure its direction or correct any statistic."
         ),
     }
 
 
-def log_property_losses(record: CensoredMeasurements, properties: Mapping[str, dict]) -> None:
+def log_property_losses(
+    record: CensoredMeasurements,
+    properties: Mapping[str, dict],
+    unindexed: Mapping[str, dict] | None = None,
+) -> None:
     """Say per property what censoring cost, at the point of export.
 
     One line per property that lost something, naming the pairs as well as the
     measurements: the measurements are countable before indexing, the pairs
     only afterwards, and it is the pairs that decide whether a statistic is
-    worth reading.
+    worth reading. An assay the build indexed no property for is named last and
+    said to be absent from the graph, that being the largest loss available and
+    the easiest to miss.
     """
     for name, entry in sorted(properties.items()):
         if not entry["censored"]:
@@ -433,4 +563,13 @@ def log_property_losses(record: CensoredMeasurements, properties: Mapping[str, d
             entry["pairs"][USABLE],
             entry["pairs"][BLOCKED_BY_CENSORING],
             entry["pairs"][BLOCKED_WITH_A_CENSORED_MEMBER],
+        )
+    for name, entry in sorted((unindexed or {}).items()):
+        _logger.warning(
+            "  %s: NOT INDEXED -- all %d measurement(s) were excluded (%d "
+            "censored, %d other), so the build holds no property for this "
+            "assay at all and %d pair(s) that censoring alone blocked have "
+            "nothing in the graph to hang from",
+            name, entry["measurements_seen"], entry["censored"],
+            entry["excluded_other"], entry["pairs"][BLOCKED_BY_CENSORING],
         )

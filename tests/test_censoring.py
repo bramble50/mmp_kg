@@ -128,7 +128,7 @@ def test_the_record_counts_the_directions_separately(tmp_path):
     }
     assert record.totals() == {
         "measurements_seen": 8, "censored": 3,
-        "below": 2, "above": 1, "other": 0,
+        "below": 2, "above": 1, "excluded_other": 0,
     }
 
 
@@ -227,7 +227,8 @@ def test_a_pair_is_blocked_by_censoring_only_when_censoring_is_the_whole_gap(
     """
     mmpdb = get_dbase("mmpdb", db_path=censored_pairs_mmpdb)
     record = _record_for(["C", "E"], measured=["A", "B"])
-    summary = mmpdb_utils.censoring_summary(mmpdb, record)
+    summary, unindexed = mmpdb_utils.censoring_summary(mmpdb, record)
+    assert unindexed == {}
 
     assert summary["p"]["pairs"] == {
         "usable": 1,
@@ -247,7 +248,9 @@ def test_pair_rows_and_distinct_pairs_are_counted_separately(delta_mmpdb):
         [(1, 1, 1.0)],
     )
     mmpdb = get_dbase("mmpdb", db_path=database)
-    summary = mmpdb_utils.censoring_summary(mmpdb, _record_for(["C"], measured=["A"]))
+    summary, _ = mmpdb_utils.censoring_summary(
+        mmpdb, _record_for(["C"], measured=["A"])
+    )
     assert summary["p"]["pairs"]["blocked_by_censoring"] == 1
     assert summary["p"]["pair_rows"]["blocked_by_censoring"] == 3
 
@@ -262,7 +265,9 @@ def test_every_property_is_reported_even_where_nothing_was_censored(
     null, which deletes whatever the relationship held.
     """
     mmpdb = get_dbase("mmpdb", db_path=censored_pairs_mmpdb)
-    summary = mmpdb_utils.censoring_summary(mmpdb, censoring.CensoredMeasurements.empty())
+    summary, _ = mmpdb_utils.censoring_summary(
+        mmpdb, censoring.CensoredMeasurements.empty()
+    )
     assert set(summary) == {"p"}
     entry = summary["p"]
     assert entry["censored"] == 0
@@ -413,7 +418,7 @@ def test_the_fixture_censoring_falls_on_the_clearance_assays(chembl_db, tmp_path
 
     assert record.totals() == {
         "measurements_seen": 11649, "censored": 732,
-        "below": 504, "above": 228, "other": 0,
+        "below": 504, "above": 228, "excluded_other": 0,
     }
     assert len(record.base_properties) == 6
     clearance = "3301370_CL_mL.min-1.g-1_Homo_sapiens"
@@ -421,3 +426,155 @@ def test_the_fixture_censoring_falls_on_the_clearance_assays(chembl_db, tmp_path
     assert record.seen_by_property[clearance] == 1102
     # Every censored measurement in this assay is the compound's only result.
     assert len(record.censored_only(clearance)) == 358
+
+
+# ------------------------- censoring against other exclusions
+def _relation_frame(relation, assay="1 CL none none") -> pd.DataFrame:
+    """Two compounds on one assay, the second carrying ``relation``."""
+    return pd.DataFrame([
+        {"molregno": "A", "standard_relation": "=", "standard_value": 1.0,
+         "assay_concat": assay},
+        {"molregno": "B", "standard_relation": relation, "standard_value": 2.0,
+         "assay_concat": assay},
+    ])
+
+
+def test_a_null_relation_dropped_by_strict_mode_is_not_censoring(tmp_path):
+    """Strict mode removes most of ChEMBL, and none of it for being bounded.
+
+    An exact measurement carries a null relation in this dataset; strict mode
+    excludes it, which is documented behaviour. It is not evidence of a
+    detection limit, and counting it as one attributed blocked pairs to an
+    assay window that was never reached.
+    """
+    settings = Settings(temp_dir=tmp_path, require_exact_relation=True)
+    record = censoring.CensoredMeasurements.from_assay_data(
+        _relation_frame(None), settings
+    )
+    assert record.directions("1_CL_none_none") == {
+        "below": 0, "above": 0, "other": 1,
+    }
+    assert record.censored_only("1_CL_none_none") == frozenset()
+    assert record.excluded_other_only("1_CL_none_none") == {"B"}
+    assert record.totals()["censored"] == 0
+    assert record.totals()["excluded_other"] == 1
+
+
+def test_an_approximate_relation_is_not_censoring_either(tmp_path):
+    """The default policy drops '~' and '!=' as inexact, not as bounded."""
+    settings = Settings(temp_dir=tmp_path)
+    for relation in ("~", "!="):
+        record = censoring.CensoredMeasurements.from_assay_data(
+            _relation_frame(relation), settings
+        )
+        assert record.censored_only("1_CL_none_none") == frozenset(), relation
+        assert record.totals()["censored"] == 0, relation
+        assert record.totals()["excluded_other"] == 1, relation
+
+
+def test_an_inexact_relation_blocks_no_pair_by_censoring(delta_mmpdb, tmp_path):
+    """The pair counts must not move for an exclusion that is not a bound."""
+    database = delta_mmpdb(["A", "B"], [(1, 1, 2, 1)], ["1_CL_none_none"],
+                           [(1, 1, 1.0)])
+    mmpdb = get_dbase("mmpdb", db_path=database)
+    for settings, relation in (
+        (Settings(temp_dir=tmp_path, require_exact_relation=True), None),
+        (Settings(temp_dir=tmp_path), "~"),
+    ):
+        record = censoring.CensoredMeasurements.from_assay_data(
+            _relation_frame(relation), settings
+        )
+        properties, _ = mmpdb_utils.censoring_summary(mmpdb, record)
+        entry = properties["1_CL_none_none"]
+        assert entry["pairs"]["blocked_by_censoring"] == 0, relation
+        assert entry["pairs"]["blocked_with_a_censored_member"] == 0, relation
+        assert entry["excluded_other"] == 1, relation
+        assert entry["compounds_excluded_other_only"] == 1, relation
+
+    # And a real bound on the same pair does block it.
+    record = censoring.CensoredMeasurements.from_assay_data(
+        _relation_frame("<"), Settings(temp_dir=tmp_path)
+    )
+    properties, _ = mmpdb_utils.censoring_summary(mmpdb, record)
+    assert properties["1_CL_none_none"]["pairs"]["blocked_by_censoring"] == 1
+
+
+# ----------------------------- assays that lost every measurement
+def test_an_assay_that_lost_everything_is_still_reported(delta_mmpdb, tmp_path):
+    """The worst case was the one case the per-property section omitted.
+
+    An assay whose every measurement was censored has no column in the
+    properties file, so ``mmpdb index`` never sees it and there is no
+    ``property_name`` row to key a report entry on. The totals counted its rows
+    while the per-property section passed over it in silence.
+    """
+    # Assay A is measured exactly for both compounds; assay B has only bounds.
+    assay_data = pd.DataFrame([
+        {"molregno": "A", "standard_relation": None, "standard_value": 1.0,
+         "assay_concat": "1 A none none"},
+        {"molregno": "B", "standard_relation": None, "standard_value": 2.0,
+         "assay_concat": "1 A none none"},
+        {"molregno": "A", "standard_relation": "<", "standard_value": 3.0,
+         "assay_concat": "2 B none none"},
+        {"molregno": "B", "standard_relation": ">", "standard_value": 150.0,
+         "assay_concat": "2 B none none"},
+    ])
+    settings = Settings(temp_dir=tmp_path)
+    record = censoring.CensoredMeasurements.from_assay_data(assay_data, settings)
+
+    # The built database holds assay A only, exactly as mmpdb index would.
+    database = delta_mmpdb(["A", "B"], [(1, 1, 2, 1)], ["1_A_none_none"],
+                           [(1, 1, 1.0), (2, 1, 2.0)])
+    mmpdb = get_dbase("mmpdb", db_path=database)
+    properties, unindexed = mmpdb_utils.censoring_summary(mmpdb, record)
+
+    assert set(properties) == {"1_A_none_none"}
+    assert set(unindexed) == {"2_B_none_none"}
+    entry = unindexed["2_B_none_none"]
+    assert entry["censored"] == 2
+    assert entry["censored_below"] == 1 and entry["censored_above"] == 1
+    assert entry["compounds_censored_only"] == 2
+    assert entry["pairs"]["usable"] == 0
+    assert entry["pairs"]["blocked_by_censoring"] == 1
+    # No graph node or scale is invented for an assay the build does not hold.
+    assert entry["indexed"] is False
+    assert entry["scale"] is None
+    assert properties["1_A_none_none"]["indexed"] is True
+
+    payload = censoring.report_payload(record, properties, unindexed)
+    assert payload["totals"]["censored"] == 2
+    assert "2_B_none_none" in payload["unindexed_properties"]
+    assert "2_B_none_none" not in payload["properties"]
+
+
+def test_the_log_names_an_assay_the_build_holds_no_property_for(
+    tmp_path, caplog
+):
+    settings = Settings(temp_dir=tmp_path)
+    record = censoring.CensoredMeasurements.from_assay_data(
+        pd.DataFrame([
+            {"molregno": "A", "standard_relation": "<", "standard_value": 3.0,
+             "assay_concat": "2 B none none"},
+        ]),
+        settings,
+    )
+    unindexed = censoring.summarise_unindexed(
+        record, [], pd.DataFrame({"compound1": [], "compound2": [], "pair_key": []})
+    )
+    with caplog.at_level(logging.WARNING, logger="mmp_kg.utils.censoring"):
+        censoring.log_property_losses(record, {}, unindexed)
+    assert any(
+        "2_B_none_none: NOT INDEXED" in r.getMessage() for r in caplog.records
+    ), [r.getMessage() for r in caplog.records]
+
+
+def test_the_unindexed_section_is_present_and_empty_when_every_assay_survived(
+    censored_pairs_mmpdb,
+):
+    mmpdb = get_dbase("mmpdb", db_path=censored_pairs_mmpdb)
+    record = _record_for(["C", "E"], measured=["A", "B"])
+    properties, unindexed = mmpdb_utils.censoring_summary(mmpdb, record)
+    assert unindexed == {}
+    assert censoring.report_payload(record, properties, unindexed)[
+        "unindexed_properties"
+    ] == {}

@@ -27,13 +27,18 @@ Censored measurements are counted and reported
   censored (6.3%) -- but 358 of 1,102 (32.5%) for assay 3301370, human liver
   microsome clearance, and nothing at all for nine of the fifteen assays.
 - **Why it matters, as the documentation now states.** A matched pair needs a
-  value for both compounds, and a transformation that pushes a compound out of
-  the assay's window is a transformation that worked -- for clearance, low is
-  the good outcome. The pairs removed are therefore disproportionately the ones
-  with the largest effect in either direction, so effect sizes are compressed
-  towards zero, variance is understated, and a rule reports "insufficient
-  evidence" exactly where the evidence was strongest. This is selection on the
-  outcome, not missing data at random.
+  value for both compounds, and whether a pair survives depends on where its two
+  measurements fell -- the quantity the statistics are about. For clearance low
+  is the good outcome, so a transformation pushing a compound below the floor
+  produces a pair that vanishes, and the same holds at the ceiling. This is
+  selection on the outcome, not missing data at random, and an affected rule's
+  statistics are computed over a subset chosen partly by the outcome. The
+  **direction and size of the resulting bias are not claimed**: truncation
+  bounds the measurements rather than the paired differences, discarding pairs
+  whose difference was near zero can raise the mean magnitude of what remains,
+  and a pair with both members censored has no knowable delta and so gives no
+  direction. What a corrected ``p_value`` would have been is unknown from these
+  counts.
 - For ``3301370_CL_mL.min-1.g-1_Homo_sapiens``, measured on this build: 693
   unordered pairs usable (9,030 ``pair`` rows) against 920 that censoring alone
   made unusable (11,700 rows) and 1,775 with a censored member (19,926 rows).
@@ -67,6 +72,22 @@ Censored measurements are counted and reported
   earlier export's figures sitting beside these CSVs, with nothing in them to
   say which dataset they describe, would be read as these. This is the case
   ``provenance.empty_document_frames`` exists for, answered the same way.
+- **Threshold censoring is reported apart from the policy's other
+  exclusions.** A row rejected for carrying ``~`` or ``!=``, or -- under
+  ``MMPKG_REQUIRE_EXACT_RELATION=1`` -- for carrying no relation at all, is not
+  evidence of a detection limit. Censored-only compounds, and therefore the
+  blocked-pair counts, are now derived from ``<``/``<=``/``<<`` and
+  ``>``/``>=``/``>>`` alone; the remaining exclusions are kept and reported as
+  ``excluded_other``. Before this, strict mode counted a null-relation row as
+  censored and could report a pair as blocked by censoring with neither
+  endpoint at a bound.
+- **An assay that lost every measurement is reported too.** Such an assay is
+  removed before the pivot, so mmpdb never indexes it and no property node
+  exists to iterate over; its exclusions counted towards the totals while its
+  per-assay figures vanished -- exactly the 100%-censored case the report is
+  for. These now appear under ``unindexed_properties``, with ``indexed: false``
+  and a null scale, carrying their direction counts and blocked pairs without
+  inventing graph nodes or a scale for them.
 
 Scaffolds: the part of a matched pair that does not change
 ----------------------------------------------------------
