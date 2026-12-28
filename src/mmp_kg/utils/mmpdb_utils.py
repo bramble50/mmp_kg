@@ -48,6 +48,12 @@ PARENT_GAP_QUERY = "get_environment_parent_gaps"
 CONSTANT_GAP_QUERY = "get_pairs_with_unresolvable_constants"
 #: The per-``pair``-row export, which the constant check guards.
 MEASURED_PAIR_QUERY = "get_compound_measured_pair_edges"
+#: The measured values, and the query that finds a compound measured twice for
+#: one property. Such a row is refused before the export, because HAS_PROPERTY
+#: is keyed on the compound, the property and the document set, so the second
+#: row would replace the first value in place.
+PROPERTY_EDGE_QUERY = "get_compound_property_edges"
+DUPLICATE_PROPERTY_QUERY = "get_duplicate_compound_properties"
 
 # Graph elements exported from the mmpdb database, in load order.
 # ``query`` names a template in mmp_kg.connectors.mmpdb_sql.QUERIES.
@@ -57,6 +63,12 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     {"kind": "nodes", "label": "Compound", "query": "get_compound_nodes", "key": "public_id"},
     {"kind": "nodes", "label": "Fragment", "query": "get_fragment_nodes", "key": "smiles"},
     {"kind": "nodes", "label": "Environment", "query": "get_environment_nodes", "key": "smarts"},
+    # One node per ``property_name`` row. ``scale_column`` names the column
+    # ``property_scaling.annotate_property_scale`` splits into
+    # ``base_property`` and ``scale``; this frame's property name is its key,
+    # where every other frame carries it as ``property_name``.
+    {"kind": "nodes", "label": "Property", "query": "get_property_nodes",
+     "key": "name", "scale_column": "name"},
     {"kind": "edges", "type": "IS_MMP_OF", "query": "get_compound_compound_edges",
      "start": "Compound", "end": "Compound"},
     # One per ``pair`` row, against IS_MMP_OF's one per unordered pair. Directed,
@@ -64,6 +76,10 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     # after the Compound nodes above, so both endpoints exist.
     {"kind": "edges", "type": "MEASURED_PAIR", "query": "get_compound_measured_pair_edges",
      "start": "Compound", "end": "Compound"},
+    # The measurements themselves, one per ``compound_property`` row. Loaded
+    # after the Compound and Property nodes above, so both endpoints exist.
+    {"kind": "edges", "type": "HAS_PROPERTY", "query": "get_compound_property_edges",
+     "start": "Compound", "end": "Property"},
     {"kind": "edges", "type": "IS_FRAGMENT_OF", "query": "get_compound_fragment_edges",
      "start": "Compound", "end": "Fragment"},
     {"kind": "edges", "type": "IS_IN_ENVIRONMENT", "query": "get_fragment_environment_edges",
@@ -844,6 +860,63 @@ def require_resolvable_constants(mmpdb) -> None:
     )
 
 
+class DuplicateMeasurement(ValueError):
+    """A compound holds more than one value for one property.
+
+    ``HAS_PROPERTY`` is keyed on the compound, the property and the build's
+    document set, so two such rows reach the same ``MERGE`` and the second
+    ``SET`` replaces the first value in place. The loader cannot catch it: it
+    counts the input rows whose endpoints matched, and both rows match, so the
+    load reports itself complete while the graph holds one number.
+
+    Raised before the export, like :class:`UnresolvableConstant`, because
+    choosing between the two values is a decision about the data and not one
+    this pipeline can make. Where a mean is wanted, that is what
+    :func:`write_properties_file` already computes before ``mmpdb index`` is
+    run; where the rows disagree because they came from different documents,
+    the documents should be built separately so each value carries its own
+    ``document_key``.
+    """
+
+
+def require_unique_measurements(mmpdb) -> None:
+    """Raise unless each compound holds one value per property.
+
+    mmpdb's schema indexes ``(compound_id, property_name_id)`` but does not make
+    it unique, so a database loaded by other means -- ``mmpdb loadprops`` run
+    twice over overlapping files, for instance -- can hold two rows for one key.
+    This pipeline's own properties file cannot produce one: it is pivoted to a
+    single value per (compound, property) before ``mmpdb index`` sees it. The
+    CHEMBL3301361 build holds 19,284 rows and 19,284 distinct keys.
+    """
+    duplicates = mmpdb.make_query(DUPLICATE_PROPERTY_QUERY)
+    if duplicates.empty:
+        _logger.info(
+            "Compound properties: every compound holds at most one value per "
+            "property, so no measurement can overwrite another"
+        )
+        return
+    first = duplicates.iloc[0]
+    named = ", ".join(
+        f"{row.public_id}/{row.property_name} ({row.rows_held} rows)"
+        for row in duplicates.head(20).itertuples()
+    )
+    raise DuplicateMeasurement(
+        f"{len(duplicates)} (compound, property) pair(s) hold more than one "
+        f"compound_property row, so one value would silently replace another in "
+        f"the HAS_PROPERTY export, which is keyed on the compound, the property "
+        f"and the document set. First: compound {first['public_id']} "
+        f"(compound_id {first['compound_id']}) holds {first['rows_held']} rows "
+        f"for {first['property_name']!r} (property_name_id "
+        f"{first['property_name_id']}), from {first['lowest_value']} to "
+        f"{first['highest_value']}. Affected: {named}"
+        f"{' ...' if len(duplicates) > 20 else ''}. Resolve the duplicates in "
+        f"the database -- this pipeline's own properties file holds one value "
+        f"per compound and property, so rebuild with create_graph, or build the "
+        f"documents separately so each value carries its own document_key."
+    )
+
+
 def export_graph_elements(
     mmpdb_file: Path,
     settings: Settings | None = None,
@@ -869,10 +942,14 @@ def export_graph_elements(
         query = item["query"]
         _logger.info("Exporting %s ...", query)
         df = mmpdb.make_query(query)
-        # Statistics carry the written property name, which encodes the scale;
-        # splitting it here means the graph can be filtered on ``scale``
-        # instead of matching suffixes in Cypher.
-        df = property_scaling.annotate_property_scale(df)
+        # Statistics and measurements carry the written property name, which
+        # encodes the scale; splitting it here means the graph can be filtered
+        # on ``scale`` instead of matching suffixes in Cypher. ``scale_column``
+        # says which column holds the name where it is not ``property_name``:
+        # the Property nodes carry it as their key, ``name``.
+        df = property_scaling.annotate_property_scale(
+            df, item.get("scale_column", "property_name")
+        )
         frames[query] = df
 
     if PARENT_EDGE_QUERY in frames:
@@ -880,6 +957,9 @@ def export_graph_elements(
 
     if MEASURED_PAIR_QUERY in frames:
         require_resolvable_constants(mmpdb)
+
+    if PROPERTY_EDGE_QUERY in frames:
+        require_unique_measurements(mmpdb)
 
     if documents is not None:
         provenance.attach(frames, documents)
