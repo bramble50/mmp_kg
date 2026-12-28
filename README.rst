@@ -785,9 +785,20 @@ entry, because either could narrow the identity: a frame without
 declaring ``merge_keys``, both fell back to a pattern keyed on ``document_key``
 and the endpoints alone, merging a pair's properties into one relationship and
 reporting a complete load, each input row having matched its endpoints. The
-type is what the graph sees, so a spec cannot route around it. The default
-``MERGE_KEY_PROPERTIES`` stays filtered by the frame's columns, being a list
-for every relationship type at once.
+type is what the graph sees, so a spec cannot route around it.
+
+A spec entry's ``merge_keys`` **adds** to the identity rather than replacing
+it. A declaration that narrows the key does not narrow what the graph already
+holds: ``HAS_PROPERTY`` declared as ``("property_name",)`` was written as
+``MERGE (a)-[r:HAS_PROPERTY {property_name: row.property_name}]->(b)`` with
+``SET r.document_key = row.document_key`` after it, so two builds' measurements
+of one compound and property merged into the same relationship and the second
+replaced the first build's key *and* its value -- every input row having
+matched its endpoints, so again a complete-looking load. ``rule_key`` alone did
+the same to ``MMP_RULE_ENVIRONMENT``. The resolved key is therefore the type's
+required keys, then the entry's declared ones, then whichever of
+``MERGE_KEY_PROPERTIES`` the frame carries; that default list stays filtered by
+the frame's columns, being a list for every relationship type at once.
 
 Deltas and the rule statistics
 ------------------------------

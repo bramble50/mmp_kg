@@ -94,8 +94,14 @@ MERGE_KEY_PROPERTIES = (
 #: properties of one pair merged into a single relationship, the second
 #: ``SET`` replacing the first, and both inputs counted as written. The type is
 #: what the graph sees, so a spec cannot route around it.
+#: ``HAS_PROPERTY`` and ``MMP_RULE_ENVIRONMENT`` are here for the same reason,
+#: and because a declaration is *added* to the defaults rather than put in
+#: their place: the entry makes the key required -- present and non-null --
+#: instead of merely picked up when the frame happens to carry it.
 TYPE_MERGE_KEYS: dict[str, tuple[str, ...]] = {
     "PROPERTY_DELTA": ("property_name", provenance.DOCUMENT_KEY),
+    "HAS_PROPERTY": (provenance.DOCUMENT_KEY,),
+    "MMP_RULE_ENVIRONMENT": ("rule_key", provenance.DOCUMENT_KEY),
 }
 
 #: Relationship properties that accumulate rather than being replaced. A
@@ -1017,6 +1023,28 @@ def _required_merge_keys(item: dict) -> tuple[str, ...]:
     )))
 
 
+def _merge_keys_for(item: dict, properties: list[str]) -> list[str]:
+    """Every merge key this edge is written on, in pattern order.
+
+    The required keys -- the type's and the entry's -- and then whichever of
+    the defaults the frame carries. A spec entry's ``merge_keys`` **adds** to
+    the identity rather than replacing it, because a declaration that narrows
+    the key does not narrow what the graph holds: ``HAS_PROPERTY`` declared as
+    ``("property_name",)`` merged two builds' measurements of one compound into
+    one relationship, and ``document_key``, no longer part of the pattern, was
+    written by the following ``SET``, so the second build replaced the first
+    build's key *and* its value while every input row still matched its
+    endpoints. The same held for ``MMP_RULE_ENVIRONMENT`` declared as
+    ``("rule_key",)``. Only a key the frame cannot supply is dropped, as before.
+    """
+    keys = list(_required_merge_keys(item))
+    keys += [
+        key for key in MERGE_KEY_PROPERTIES
+        if key in properties and key not in keys
+    ]
+    return keys
+
+
 def _require_merge_keys(item: dict, frame: pd.DataFrame) -> None:
     """Refuse a frame that cannot supply a merge key this edge requires.
 
@@ -1131,22 +1159,18 @@ def load_frames(
             else:
                 # The UNATTRIBUTED fallback was applied above, before any write.
                 #
-                # The keys the type requires, plus any the spec entry
-                # declares -- the same list the preflight checked, so they are
-                # all present and non-null here. Taken by type as well as by
-                # entry because a spec that omits merge_keys must not fall back
-                # to the filtered default, which for a delta frame is
-                # document_key alone: every property of one pair would merge
-                # into a single relationship, and the loader's count -- of
-                # input rows whose endpoints matched, not of relationships
-                # written -- would report that as a complete load. The default
-                # list is still filtered by the frame, being a list for every
-                # relationship type at once.
-                declared = _required_merge_keys(item)
-                merge_keys = (
-                    list(declared) if declared
-                    else [k for k in MERGE_KEY_PROPERTIES if k in properties]
-                )
+                # The keys the type requires and the entry declares -- the
+                # same list the preflight checked, so they are all present and
+                # non-null here -- and then the defaults the frame carries.
+                # Taken by type as well as by entry because a spec that omits
+                # merge_keys must not fall back to the filtered default, which
+                # for a delta frame is document_key alone: every property of one
+                # pair would merge into a single relationship, and the loader's
+                # count -- of input rows whose endpoints matched, not of
+                # relationships written -- would report that as a complete load.
+                # A declaration adds to the identity rather than replacing it,
+                # for the reason given in _merge_keys_for.
+                merge_keys = _merge_keys_for(item, properties)
                 query = edge_query(
                     item["type"], item["start"], item["end"], properties, merge_keys
                 )

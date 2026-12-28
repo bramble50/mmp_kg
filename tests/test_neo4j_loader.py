@@ -2630,6 +2630,97 @@ def test_a_delta_frame_whose_property_name_is_null_is_refused(driver):
     assert _delta_rows(drv, settings) == []
 
 
+def test_a_declared_merge_key_adds_to_the_identity_rather_than_replacing_it(driver):
+    """A partial spec must not narrow what the graph already holds.
+
+    A caller declaring ``merge_keys=("property_name",)`` for ``HAS_PROPERTY``
+    means "the property is part of the identity too", not "the identity is the
+    property". Written as a replacement, ``document_key`` left the ``MERGE``
+    pattern for the following ``SET``, so each load matched the one
+    relationship already there and replaced both its key and its value: three
+    loads, one relationship, the last value. Two attributed builds first and an
+    unattributed row last, so the test fails if any of the three reaches
+    another.
+    """
+    drv, settings = driver
+    spec = (
+        {"kind": "edges", "type": "HAS_PROPERTY", "query": "partial_measurements",
+         "start": "Compound", "end": "Property",
+         "merge_keys": ("property_name",)},
+    )
+    for documents, raw, z in (([DOC_A], 3.34, 0.9587),
+                              ([DOC_A, DOC_B], 7.25, 1.5)):
+        frames = _measurement_frames(documents, raw, z)
+        neo4j_loader.load_frames(frames, settings, driver=drv)
+        neo4j_loader.load_frames(
+            {"partial_measurements": frames["get_compound_property_edges"]},
+            settings, driver=drv, spec=spec)
+    unattributed = _measurement_frames([DOC_A], 99.0, 99.0)[
+        "get_compound_property_edges"
+    ].drop(columns=["document_key", "documents"])
+    neo4j_loader.load_frames(
+        {"partial_measurements": unattributed}, settings, driver=drv, spec=spec)
+
+    assert _measurement_rows(drv, settings) == [
+        ("(unattributed)", "raw", 99.0),
+        ("(unattributed)", "z", 99.0),
+        (DOC_A, "raw", 3.34),
+        (DOC_A, "z", 0.9587),
+        (f"{DOC_A}+{DOC_B}", "raw", 7.25),
+        (f"{DOC_A}+{DOC_B}", "z", 1.5),
+    ]
+
+
+def test_a_partial_spec_keeps_a_statistics_document_key_too(driver):
+    """The same for ``MMP_RULE_ENVIRONMENT`` declared as ``("rule_key",)``.
+
+    ``rule_key`` is in the default list, so this one declares a key it would
+    have been given anyway and still lost ``document_key`` by declaring it.
+    """
+    drv, settings = driver
+    spec = (
+        {"kind": "edges", "type": "MMP_RULE_ENVIRONMENT", "query": "partial_rules",
+         "start": "Fragment", "end": "Fragment", "merge_keys": ("rule_key",)},
+    )
+    for documents, avg in (([DOC_A], 0.5), ([DOC_A, DOC_B], 1.25)):
+        frames = _document_frames(documents, avg)
+        neo4j_loader.load_frames(frames, settings, driver=drv)
+        neo4j_loader.load_frames(
+            {"partial_rules": frames["get_fragment_fragment_edges"]},
+            settings, driver=drv, spec=spec)
+    unattributed = _document_frames([DOC_A], 99.0)[
+        "get_fragment_fragment_edges"
+    ].drop(columns=["document_key", "documents"])
+    neo4j_loader.load_frames(
+        {"partial_rules": unattributed}, settings, driver=drv, spec=spec)
+
+    assert _rule_rows(drv, settings) == [
+        ("(unattributed)", 99.0),
+        (DOC_A, 0.5),
+        (f"{DOC_A}+{DOC_B}", 1.25),
+    ]
+
+
+def test_the_declared_keys_are_added_to_the_defaults_the_frame_carries(driver):
+    """The resolution itself, without a graph: what a spec declares and what
+    the type requires, and then every default the frame holds."""
+    item = {"kind": "edges", "type": "MEASURED_PAIR", "query": "q",
+            "start": "Compound", "end": "Compound",
+            "merge_keys": ("property_name",)}
+    keys = neo4j_loader._merge_keys_for(
+        item, ["start_id", "end_id", "property_name", "constant",
+               "rule_environment_key", provenance.DOCUMENT_KEY, "value"])
+
+    assert sorted(keys) == sorted([
+        "property_name", "constant", "rule_environment_key",
+        provenance.DOCUMENT_KEY,
+    ])
+    # A default the frame does not carry is still dropped, as before.
+    assert neo4j_loader._merge_keys_for(item, ["start_id", "end_id"]) == [
+        "property_name"
+    ]
+
+
 def test_a_frame_with_none_of_the_default_merge_keys_still_loads(driver, tiny_frames):
     """Only *declared* keys are required. ``MERGE_KEY_PROPERTIES`` is a list
     for every relationship type at once, so a frame carrying none of them --
