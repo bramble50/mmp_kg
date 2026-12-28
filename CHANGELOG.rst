@@ -69,6 +69,17 @@ Censored pairs reach the graph
   nothing -- while the smallest limit would claim a fall, treating two separate
   observations as constraints on one identical value. One strict row makes the
   bound on the mean strict.
+- **A direction is proved on the scale the relationship is for**, not in the
+  raw data. The transforms are non-decreasing, so a raw inequality usually
+  carries over, but they are not all injective: ``log10`` sends a non-positive
+  value to NaN and ``logit`` clips the fraction 0.1% either side, so two
+  distinct percentages below 0.1% are one number on the ``log`` and ``z``
+  scales. An exact 0.08% against ``<0.05%`` is a fall in the raw data and no
+  fall on the other two, and the three relationships now count it accordingly;
+  claiming one on all three would contradict what ``avg`` means on them. New
+  ``property_scaling.is_order_faithful``, and the measurement record carries
+  the transform each property was resolved to. ``censored_pairs`` itself is the
+  same on every scale -- a missing value is missing whatever the units.
 - **A censored relationship supersedes the statistics it lands on**, writing
   every one of them as an explicit null rather than leaving it. Within a build
   the two frames share no key, so the only relationship a ``count = 0`` row can

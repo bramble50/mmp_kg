@@ -179,6 +179,15 @@ class CensoredMeasurements:
     #: it decides what counts as censored, so a report is not comparable
     #: between the two policies.
     strict: bool = False
+    #: The transform each base property is indexed on, as
+    #: :func:`mmp_kg.utils.property_scaling.resolve_transforms` chose it for
+    #: this run. Recorded because a bound that proves a difference in the raw
+    #: data does not always prove one on the scale the property is indexed on:
+    #: see :func:`mmp_kg.utils.censored_edges.pair_directions`. Empty where the
+    #: record was built without the assay data's type and unit columns, which
+    #: the resolution reads; a consumer then has to treat the transform as
+    #: unknown rather than as the identity.
+    transforms: Mapping[str, str] = field(default_factory=dict)
 
     @classmethod
     def empty(cls) -> CensoredMeasurements:
@@ -192,6 +201,7 @@ class CensoredMeasurements:
         censored: pd.DataFrame,
         strict: bool = False,
         assay_column: str = "assay_concat",
+        transforms: Mapping[str, str] | None = None,
     ) -> CensoredMeasurements:
         """Build the record from the two halves
         :func:`mmp_kg.utils.mmpdb_utils.split_censored_measurements` returned.
@@ -219,6 +229,7 @@ class CensoredMeasurements:
         return cls(
             frame=frame,
             measured=measured,
+            transforms=dict(transforms or {}),
             exact=exact_values,
             seen=seen,
             seen_by_property=seen_by_property,
@@ -260,8 +271,18 @@ class CensoredMeasurements:
         kept, censored = mmpdb_utils.split_censored_measurements(
             assay_data, settings
         )
+        # Resolved from the same frame and overrides the properties writer
+        # resolves them from, so the record and the build cannot disagree about
+        # which scale a property is indexed on.
+        transforms = {
+            property_scaling.sanitise_property_name(str(name)): transform
+            for name, transform in property_scaling.resolve_transforms(
+                assay_data, settings.property_transforms
+            ).items()
+        }
         return cls.from_split(
-            kept, censored, strict=settings.require_exact_relation
+            kept, censored, strict=settings.require_exact_relation,
+            transforms=transforms,
         )
 
     @property

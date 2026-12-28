@@ -319,6 +319,7 @@ def pair_directions(
     exact: Mapping[str, float],
     upper: Mapping[str, float],
     lower: Mapping[str, float],
+    transform: str = property_scaling.IDENTITY,
 ) -> pd.Series:
     """Which way each pair row can be proved to have moved, or ``no_direction``.
 
@@ -341,9 +342,25 @@ def pair_directions(
     two equal exact values are no change -- which is why a pair needs a strict
     bound on one side, not merely a censored member, before equality counts as
     movement.
+
+    ``transform`` is the scale the relationship being counted is on, and the
+    comparison is made **there**, not in the raw data, because that is the
+    scale its ``avg`` would have been signed in. The transforms are
+    non-decreasing, so a raw inequality carries over -- but they are not all
+    injective: ``log10`` sends a non-positive value to NaN and ``logit`` clips
+    the fraction, so two distinct raw percentages below 0.1% are one number on
+    the ``log`` and ``z`` scales. Where the transform collapses the two sides
+    the raw difference is not a difference there, and nothing is claimed; see
+    :func:`mmp_kg.utils.property_scaling.is_order_faithful`.
     """
     def side(column: str, bounds: Mapping[str, object]) -> tuple[pd.Series, pd.Series]:
-        """The column's limit on this side, and whether that limit is strict."""
+        """The column's limit on this side, on ``transform``'s scale.
+
+        Returns the transformed limit, and whether a strict raw bound is still
+        strict there -- which it is only where the transform is faithful at
+        that value, since a strict inequality across a flat stretch of the
+        transform becomes an equality on the scale.
+        """
         values = pairs[column].map(exact)
         fallback = pairs[column].map(
             {key: _limit(bound) for key, bound in bounds.items()}
@@ -352,9 +369,13 @@ def pair_directions(
             {key: _is_strict(bound) for key, bound in bounds.items()}
         )
         # An exact value wins over a bound, and is never strict.
+        raw = values.where(values.notna(), fallback)
+        scaled = property_scaling.apply_transform(raw, transform)
+        faithful = property_scaling.is_order_faithful(raw, transform)
         return (
-            values.where(values.notna(), fallback),
-            strict.where(values.isna(), False).fillna(False).astype(bool),
+            scaled,
+            (strict.where(values.isna(), False).fillna(False).astype(bool)
+             & faithful.fillna(False)),
         )
 
     to_ceiling, to_ceiling_strict = side("compound2", upper)
@@ -364,7 +385,9 @@ def pair_directions(
 
     # Proved down when the most the 'to' side can be is *less* than the least
     # the 'from' side can be -- or no more than it, with one of the two bounds
-    # excluding the point they meet at. Up is the mirror image.
+    # excluding the point they meet at. Up is the mirror image. Both are read
+    # on the transformed scale, so a pair the transform collapses to one value
+    # compares equal with neither bound strict, and proves nothing.
     down = (to_ceiling < from_floor) | (
         (to_ceiling == from_floor) & (to_ceiling_strict | from_floor_strict)
     )
@@ -375,6 +398,23 @@ def pair_directions(
     out[up.fillna(False)] = INCREASE
     out[down.fillna(False)] = DECREASE
     return out
+
+
+def transform_for(record: censoring.CensoredMeasurements, property_name: str) -> str:
+    """The transform the named property's scale is indexed on.
+
+    The ``raw`` scale is the identity whatever the property. ``log`` and ``z``
+    share the transform the record resolved for the base property -- ``z``
+    being that scale standardised, which is affine with a positive scale and so
+    orders values exactly as ``log`` does. A property the record has no
+    transform for falls back to the identity, which is what the raw scale would
+    have given: the record is only without one when it was built from a frame
+    carrying no type or unit columns, which no pipeline run does.
+    """
+    base, scale = property_scaling.split_scale(property_name)
+    if scale == "raw":
+        return property_scaling.IDENTITY
+    return record.transforms.get(str(base), property_scaling.IDENTITY)
 
 
 def _limit(bound: object) -> float:
@@ -423,7 +463,8 @@ def blocked_pairs(
     if out.empty:
         return out.assign(direction=pd.Series(dtype="object"))
     out["direction"] = pair_directions(
-        out, _exact_by_compound(record, base), *_bounds(record, base)
+        out, _exact_by_compound(record, base), *_bounds(record, base),
+        transform_for(record, property_name),
     )
     return out
 
