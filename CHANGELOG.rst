@@ -52,6 +52,28 @@ Censored pairs reach the graph
   the three. Across the build the 49,260 censored pair rows split 14,943
   decrease, 15,093 increase and 19,224 no direction, which is itself why no
   direction is claimed for the bias: the loss is substantial at both tails.
+- **The inequality is read strictly.** ``<`` and ``>`` exclude their limit;
+  ``<=`` and ``>=``, which the policy also accepts
+  (``censoring.BELOW``/``ABOVE``), do not. An exact 3.0 against a partner
+  reported as ``<=3.0`` therefore proves nothing -- the two values may be
+  equal -- while ``<3.0`` proves a fall. Equality counts as movement only where
+  one of the two bounds excludes the point they meet at, and a bound passed as
+  a bare number rather than a ``Bound`` is read as non-strict, which proves
+  less rather than more. ChEMBL document 3301361 carries only ``<`` and ``>``,
+  so no figure in this release depends on it.
+- **A compound's replicate measurements are averaged**, as
+  ``write_properties_file`` averages them with ``aggfunc="mean"`` before
+  indexing. Reading the last row instead would judge a direction against a
+  value the build never indexed, and would change the counts when the input
+  rows arrived in a different order. Five compound/assay groups on this build
+  have disagreeing replicates, all in LogD7.4, which carries no censoring.
+- **Which transformations already have a statistic is read from the database**,
+  not inferred from the export's own frames. A caller selecting a spec without
+  ``get_fragment_fragment_edges`` would otherwise have every measured
+  transformation look unmeasured and be written a ``count = 0`` relationship,
+  which on load would overwrite a real ``count`` with nought and hide measured
+  evidence from the ``r.count > 0`` queries this release documents. New query
+  ``get_rule_environment_statistic_keys``.
 - New module ``mmp_kg.utils.censored_edges``. The censored relationships are a
   frame of their own writing the same relationship type, merged on the same key
   by the loader, rather than extra columns on the statistics frame: a missing

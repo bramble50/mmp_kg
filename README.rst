@@ -1769,14 +1769,21 @@ Three further properties split that total by what the bounds *prove*:
 ``censored_pairs_increase``       The value rose, on the same evidence
                                   reversed.
 ``censored_pairs_no_direction``   The bounds settle nothing: both members
-                                  against the same limit, or an exact value
+                                  against the same limit, an exact value
                                   inside it (1.0 against ``<3.0`` may have
-                                  gone either way).
+                                  gone either way), or two bounds that merely
+                                  touch without either excluding the point
+                                  they meet at.
 ================================= =============================================
 
 The three partition the total exactly. **This is not imputation.** A direction
 is an inequality the reported bounds entail -- 7.0 to ``<3.0`` fell, by more
-than 4.0 and by an unknown amount -- not a substituted value. No number is
+than 4.0 and by an unknown amount -- not a substituted value. The inequality is
+read strictly: ``<`` and ``>`` exclude their limit, ``<=`` and ``>=`` do not, so
+an exact 3.0 against a partner reported as ``<=3.0`` proves nothing at all
+while ``<3.0`` proves a fall. (ChEMBL document 3301361 carries only ``<`` and
+``>``, so the distinction changes no figure here; the policy accepts the
+others.) No number is
 invented for a censored measurement anywhere in the pipeline, and a direction
 count says nothing about magnitude. A compound bounded in *both* directions in
 the same assay contributes to none of the three: reading both of its limits as

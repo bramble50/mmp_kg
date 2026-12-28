@@ -103,6 +103,102 @@ def test_a_bound_that_does_not_settle_it_proves_nothing():
     assert _direction({"F": 1.0}, {"T": 3.0}, {}) == censored_edges.NO_DIRECTION
 
 
+# The three cases below came from review of this change; each is a direction
+# the first draft claimed on evidence that did not establish it.
+def test_a_non_strict_bound_that_only_touches_proves_nothing():
+    """``<=3`` against an exact 3.0 permits equality, so nothing fell.
+
+    The policy accepts ``<=`` and ``>=`` as well as ``<`` and ``>``
+    (``censoring.BELOW``, ``censoring.ABOVE``), and the first draft compared
+    with ``<=`` throughout, so a pair that merely touched its bound was counted
+    as a decrease.
+    """
+    touching = censored_edges.Bound(3.0, strict=False)
+    assert _direction({"F": 3.0}, {"T": touching}, {}) == censored_edges.NO_DIRECTION
+    assert _direction({"T": 3.0}, {}, {"F": touching}) == censored_edges.NO_DIRECTION
+    # ``<3`` on the same numbers does rule equality out.
+    strict = censored_edges.Bound(3.0, strict=True)
+    assert _direction({"F": 3.0}, {"T": strict}, {}) == censored_edges.DECREASE
+
+
+def test_a_non_strict_bound_still_proves_a_gap():
+    """``<=3`` against an exact 7.0 is a fall of at least 4.0."""
+    touching = censored_edges.Bound(3.0, strict=False)
+    assert _direction({"F": 7.0}, {"T": touching}, {}) == censored_edges.DECREASE
+
+
+def test_the_tightest_bound_keeps_its_strictness(tmp_path):
+    """Two rows at the same limit: the strict one is the tighter."""
+    record = _record([
+        ("B", FLOOR, 3.0, "<="),
+        ("B", FLOOR, 3.0, "<"),
+        ("C", FLOOR, 3.0, "<="),
+    ], tmp_path)
+    upper, _ = censored_edges._bounds(record, FLOOR_PROPERTY)
+    assert upper["B"] == censored_edges.Bound(3.0, strict=True)
+    assert upper["C"] == censored_edges.Bound(3.0, strict=False)
+
+
+def test_replicate_exact_values_are_averaged_as_the_build_averages_them(tmp_path):
+    """The direction must be read against the value mmpdb was actually given.
+
+    ``write_properties_file`` pivots replicates with ``aggfunc="mean"``, so a
+    compound measured at 1.0 and 9.0 is indexed as 5.0. Against a partner
+    reported as ``<7.0`` no decrease is provable; taking the last row (9.0)
+    instead would record one, and reversing the input rows would change the
+    count without changing the indexed data.
+    """
+    rows = [
+        ("A", FLOOR, 1.0, None),
+        ("A", FLOOR, 9.0, None),
+        ("C", FLOOR, 7.0, "<"),
+    ]
+    exact = censored_edges._exact_by_compound(
+        _record(rows, tmp_path), FLOOR_PROPERTY
+    )
+    assert exact == {"A": 5.0}
+    reversed_order = censored_edges._exact_by_compound(
+        _record(list(reversed(rows)), tmp_path), FLOOR_PROPERTY
+    )
+    assert reversed_order == exact
+
+    pairs = pd.DataFrame({"compound1": ["A"], "compound2": ["C"]})
+    direction = censored_edges.pair_directions(
+        pairs, exact, {"C": censored_edges.Bound(7.0, strict=True)}, {}
+    )
+    assert direction.iloc[0] == censored_edges.NO_DIRECTION
+
+
+def test_a_spec_without_the_statistics_frame_writes_no_count_zero_row(
+    delta_mmpdb, tmp_path
+):
+    """A transformation with a statistic must never get a ``count = 0`` row.
+
+    Which keys have a statistic is read from the database, not from the
+    export's own frames: a caller may select a spec omitting
+    ``get_fragment_fragment_edges``, and inferring it from the frames would
+    then make every measured transformation look unmeasured and write it a
+    ``count = 0`` relationship, whose load would overwrite its real ``count``
+    with nought.
+    """
+    record = _record([
+        ("A", FLOOR, 7.0, None),
+        ("B", FLOOR, 4.0, None),
+        ("C", FLOOR, 3.0, "<"),
+    ], tmp_path)
+    database = delta_mmpdb(
+        ["A", "B", "C"],
+        [(1, 1, 2, 1), (1, 1, 3, 1)],
+        [FLOOR_PROPERTY],
+        [(1, 1, 7.0), (2, 1, 4.0)],
+        statistics=[(1, 1, 1, -3.0)],
+    )
+    mmpdb = get_dbase("mmpdb", db_path=database)
+    frames: dict[str, pd.DataFrame] = {}  # the statistics frame was not exported
+    mmpdb_utils.attach_censored_edges(mmpdb, frames, record)
+    assert frames[censored_edges.CENSORED_EDGE_QUERY].empty
+
+
 def test_a_compound_bounded_both_ways_proves_nothing(tmp_path):
     """Reading both of its bounds as evidence would claim more than was measured."""
     record = _record([
