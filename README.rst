@@ -1713,7 +1713,12 @@ which is the question a query can act on. Both are now on
 
 **On the statistics that exist.** Every ``MMP_RULE_ENVIRONMENT`` relationship
 carries ``censored_pairs``, nought included, so ``count`` and the cost of
-getting it sit side by side. The worked example above reads ``count = 3,
+getting it sit side by side. The column has three readings: a positive number
+and nought both mean the build that wrote these statistics counted, and null
+means it did not -- an export run without a censoring record clears the
+columns rather than writing nought, because it cannot substantiate a figure,
+and must not leave an earlier build's figures attached to statistics it has
+just recomputed. The worked example above reads ``count = 3,
 num_pairs = 123, censored_pairs = 11``. ``avg``, ``std`` and ``p_value`` are
 untouched: they are what mmpdb computed over the pairs it had, and this does
 not correct them.

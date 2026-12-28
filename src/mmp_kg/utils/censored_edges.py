@@ -580,6 +580,27 @@ def _has_statistic(counts: pd.DataFrame, statistic_keys: pd.DataFrame) -> pd.Ser
     return pd.Series([pair in keyed for pair in pairs], index=counts.index)
 
 
+def clear_counts(measured: pd.DataFrame) -> pd.DataFrame:
+    """Write the censoring columns as nulls on a statistics frame, in place.
+
+    For an export that carried **no censoring record**: it cannot substantiate
+    any count, so it must publish none. Writing nought instead would assert
+    that nothing was blocked, and leaving the columns out would let an earlier
+    build's counts stay attached to statistics that this build recomputed --
+    counts whose pairs the new ``count`` and ``avg`` may already include.
+
+    Null is the third reading the columns were given a value on every
+    relationship to make available: ``0`` means counted and nothing was
+    blocked, a positive number means counted, and null means **not counted by
+    the build that wrote these statistics**.
+    """
+    if measured is None or measured.empty:
+        return measured
+    for name in (CENSORED_PAIRS, *DIRECTION_COLUMNS):
+        measured[name] = None
+    return measured
+
+
 def censored_edges(counts: pd.DataFrame) -> pd.DataFrame:
     """One relationship per (rule environment, property) with no statistics.
 
