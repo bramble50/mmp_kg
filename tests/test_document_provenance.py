@@ -530,6 +530,25 @@ def test_radii_are_still_stored_per_radius(built_mmpdb):
     assert per_rule.max() > 1, "radii have been aggregated away"
 
 
+def test_a_delta_carries_both_compounds_documents_and_the_build():
+    """``documents`` is the union of the two compounds', the delta being
+    computed from a value of each; ``document_key`` is the build's whole set,
+    because those values are a function of the build."""
+    frames = _full_export()
+    frames["get_compound_property_delta_edges"] = pd.DataFrame([
+        {"start_id": "1", "end_id": "2", "property_name": "P", "delta": -1.0},
+    ])
+    documents = provenance.BuildDocuments.from_assay_data(
+        [DOC_A, DOC_B], _assay_data(("1", DOC_A), ("2", DOC_B))
+    )
+    deltas = provenance.attach(frames, documents)["get_compound_property_delta_edges"]
+
+    assert sorted(deltas["documents"].iloc[0]) == sorted([DOC_A, DOC_B])
+    assert set(deltas["document_key"]) == {
+        provenance.document_key([DOC_A, DOC_B])
+    }
+
+
 def test_a_shared_scaffold_does_not_spread_documents_to_its_links():
     """A scaffold is shared by every compound that holds it -- 104 compounds
     for the most shared one in the CHEMBL3301361 build -- so unioning its
@@ -608,3 +627,16 @@ def test_a_measurement_claims_no_document_its_compound_lacks():
     assert set(measurements["document_key"]) == {
         provenance.document_key([DOC_A, DOC_B])
     }
+
+
+def test_the_delta_export_carries_provenance(built_mmpdb):
+    database, settings, assay_data = built_mmpdb
+    documents = provenance.BuildDocuments.from_assay_data([DOC_A], assay_data)
+    frames = mmpdb_utils.export_graph_elements(
+        database, settings, documents=documents
+    )
+
+    deltas = frames[mmpdb_utils.PAIR_DELTA_QUERY]
+    assert not deltas.empty
+    assert set(deltas["document_key"]) == {DOC_A}
+    assert deltas["documents"].map(tuple).unique().tolist() == [(DOC_A,)]

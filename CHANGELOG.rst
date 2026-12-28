@@ -667,6 +667,105 @@ Test fixture builder
   then deleted. mmpdb pairs two different compounds, so its own exports hold no
   such row, but a caller passing frames of its own can.
 
+Property deltas: what the transformation did to the measurement
+---------------------------------------------------------------
+
+- New relationship ``(:Compound)-[:PROPERTY_DELTA]->(:Compound)``, one per
+  (matched pair, property, document set), carrying ``base_property``, ``scale``,
+  ``delta``, ``property_name`` and ``document_key``. In the database built from
+  CHEMBL3301361 that is 53,599 relationships over 17,089 of the 21,481 matched
+  pairs, verified in the graph rather than taken from the loader's report.
+- ``get_compound_property_delta_edges`` in ``mmp_kg.connectors.mmpdb_sql`` joins
+  ``compound_property`` to itself over the two compounds of a ``pair`` row, one
+  row per property both compounds were measured for. A value-by-value
+  cross-check of the loaded relationships against that query returns 53,599 rows
+  on each side, identical.
+- **The direction is canonical, not mmpdb's.** The two ``public_id`` values are
+  compared as strings and the lower one leads, as for ``IS_MMP_OF``, and
+  ``delta`` is the head's value minus the tail's. A delta belongs to the
+  unordered pair; mmpdb's direction belongs to a ``pair`` row, of which one pair
+  has several. ``MEASURED_PAIR`` keeps mmpdb's direction and is unaffected.
+- **The deltas are deliberately not on** ``MEASURED_PAIR``. That relationship
+  exists per rule environment, constant and radius -- 264,432 of them for 21,481
+  pairs -- and a delta varies with none of the three. Writing it there would
+  store 753,054 values in place of 53,599, each repeated 14 times over on
+  average, and leave every read to de-duplicate first.
+- Keyed on ``property_name`` and ``document_key`` as well as its endpoints, so
+  one pair's several properties are several relationships and a rebuild replaces
+  a value rather than adding a second. The merge key comes from the spec entry
+  rather than the loader's global ``MERGE_KEY_PROPERTIES``, which would have
+  changed ``MMP_RULE_ENVIRONMENT``'s key as well.
+- A delta carrying no provenance at all takes the reserved ``(unattributed)``
+  key, as a statistic does, so it cannot merge into an attributed one. Which
+  relationships that applies to is declared rather than inferred from a
+  ``rule_key`` column, which a delta does not have:
+  ``provenance.DOCUMENT_KEYED_QUERIES`` for the export's own provenance, and
+  ``provenance.DOCUMENT_KEYED_TYPES`` for the loader's fallback. The loader
+  keys that fallback on the relationship **type**, with the old ``rule_key``
+  test kept beside it, because ``load_frames(spec=...)`` takes a frame under
+  any query name the caller likes -- an aliased frame writing ``PROPERTY_DELTA``
+  or ``MMP_RULE_ENVIRONMENT`` is the same relationship in the graph, and keyed
+  on its endpoints alone an unattributed row of it replaced both builds' values
+  (verified: two attributed builds came back as one relationship holding the
+  unattributed number).
+- An **ambiguous source measurement is refused before the export writes
+  anything**. mmpdb indexes ``(compound_id, property_name_id)`` on
+  ``compound_property`` without making it unique, so a database loaded by other
+  means can hold two values for one key: a compound at 2.5 and 4.5 against its
+  partner's 3.5 exports both -1.0 and +1.0 for the same (pair, property,
+  document set), the second ``SET`` replaces the first, and the loader counts
+  both as written because both rows matched their endpoints.
+  ``require_unique_measurements`` raises ``DuplicateMeasurement`` naming the
+  compound, the property and the range, and chooses between the values for
+  nobody. It runs for the delta export as well as the measurement export,
+  including a spec holding the deltas alone. This build: 19,284 rows, 19,284
+  distinct keys.
+- **A relationship's required merge keys are now required**, present and
+  non-null, before the first write (``MissingMergeKey``). They used to be
+  filtered by the frame's own columns, which silently narrowed the pattern: a
+  delta frame with no ``property_name`` merged on ``document_key`` and the
+  endpoints alone, collapsing a pair's properties into one relationship, and
+  reported a complete load because every input row matched its endpoints
+  (verified: 2 input rows reported written, 1 relationship in the graph holding
+  the later value).
+- Which keys those are is resolved from the **relationship type**
+  (``TYPE_MERGE_KEYS``) as well as from the spec entry's ``merge_keys``. A
+  caller's spec writing ``PROPERTY_DELTA`` without declaring any fell back to
+  the filtered default -- ``document_key`` alone for a delta frame -- so a
+  complete two-property frame lost one of them (verified: 2 reported written,
+  the second property's delta the only one held). The type is what the graph
+  sees, so a spec cannot route around it. The default
+  ``MERGE_KEY_PROPERTIES`` stays filtered by the frame's columns, being a list
+  for every relationship type at once.
+- The statistic-versus-delta headline counts **statistics, not categories**. One
+  statistic differing in both ``count`` and ``avg`` was added twice, reporting
+  "2 of 1 rule statistics do not agree"; the count is now the union of the two
+  masks plus the statistics with no deltas at all, with the category totals kept
+  in the parenthetical, and ``report_statistic_delta_agreement`` returns the
+  union as ``disagreeing``.
+- 4,392 of the 21,481 matched pairs (20.4%) share no measured property and so
+  carry no delta. ``report_pairs_without_deltas`` logs that count on every
+  export rather than letting it pass unremarked.
+- A missing delta is **ambiguous**, and this release does not resolve it.
+  ``drop_censored_measurements`` removes ``<``- and ``>``-qualified activities
+  before the properties file is written, so a compound can lack a value that was
+  measured, only measured as a bound. Nothing in the graph separates "never
+  measured" from "censored".
+- ``report_statistic_delta_agreement`` cross-checks mmpdb's rule statistics
+  against the deltas they were computed over. The two are loaded independently
+  -- the statistics from ``rule_environment_statistics``, the deltas from
+  ``compound_property`` -- and neither is derived from the other. On this build
+  all 674,873 statistics agree: same ``count``, and ``avg`` equal to the mean of
+  the deltas to within 1e-9 relative, the largest difference being exactly 0.
+  Most are over a single delta (median ``count`` 1, mean 1.12, maximum 261); the
+  165 computed over 20 or more agree exactly as well. A disagreement is logged
+  as a warning and does not stop the build.
+- One index, on ``PROPERTY_DELTA(base_property, scale, delta)``. An unanchored
+  lookup by property, scale and threshold cost 143,175 dbHits as a relationship
+  type scan and 849 as an index seek; the compound-anchored shape is 644 either
+  way, being served by the ``Compound.public_id`` constraint. The index built in
+  0.5 s.
+
 Version 0.2.0
 =============
 

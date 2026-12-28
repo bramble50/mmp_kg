@@ -178,12 +178,10 @@ def pair_mmpdb(tmp_path):
     return build
 
 
-#: The three tables ``get_property_nodes`` and ``get_compound_property_edges``
-#: read, as mmpdb declares them (mmpdblib/schema.sql). ``compound_property``
-#: has no UNIQUE constraint on (compound_id, property_name_id) in the schema;
-#: ``mmpdb index`` writes one row per pair all the same, which is what the
-#: export relies on and what a test can therefore break on purpose.
-_PROPERTY_SCHEMA = """
+#: The compound table, for a fixture that holds the property tables alone.
+#: :data:`_PROPERTY_SCHEMA` leaves it out so that it can also be layered onto a
+#: database :data:`_PAIR_SCHEMA` has already built.
+_COMPOUND_SCHEMA = """
 CREATE TABLE compound (
     id INTEGER PRIMARY KEY,
     public_id VARCHAR(255) NOT NULL UNIQUE,
@@ -191,6 +189,16 @@ CREATE TABLE compound (
     clean_smiles VARCHAR(255) NOT NULL,
     clean_num_heavies INTEGER NOT NULL
 );
+"""
+
+#: The property tables ``get_property_nodes``, ``get_compound_property_edges``
+#: and the delta export read, as mmpdb declares them (mmpdblib/schema.sql).
+#: ``compound_property`` has no UNIQUE constraint on
+#: (compound_id, property_name_id) in the schema; ``mmpdb index`` writes one row
+#: per pair all the same, which is what the export relies on and what a test can
+#: therefore break on purpose. ``value`` is NOT NULL, which is why a missing
+#: delta can only mean a missing row.
+_PROPERTY_SCHEMA = """
 CREATE TABLE property_name (
     id INTEGER PRIMARY KEY,
     name VARCHAR(255) NOT NULL UNIQUE
@@ -200,6 +208,19 @@ CREATE TABLE compound_property (
     compound_id INTEGER NOT NULL REFERENCES compound (id),
     property_name_id INTEGER NOT NULL REFERENCES property_name (id),
     value REAL NOT NULL
+);
+"""
+
+#: mmpdb's aggregate statistics, read by the delta-versus-statistic agreement
+#: check. Layered on a database :data:`_PAIR_SCHEMA` built, which holds the
+#: ``rule_environment`` table this references.
+_STATISTICS_SCHEMA = """
+CREATE TABLE rule_environment_statistics (
+    id INTEGER PRIMARY KEY,
+    rule_environment_id INTEGER NOT NULL REFERENCES rule_environment (id),
+    property_name_id INTEGER NOT NULL REFERENCES property_name (id),
+    count INTEGER NOT NULL,
+    avg FLOAT
 );
 """
 
@@ -220,7 +241,7 @@ def property_mmpdb(tmp_path):
     def build(public_ids, property_names, values, name="properties.mmpdb"):
         path = tmp_path / name
         with sqlite3.connect(path) as db:
-            db.executescript(_PROPERTY_SCHEMA)
+            db.executescript(_COMPOUND_SCHEMA + _PROPERTY_SCHEMA)
             db.executemany(
                 "INSERT INTO compound VALUES (?, ?, ?, ?, ?)",
                 [
@@ -236,6 +257,44 @@ def property_mmpdb(tmp_path):
                 "INSERT INTO compound_property (compound_id, property_name_id, "
                 "value) VALUES (?, ?, ?)",
                 list(values),
+            )
+        return path
+
+    return build
+
+
+@pytest.fixture
+def delta_mmpdb(pair_mmpdb, tmp_path):
+    """Build a minimal mmpdb holding pairs *and* the property values.
+
+    Call it with ``(public_ids, pairs, property_names, values)``, where
+    ``values`` are ``(compound_id, property_name_id, value)`` tuples and both
+    ids are 1-based positions in the two lists; ``statistics`` adds
+    ``(rule_environment_id, property_name_id, count, avg)`` rows for the
+    agreement check. Written directly rather than built by ``mmpdb index``,
+    because the point of these tests is to pin a chosen pair of values and the
+    sign of the difference between them, which a real build cannot be asked for.
+    """
+    import sqlite3
+
+    def build(public_ids, pairs, property_names, values, statistics=(),
+              name="deltas.mmpdb"):
+        path = pair_mmpdb(public_ids, pairs, name=name)
+        with sqlite3.connect(path) as db:
+            db.executescript(_PROPERTY_SCHEMA + _STATISTICS_SCHEMA)
+            db.executemany(
+                "INSERT INTO property_name VALUES (?, ?)",
+                list(enumerate(property_names, start=1)),
+            )
+            db.executemany(
+                "INSERT INTO compound_property (compound_id, property_name_id, "
+                "value) VALUES (?, ?, ?)",
+                list(values),
+            )
+            db.executemany(
+                "INSERT INTO rule_environment_statistics (rule_environment_id, "
+                "property_name_id, count, avg) VALUES (?, ?, ?, ?)",
+                list(statistics),
             )
         return path
 

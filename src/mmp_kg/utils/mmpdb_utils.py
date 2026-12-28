@@ -64,6 +64,17 @@ CONSTANT_NODE_QUERY = "get_constant_nodes"
 #: is keyed on the compound, the property and the document set, so the second
 #: row would replace the first value in place.
 PROPERTY_EDGE_QUERY = "get_compound_property_edges"
+#: The per-(pair, property) deltas, and the two checks reported beside them:
+#: the pairs that share no property and so can have none, and the agreement
+#: between mmpdb's rule statistics and the deltas they were computed over.
+PAIR_DELTA_QUERY = "get_compound_property_delta_edges"
+DELTA_GAP_QUERY = "get_pairs_without_shared_properties"
+STATISTIC_AGREEMENT_QUERY = "get_statistic_delta_agreement"
+#: Compounds measured twice for one property. Refused before either export,
+#: because HAS_PROPERTY is keyed on the compound, the property and the document
+#: set, and a delta from such a row carries the same (pair, property, document
+#: set) as its twin -- so in both cases the second row replaces the first in
+#: place.
 DUPLICATE_PROPERTY_QUERY = "get_duplicate_compound_properties"
 
 # Graph elements exported from the mmpdb database, in load order.
@@ -96,8 +107,17 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
      "start": "Compound", "end": "Constant"},
     # The measurements themselves, one per ``compound_property`` row. Loaded
     # after the Compound and Property nodes above, so both endpoints exist.
-    {"kind": "edges", "type": "HAS_PROPERTY", "query": "get_compound_property_edges",
+    {"kind": "edges", "type": "HAS_PROPERTY", "query": PROPERTY_EDGE_QUERY,
      "start": "Compound", "end": "Property"},
+    # One per (unordered compound pair, shared property). ``merge_keys`` is
+    # given explicitly: without ``property_name`` in it every property's delta
+    # for one pair would merge into a single relationship, and because the
+    # loader counts the input rows whose endpoints matched -- not the
+    # relationships written -- that would be reported as a complete load.
+    # ``document_key`` is appended by the default list; see MERGE_KEY_PROPERTIES.
+    {"kind": "edges", "type": "PROPERTY_DELTA", "query": PAIR_DELTA_QUERY,
+     "start": "Compound", "end": "Compound",
+     "merge_keys": ("property_name", provenance.DOCUMENT_KEY)},
     {"kind": "edges", "type": "IS_FRAGMENT_OF", "query": "get_compound_fragment_edges",
      "start": "Compound", "end": "Fragment"},
     {"kind": "edges", "type": "IS_IN_ENVIRONMENT", "query": "get_fragment_environment_edges",
@@ -831,6 +851,103 @@ def report_environment_parent_gaps(mmpdb) -> int:
     return len(gaps)
 
 
+def report_pairs_without_deltas(mmpdb) -> int:
+    """Log how many matched pairs share no property, so have no delta.
+
+    A delta needs both compounds to have a value for the same property. Where
+    they share none there is nothing to compute, and the export is simply
+    shorter than the number of pairs -- which looks the same as rows going
+    missing. Counting the gap is what tells the two apart, and the number bounds
+    how much supervision the graph can offer.
+
+    Returns the number of pairs with no shared property.
+    """
+    gaps = mmpdb.make_query(DELTA_GAP_QUERY)
+    pairs = len(mmpdb.make_query("get_compound_compound_edges"))
+    if gaps.empty:
+        _logger.info(
+            "Pair deltas: every one of the %d matched pairs shares at least one "
+            "property, so every pair has a delta", pairs,
+        )
+        return 0
+    share = 100.0 * len(gaps) / pairs if pairs else 0.0
+    _logger.warning(
+        "Pair deltas: %d of %d matched pairs (%.1f%%) share no property at all, "
+        "so no delta exists for them in any property. They are structurally "
+        "matched pairs with nothing measured in common. Example: %s / %s",
+        len(gaps), pairs, share, gaps.iloc[0]["start_id"], gaps.iloc[0]["end_id"],
+    )
+    return len(gaps)
+
+
+def report_statistic_delta_agreement(mmpdb, rel_tol: float = 1e-9) -> dict:
+    """Check each rule statistic against the deltas it was computed over.
+
+    ``mmpdb index`` computes ``rule_environment_statistics`` from the same
+    measurements these deltas come from, so for a statistic with ``count = n``
+    the mean of the corresponding deltas must equal its ``avg``. Neither side is
+    derived from the other here -- the statistics are not recomputed and the
+    deltas are not read off the statistics -- so the agreement is evidence that
+    both describe the same data, and a disagreement is a finding rather than
+    something to reconcile silently.
+
+    The comparison is in mmpdb's own direction (compound1 to compound2, the
+    rule's from-fragment to its to-fragment), which is the direction mmpdb
+    computed in. The exported relationship runs in the lexicographic direction
+    instead, so a check against the graph must re-sign each delta; README.rst
+    carries that query.
+
+    Returns the counts, and never raises: a mismatch is reported, not acted on.
+    """
+    frame = mmpdb.make_query(STATISTIC_AGREEMENT_QUERY)
+    if frame.empty:
+        _logger.info("Pair deltas: no rule statistics to check against")
+        return {"statistics": 0, "disagreeing": 0, "count_mismatches": 0,
+                "mean_mismatches": 0, "missing": 0, "max_difference": 0.0}
+
+    missing = int(frame["delta_count"].isna().sum())
+    present = frame[frame["delta_count"].notna()]
+    count_mask = present["delta_count"] != present["stat_count"]
+    difference = (present["delta_mean"] - present["stat_avg"]).abs()
+    tolerance = present["stat_avg"].abs().clip(lower=1.0) * rel_tol
+    mean_mask = difference > tolerance
+    count_mismatches = int(count_mask.sum())
+    mean_mismatches = int(mean_mask.sum())
+    max_difference = float(difference.max()) if len(difference) else 0.0
+    # The union, not the sum: one statistic can differ in both count and mean,
+    # and adding the two categories counted it twice -- "2 of 1 rule statistics
+    # do not agree" for a single row. The categories are still reported, in the
+    # parenthetical, where overlapping is what they mean.
+    disagreeing = int((count_mask | mean_mask).sum()) + missing
+
+    result = {
+        "statistics": len(frame),
+        "disagreeing": disagreeing,
+        "count_mismatches": count_mismatches,
+        "mean_mismatches": mean_mismatches,
+        "missing": missing,
+        "max_difference": max_difference,
+    }
+    if disagreeing:
+        _logger.warning(
+            "Pair deltas: %d of %d rule statistics do not agree with the deltas "
+            "they were computed over (%d differ in count, %d in mean -- a "
+            "statistic can do both -- and %d have no deltas at all; largest "
+            "difference %g). They come from the same measurements, so this is a "
+            "finding and not a rounding artefact.",
+            disagreeing, len(frame),
+            count_mismatches, mean_mismatches, missing, max_difference,
+        )
+    else:
+        _logger.info(
+            "Pair deltas: all %d rule statistics agree with the deltas they were "
+            "computed over -- same count, and the mean of the deltas equals avg "
+            "to within %g relative (largest difference %g)",
+            len(frame), rel_tol, max_difference,
+        )
+    return result
+
+
 class UnresolvableConstant(ValueError):
     """A ``pair`` row names a constant the database does not hold.
 
@@ -902,6 +1019,12 @@ class DuplicateMeasurement(ValueError):
     counts the input rows whose endpoints matched, and both rows match, so the
     load reports itself complete while the graph holds one number.
 
+    The same row breaks ``PROPERTY_DELTA``, which is why the check guards that
+    export as well: every delta is computed from one value of each compound, so
+    a pair whose compounds hold 2.5 and 4.5 against the other's 3.5 exports both
+    -1.0 and +1.0 for one (pair, property, document set) and keeps whichever
+    lands last.
+
     Raised before the export, like :class:`UnresolvableConstant`, because
     choosing between the two values is a decision about the data and not one
     this pipeline can make. Where a mean is wanted, that is what
@@ -926,7 +1049,7 @@ def require_unique_measurements(mmpdb) -> None:
     if duplicates.empty:
         _logger.info(
             "Compound properties: every compound holds at most one value per "
-            "property, so no measurement can overwrite another"
+            "property, so no measurement or delta can overwrite another"
         )
         return
     first = duplicates.iloc[0]
@@ -992,8 +1115,13 @@ def export_graph_elements(
             or CONSTANT_NODE_QUERY in frames):
         require_resolvable_constants(mmpdb)
 
-    if PROPERTY_EDGE_QUERY in frames:
+    # Before the reports, and before any CSV is written: neither a measurement
+    # nor a delta computed from an ambiguous value can be reconciled downstream.
+    if PROPERTY_EDGE_QUERY in frames or PAIR_DELTA_QUERY in frames:
         require_unique_measurements(mmpdb)
+    if PAIR_DELTA_QUERY in frames:
+        report_pairs_without_deltas(mmpdb)
+        report_statistic_delta_agreement(mmpdb)
 
     if documents is not None:
         provenance.attach(frames, documents)

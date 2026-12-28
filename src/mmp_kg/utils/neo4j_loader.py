@@ -60,6 +60,12 @@ _KEY_PROPERTY = {
 #: they appear in the merge pattern. Which of them a given frame uses is taken
 #: from the frame's own columns, so a frame carrying no document provenance is
 #: keyed exactly as it was before provenance existed.
+#:
+#: This is the default, and it is filtered by the frame's columns because it
+#: lists the keys of every relationship type at once. Keys a type cannot do
+#: without belong in ``TYPE_MERGE_KEYS``, which is required rather than
+#: filtered; an entry of ``NODE_EDGE_SPEC`` may also give ``merge_keys`` of its
+#: own, and the two are combined.
 MERGE_KEY_PROPERTIES = (
     "rule_key",
     # MEASURED_PAIR's identity. The constant is part of it, not decoration: in
@@ -74,6 +80,29 @@ MERGE_KEY_PROPERTIES = (
     "constant",
     provenance.DOCUMENT_KEY,
 )
+
+#: Merge keys a relationship type cannot be written without, whatever spec
+#: names it. ``PROPERTY_DELTA`` is one relationship per (compound pair,
+#: property, document set): ``property_name`` is part of its identity and is in
+#: no other type's key -- ``MMP_RULE_ENVIRONMENT`` carries the column too, but
+#: keyed on ``rule_key``, which already encodes it.
+#:
+#: Keyed on the *type* rather than left to the spec entry, for the reason the
+#: document fallback is. ``load_frames(spec=...)`` takes a caller's own spec,
+#: and one writing ``PROPERTY_DELTA`` without ``merge_keys`` fell back to the
+#: filtered default, which for a delta frame is ``document_key`` alone: two
+#: properties of one pair merged into a single relationship, the second
+#: ``SET`` replacing the first, and both inputs counted as written. The type is
+#: what the graph sees, so a spec cannot route around it.
+#: ``HAS_PROPERTY`` and ``MMP_RULE_ENVIRONMENT`` are here for the same reason,
+#: and because a declaration is *added* to the defaults rather than put in
+#: their place: the entry makes the key required -- present and non-null --
+#: instead of merely picked up when the frame happens to carry it.
+TYPE_MERGE_KEYS: dict[str, tuple[str, ...]] = {
+    "PROPERTY_DELTA": ("property_name", provenance.DOCUMENT_KEY),
+    "HAS_PROPERTY": (provenance.DOCUMENT_KEY,),
+    "MMP_RULE_ENVIRONMENT": ("rule_key", provenance.DOCUMENT_KEY),
+}
 
 #: Relationship properties that accumulate rather than being replaced. A
 #: compound, fragment or environment is routinely shared between documents, so
@@ -309,6 +338,26 @@ def create_constraints(driver: Driver, settings: Settings | None = None) -> None
             "CREATE INDEX measured_pair_rule_environment IF NOT EXISTS "
             "FOR ()-[r:MEASURED_PAIR]-() ON (r.rule_environment_key)"
         ).consume()
+        # PROPERTY_DELTA is read in two shapes. One is anchored on a compound
+        # ("what changed around A"), and the Compound.public_id constraint
+        # already serves it. The other asks the whole graph for the pairs whose
+        # delta in one property crosses a threshold, which is a relationship
+        # type scan without an index.
+        #
+        # Measured on the CHEMBL3301361 build, 53,599 relationships, for
+        # base_property = '3301363_LogD7.4_none_none', scale = 'raw',
+        # delta > 2.0 (848 matches):
+        #
+        # - unanchored: 143,175 dbHits scanning the type, 849 with this index
+        #   (DirectedRelationshipTypeScan becomes DirectedRelationshipIndexSeek)
+        # - compound-anchored: 644 dbHits either way, so the index neither helps
+        #   nor hurts that shape
+        #
+        # The index took 0.5 s to build over the whole set.
+        session.run(
+            "CREATE INDEX property_delta_base_scale_value IF NOT EXISTS "
+            "FOR ()-[r:PROPERTY_DELTA]-() ON (r.base_property, r.scale, r.delta)"
+        ).consume()
         # HAS_PROPERTY gets one composite index, on the property, the scale and
         # the value, in that order.
         #
@@ -349,6 +398,30 @@ class ConflictingPairProperties(RuntimeError):
     Both are the same problem -- folding two records into one when they do not
     agree on what the pair is -- and neither has an answer this code can pick.
     The comment on this module's ``_CONFLICTING_PAIR_PROPERTIES`` says why.
+    """
+
+
+class MissingMergeKey(RuntimeError):
+    """A frame cannot supply a merge key its relationship type requires.
+
+    A merge key is a statement about identity, not a
+    suggestion: ``PROPERTY_DELTA`` is one relationship per (pair, property,
+    document set), so a frame without ``property_name`` has no identity to
+    merge on. The keys used to be filtered by what the frame happened to hold,
+    which silently narrowed the pattern instead -- a delta frame missing
+    ``property_name`` merged on ``document_key`` alone and every property of a
+    pair collapsed into one relationship, counted as a complete load because
+    every input row matched its endpoints.
+
+    Raised before anything is written, for the same reason the pair-conflict
+    check is: each batch is its own auto-commit transaction, so a refusal part
+    way through would leave the graph half migrated.
+
+    Which keys a type requires is :data:`TYPE_MERGE_KEYS`, combined with the
+    spec entry's own ``merge_keys``. The default ``MERGE_KEY_PROPERTIES`` is a
+    list for every relationship type at once, so it stays filtered by the
+    frame: a frame carrying none of them -- ``IS_FRAGMENT_OF``, say -- is keyed
+    on its endpoints by design.
     """
 
 
@@ -900,6 +973,120 @@ def normalise_pair_direction(
     return normalised
 
 
+def _with_document_fallback(item: dict, frame: pd.DataFrame) -> pd.DataFrame:
+    """Give an unattributed edge frame the reserved document key.
+
+    An export made without provenance still has to be keyed on a document, or
+    its single row matches every attributed copy of the relationship at once and
+    one ``SET`` replaces all their values while leaving the document labels in
+    place. ``UNATTRIBUTED`` makes it its own relationship instead.
+
+    Which relationships that applies to is declared in
+    :data:`provenance.DOCUMENT_KEYED_TYPES` rather than inferred from a column:
+    a pair delta is keyed on the document set for the same reason a statistic
+    is -- the values it is computed from are a function of the build -- but it
+    carries no ``rule_key`` to be recognised by.
+
+    Keyed on the relationship *type*, not the query name, because
+    ``load_frames(spec=...)`` takes a frame under any name the caller likes: an
+    aliased frame writing ``MMP_RULE_ENVIRONMENT`` or ``PROPERTY_DELTA`` is the
+    same relationship in the graph and needs the same protection. The
+    ``rule_key`` test is kept beside it, so a caller's own type carrying
+    ``rule_key`` is still covered.
+    """
+    if provenance.DOCUMENT_KEY in frame.columns:
+        return frame
+    if (item["type"] not in provenance.DOCUMENT_KEYED_TYPES
+            and "rule_key" not in frame.columns):
+        return frame
+    _logger.warning(
+        "%s carries no document provenance; its %s rows are keyed as %r so they "
+        "cannot overwrite attributed ones",
+        item["query"], item["type"], provenance.UNATTRIBUTED,
+    )
+    return frame.assign(**{provenance.DOCUMENT_KEY: provenance.UNATTRIBUTED})
+
+
+def _required_merge_keys(item: dict) -> tuple[str, ...]:
+    """The merge keys this edge must be written on, in pattern order.
+
+    The relationship type's own keys and the spec entry's declared ones, with
+    the type's taken whether or not the entry declares anything: an aliased
+    spec, or one that simply leaves ``merge_keys`` out, must not be able to
+    write a ``PROPERTY_DELTA`` on a narrower identity than the graph holds.
+    Empty for a type with no required keys, which is then keyed on the filtered
+    default as before.
+    """
+    return tuple(dict.fromkeys((
+        *TYPE_MERGE_KEYS.get(item["type"], ()),
+        *(item.get("merge_keys") or ()),
+    )))
+
+
+def _merge_keys_for(item: dict, properties: list[str]) -> list[str]:
+    """Every merge key this edge is written on, in pattern order.
+
+    The required keys -- the type's and the entry's -- and then whichever of
+    the defaults the frame carries. A spec entry's ``merge_keys`` **adds** to
+    the identity rather than replacing it, because a declaration that narrows
+    the key does not narrow what the graph holds: ``HAS_PROPERTY`` declared as
+    ``("property_name",)`` merged two builds' measurements of one compound into
+    one relationship, and ``document_key``, no longer part of the pattern, was
+    written by the following ``SET``, so the second build replaced the first
+    build's key *and* its value while every input row still matched its
+    endpoints. The same held for ``MMP_RULE_ENVIRONMENT`` declared as
+    ``("rule_key",)``. Only a key the frame cannot supply is dropped, as before.
+    """
+    keys = list(_required_merge_keys(item))
+    keys += [
+        key for key in MERGE_KEY_PROPERTIES
+        if key in properties and key not in keys
+    ]
+    return keys
+
+
+def _require_merge_keys(item: dict, frame: pd.DataFrame) -> None:
+    """Refuse a frame that cannot supply a merge key this edge requires.
+
+    Presence *and* content: a column of nulls keys every row on ``null``, which
+    merges them together as surely as a missing column narrows the pattern.
+    Raises :class:`MissingMergeKey`, which says what the narrowed pattern would
+    have done.
+    """
+    declared = _required_merge_keys(item)
+    if not declared:
+        return
+    absent = [key for key in declared if key not in frame.columns]
+    null = [
+        key for key in declared
+        if key in frame.columns and frame[key].isna().any()
+    ]
+    if not absent and not null:
+        return
+    reasons = []
+    if absent:
+        reasons.append(f"no column for {', '.join(repr(k) for k in absent)}")
+    if null:
+        reasons.append(
+            "null values in "
+            + ", ".join(
+                f"{k!r} ({int(frame[k].isna().sum())} of {len(frame)} rows)"
+                for k in null
+            )
+        )
+    kept = [k for k in declared if k not in absent and k not in null]
+    raise MissingMergeKey(
+        f"{item['query']} is declared as one {item['type']} per "
+        f"({', '.join(declared)}) and its two endpoints, but the frame has "
+        f"{' and '.join(reasons)}. Written as it stands it would merge on "
+        f"{('the endpoints and ' + ', '.join(kept)) if kept else 'the endpoints'} "
+        f"alone, collapsing rows that differ only in the missing key into one "
+        f"relationship -- and every input row would still match its endpoints, "
+        f"so the load would report itself complete. Add the column to the frame, "
+        f"or declare the identity the frame actually has."
+    )
+
+
 def load_frames(
     frames: dict[str, pd.DataFrame],
     settings: Settings | None = None,
@@ -933,9 +1120,25 @@ def load_frames(
         for pair_frame in pair_frames.values():
             check_pair_property_conflicts(driver, pair_frame, settings)
 
-        create_constraints(driver, settings)
+        # The document fallback and the merge-key check both happen here,
+        # before create_constraints and before the first batch: a load that is
+        # going to be refused must not have changed the graph, and the keys a
+        # frame is written under must be settled before any of it lands.
+        prepared: dict[str, pd.DataFrame] = {}
         for item in spec:
             frame = pair_frames.get(item["query"], frames.get(item["query"]))
+            if frame is None or frame.empty or item["kind"] != "edges":
+                continue
+            frame = _with_document_fallback(item, frame)
+            _require_merge_keys(item, frame)
+            prepared[item["query"]] = frame
+
+        create_constraints(driver, settings)
+        for item in spec:
+            frame = prepared.get(
+                item["query"],
+                pair_frames.get(item["query"], frames.get(item["query"])),
+            )
             if frame is None or frame.empty:
                 _logger.warning("Nothing to load for %s", item["query"])
                 written[item["query"]] = 0
@@ -954,37 +1157,20 @@ def load_frames(
                 query = node_query(label, item["key"], properties)
                 name = label
             else:
-                # An export made without provenance still has to be keyed on a
-                # document, or its single row matches every attributed copy of
-                # the rule at once and one SET replaces all their statistics
-                # while leaving the document labels in place. Giving it
-                # UNATTRIBUTED makes it its own relationship instead.
+                # The UNATTRIBUTED fallback was applied above, before any write.
                 #
-                # Which relationships that applies to is declared in
-                # ``provenance.DOCUMENT_KEYED_TYPES`` rather than inferred from
-                # a column: a measurement is keyed on the document set for the
-                # same reason a statistic is -- its value is a function of the
-                # build -- but it carries no ``rule_key`` to be recognised by.
-                #
-                # Keyed on the relationship *type*, not the query name, because
-                # ``load_frames(spec=...)`` takes a frame under any name the
-                # caller likes: an aliased frame writing MMP_RULE_ENVIRONMENT or
-                # HAS_PROPERTY is the same relationship in the graph and needs
-                # the same protection. The ``rule_key`` test is kept beside it,
-                # so a caller's own type carrying rule_key is still covered.
-                if ((item["type"] in provenance.DOCUMENT_KEYED_TYPES
-                     or "rule_key" in properties)
-                        and provenance.DOCUMENT_KEY not in properties):
-                    frame = frame.assign(
-                        **{provenance.DOCUMENT_KEY: provenance.UNATTRIBUTED}
-                    )
-                    properties = list(frame.columns)
-                    _logger.warning(
-                        "%s carries no document provenance; its %s rows are "
-                        "keyed as %r so they cannot overwrite attributed ones",
-                        item["query"], item["type"], provenance.UNATTRIBUTED,
-                    )
-                merge_keys = [k for k in MERGE_KEY_PROPERTIES if k in properties]
+                # The keys the type requires and the entry declares -- the
+                # same list the preflight checked, so they are all present and
+                # non-null here -- and then the defaults the frame carries.
+                # Taken by type as well as by entry because a spec that omits
+                # merge_keys must not fall back to the filtered default, which
+                # for a delta frame is document_key alone: every property of one
+                # pair would merge into a single relationship, and the loader's
+                # count -- of input rows whose endpoints matched, not of
+                # relationships written -- would report that as a complete load.
+                # A declaration adds to the identity rather than replacing it,
+                # for the reason given in _merge_keys_for.
+                merge_keys = _merge_keys_for(item, properties)
                 query = edge_query(
                     item["type"], item["start"], item["end"], properties, merge_keys
                 )

@@ -145,6 +145,11 @@ MEASURED_PAIR          Compound->Compound one per mmpdb ``pair`` row -- one per
                                           ``rule_smiles``, ``environment_smarts``,
                                           ``environment_pseudosmiles``, ``radius``; see
                                           `What changed between two compounds`_
+PROPERTY_DELTA         Compound->Compound one per (matched pair, property, document set):
+                                          ``base_property``, ``scale``, ``delta``,
+                                          ``property_name``, ``document_key``. **Directed**,
+                                          but canonically, like IS_MMP_OF: the arrow gives
+                                          the sign; see `Property deltas`_
 HAS_CONSTANT           Compound->Constant one per (compound, scaffold): this compound
                                           holds this scaffold constant in some matched
                                           pair; see `Scaffolds`_
@@ -611,6 +616,11 @@ What MEASURED_PAIR does not carry
 ---------------------------------
 
 The per-pair property **deltas** -- how much the measured property actually
+changed between the two compounds. Those are in the graph, but on
+``PROPERTY_DELTA`` between the same two compounds, deliberately not here: a
+delta does not vary with the rule environment, the constant or the radius, and
+``MEASURED_PAIR`` varies with all three. See `Why the delta is not on
+MEASURED_PAIR`_.
 changed between the two compounds. The values themselves are now in the graph,
 as ``HAS_PROPERTY`` (see `Compound property values`_), but the per-pair
 difference between them is not, and is separately planned work. It will not go
@@ -644,6 +654,228 @@ by the ``Compound.public_id`` constraint. The loader's ``MERGE`` is the same
 shape, which is why no composite index including ``constant`` is created either.
 ``radius`` is not indexed either -- six values over the whole set means an index
 on it returns a sixth of the graph -- so a radius-only filter scans, by choice.
+
+Property deltas
+===============
+
+``MEASURED_PAIR`` says which transformation turns one compound into another.
+``PROPERTY_DELTA`` says what it did to a measured property: one relationship
+per (matched pair, property, document set), carrying the difference between
+the two compounds' values. In this build there are 53,599 of them, verified in
+the graph rather than taken from the loader's report:
+
+.. code-block:: cypher
+
+    MATCH ()-[r:PROPERTY_DELTA]->() RETURN count(r)                   // 53,599
+
+    MATCH (a)-[r:PROPERTY_DELTA]->(b)
+    RETURN count(DISTINCT [a.public_id, b.public_id, r.property_name])  // 53,599
+
+They come from mmpdb's ``compound_property`` table joined to itself over the
+two compounds of a pair -- ``get_compound_property_delta_edges`` in
+``mmp_kg.connectors.mmpdb_sql``. A pair contributes one relationship per
+property both of its compounds were measured for, at each scale: 22,495 raw,
+22,495 ``__z`` and 8,609 ``__log`` here. 17,089 of the 21,481 matched pairs
+carry at least one.
+
+Which way the delta points
+--------------------------
+
+The arrow follows **the same canonical ordering as** ``IS_MMP_OF``: the two
+``public_id`` values compared as strings, the lower one first. ``delta`` is
+then the arrow's *head* value minus its *tail* value, so the sign reads
+straight off the relationship -- a positive delta means the property is higher
+at the head.
+
+Worked example from this build, ``3301363_LogD7.4_none_none`` at ``raw``
+scale. Compound ``211456`` was measured at -1.15 and compound ``89786`` at
+4.0. ``'211456' < '89786'`` as strings, so:
+
+.. code-block:: cypher
+
+    MATCH (a:Compound {public_id: '211456'})-[r:PROPERTY_DELTA]->(b:Compound {public_id: '89786'})
+    WHERE r.base_property = '3301363_LogD7.4_none_none' AND r.scale = 'raw'
+    RETURN r.delta                                                    // 5.15
+
+4.0 - (-1.15) = 5.15, pointing from ``211456`` to ``89786``.
+
+This is deliberately **not** mmpdb's own direction, which ``MEASURED_PAIR``
+keeps (see `Which way MEASURED_PAIR points`_). mmpdb's direction belongs to a
+``pair`` row, and one unordered pair has several of them; a delta belongs to
+the pair itself, so it needs one direction per pair rather than one per row.
+``canonical_pair_frame`` in ``mmp_kg.utils.mmpdb_utils`` is where the ordering
+is applied, the same function ``IS_MMP_OF`` uses. Every relationship in the
+build satisfies it:
+
+.. code-block:: cypher
+
+    MATCH (a)-[r:PROPERTY_DELTA]->(b) WHERE NOT a.public_id <= b.public_id
+    RETURN count(r)                                                   // 0
+
+Why the delta is not on MEASURED_PAIR
+-------------------------------------
+
+A ``MEASURED_PAIR`` exists per (compound pair, rule environment, constant), so
+per radius as well: 264,432 of them describe 21,481 unordered pairs. A delta
+does not vary with the rule environment, the constant or the radius -- it is a
+property of the two compounds. Writing it onto ``MEASURED_PAIR`` would store
+**753,054 relationship properties in place of 53,599**, the same number
+repeated 14 times over on average, and every read would have to de-duplicate
+before it could count anything. The direction clashes as well: ``MEASURED_PAIR``
+points the way mmpdb's rule applies, which for one unordered pair can be both
+ways at once.
+
+So ``PROPERTY_DELTA`` is its own relationship, between the same two compounds,
+and ``MEASURED_PAIR`` is left as the per-context record it already was.
+
+Pairs with no delta
+-------------------
+
+4,392 of the 21,481 matched pairs -- 20.4% -- have **no** ``PROPERTY_DELTA``
+at all, because the two compounds share no measured property. The export
+reports that count rather than passing over it silently
+(``report_pairs_without_deltas`` in ``mmp_kg.utils.mmpdb_utils``), and it is
+checkable on the graph:
+
+.. code-block:: cypher
+
+    MATCH (a:Compound)-[:IS_MMP_OF]-(b:Compound) WHERE a.public_id < b.public_id
+    WITH a, b WHERE NOT (a)-[:PROPERTY_DELTA]-(b)
+    RETURN count(*)                                                   // 4,392
+
+A missing delta is therefore ambiguous, and **censoring makes it more so**.
+``drop_censored_measurements`` in ``mmp_kg.utils.mmpdb_utils`` removes
+``<``-qualified and ``>``-qualified activities before the properties file is
+written, so a compound can be missing a value that was in fact measured, only
+measured as a bound. Nothing in the graph distinguishes "these two compounds
+were never measured for this property" from "one of them was measured, but
+outside the assay's range". This release does not resolve that; it is recorded
+here so that an absent delta is not read as an absent measurement.
+
+What a delta has to be unambiguous about
+----------------------------------------
+
+A delta is computed from one value of each compound, so the export refuses two
+sources of ambiguity before it writes anything.
+
+**Two values for one measurement.** mmpdb's schema indexes
+``(compound_id, property_name_id)`` on ``compound_property`` but does not make
+it unique, so a database loaded by other means can hold two rows for one key. A
+compound measured at both 2.5 and 4.5 against its partner's 3.5 yields both
+-1.0 and +1.0 for the same (pair, property, document set): the two reach the
+same ``MERGE`` and the second ``SET`` replaces the first, while the loader --
+which counts input rows whose endpoints matched -- reports both as written.
+``require_unique_measurements`` in ``mmp_kg.utils.mmpdb_utils`` refuses such a
+database, naming the compound, the property and the range of values, rather
+than choosing between them: that is a decision about the data. Where a mean is
+wanted, ``write_properties_file`` already computes one before ``mmpdb index``
+is run; where the values came from different documents, the documents should be
+built separately so each carries its own ``document_key``. This build holds
+19,284 ``compound_property`` rows and 19,284 distinct keys, so the guard is
+silent on a normal run.
+
+**A frame or a spec that cannot say which property a delta carries.**
+``PROPERTY_DELTA`` is one relationship per (compound pair, property, document
+set), so ``property_name`` and ``document_key`` are required of every frame
+written as one -- present and non-null, checked before the first write
+(``MissingMergeKey`` in ``mmp_kg.utils.neo4j_loader``). The keys are resolved
+from the **relationship type** (``TYPE_MERGE_KEYS``) as well as from the spec
+entry, because either could narrow the identity: a frame without
+``property_name``, or a caller's spec that writes ``PROPERTY_DELTA`` without
+declaring ``merge_keys``, both fell back to a pattern keyed on ``document_key``
+and the endpoints alone, merging a pair's properties into one relationship and
+reporting a complete load, each input row having matched its endpoints. The
+type is what the graph sees, so a spec cannot route around it.
+
+A spec entry's ``merge_keys`` **adds** to the identity rather than replacing
+it. A declaration that narrows the key does not narrow what the graph already
+holds: ``HAS_PROPERTY`` declared as ``("property_name",)`` was written as
+``MERGE (a)-[r:HAS_PROPERTY {property_name: row.property_name}]->(b)`` with
+``SET r.document_key = row.document_key`` after it, so two builds' measurements
+of one compound and property merged into the same relationship and the second
+replaced the first build's key *and* its value -- every input row having
+matched its endpoints, so again a complete-looking load. ``rule_key`` alone did
+the same to ``MMP_RULE_ENVIRONMENT``. The resolved key is therefore the type's
+required keys, then the entry's declared ones, then whichever of
+``MERGE_KEY_PROPERTIES`` the frame carries; that default list stays filtered by
+the frame's columns, being a list for every relationship type at once.
+
+Deltas and the rule statistics
+------------------------------
+
+``MMP_RULE_ENVIRONMENT`` carries mmpdb's aggregate statistics -- ``avg``,
+``median``, ``std``, ``count``, ``p_value``, ``paired_t`` -- over the deltas
+belonging to one rule environment. The two are loaded **independently**: the
+statistics are read from ``rule_environment_statistics``, the deltas from
+``compound_property``. Neither is derived from the other, and the deltas are
+not used to recompute a statistic.
+
+That makes them a cross-check, which the export runs
+(``report_statistic_delta_agreement`` in ``mmp_kg.utils.mmpdb_utils``). On
+this build **all 674,873 statistics agree with the deltas they were computed
+over**: the same ``count``, and ``avg`` equal to the mean of those deltas to
+within 1e-9 relative -- the largest difference observed was exactly 0.
+
+Read with the distribution in mind: ``count`` is 1 for the median statistic
+(mean 1.12, maximum 261), so most of those agreements are a single delta
+matching a single average. The 165 statistics computed over 20 or more deltas
+agree exactly as well, which is the part of the check that carries weight. A
+disagreement is logged as a warning and does not stop the build.
+
+Indexing PROPERTY_DELTA
+-----------------------
+
+One index, on ``PROPERTY_DELTA(base_property, scale, delta)``, created by
+``create_constraints`` in ``mmp_kg.utils.neo4j_loader``. Measured on this
+build, for ``base_property = '3301363_LogD7.4_none_none'``, ``scale = 'raw'``
+and ``delta > 2.0`` (848 matches):
+
+============================================================= ========== ==========
+Query                                                          unindexed    indexed
+============================================================= ========== ==========
+``-[r:PROPERTY_DELTA]->`` filtered on property and delta
+  its dbHits                                                     143,175        849
+``(a {public_id})-[r:PROPERTY_DELTA]-`` filtered on property
+  its dbHits                                                         644        644
+============================================================= ========== ==========
+
+Unindexed, the first query is a ``DirectedRelationshipTypeScan`` over all
+53,599 relationships; with the index it becomes a
+``DirectedRelationshipIndexSeek``. The index built in 0.5 s. The
+compound-anchored shape is unaffected either way -- it is served by the
+``Compound.public_id`` constraint -- which is why ``property_name`` and
+``document_key`` get no index of their own: both only appear in queries that
+are already anchored, including the loader's own ``MERGE``.
+
+Reading the deltas back
+-----------------------
+
+Everything a transformation did to one compound, in one property:
+
+.. code-block:: cypher
+
+    MATCH (a:Compound {public_id: '211456'})-[r:PROPERTY_DELTA]-(b:Compound)
+    WHERE r.base_property = '3301363_LogD7.4_none_none' AND r.scale = 'raw'
+    RETURN b.public_id AS other,
+           CASE WHEN startNode(r) = a THEN r.delta ELSE 0 - r.delta END AS change
+    ORDER BY change DESC
+
+Note the ``CASE``: matched undirected, the relationship is still stored in
+canonical order, so reading it from the other end means negating it. The pairs
+whose ``LogD`` moves most, over the whole graph, need no such care:
+
+.. code-block:: cypher
+
+    MATCH (a:Compound)-[r:PROPERTY_DELTA]->(b:Compound)
+    WHERE r.base_property = '3301363_LogD7.4_none_none' AND r.scale = 'raw'
+      AND r.delta > 2.0
+    RETURN a.public_id, b.public_id, r.delta ORDER BY r.delta DESC LIMIT 10
+
+Both the raw difference and the scaled ones are present: ``scale`` is ``raw``,
+``log`` or ``z``, and ``base_property`` is the property name with that suffix
+removed, so a query can ask for the human-readable difference or the
+standardised one without parsing names. The raw delta is the difference of the
+raw values as mmpdb recorded them, with nothing rounded or rescaled.
 
 Scaffolds
 =========

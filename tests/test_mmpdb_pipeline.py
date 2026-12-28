@@ -950,3 +950,282 @@ def test_the_built_database_holds_one_value_per_compound_and_property(built_mmpd
 
     assert db.make_query("get_duplicate_compound_properties").empty
     mmpdb_utils.require_unique_measurements(db)  # does not raise
+
+
+# ----------------------------------------------------- per-pair deltas
+#
+# One delta per (unordered compound pair, property both compounds have a value
+# for). The sign and direction follow the IS_MMP_OF ordering convention: the
+# two public_ids are ordered lexicographically and the delta is
+# value(end_id) - value(start_id), i.e. measured *from* the compound at the
+# tail of the arrow.
+
+#: Two compounds whose lexicographic and numeric orders disagree, with their
+#: values stated: '9' measures 2.5 and '10' measures 3.5 for ``1_logD``.
+#: Lexicographically '10' < '9', so the relationship runs '10' -> '9' and the
+#: delta is 2.5 - 3.5 = -1.0. Numeric order would give the opposite sign, which
+#: is exactly what the convention has to pin down.
+_DELTA_IDS = ("9", "10")
+_DELTA_PAIRS = ((1, 1, 2, 1),)          # one pair row, '9' -> '10' in mmpdb's order
+_DELTA_NAMES = ("1_logD_none_none", "2_SOL_none_none")
+_DELTA_VALUES = (
+    (1, 1, 2.5),      # '9'  logD
+    (2, 1, 3.5),      # '10' logD
+    (1, 2, 40.0),     # '9'  SOL -- '10' has none, so SOL yields no delta
+)
+
+
+def test_a_delta_runs_from_the_first_public_id_and_is_end_minus_start(delta_mmpdb):
+    """The sign convention, pinned on two stated values.
+
+    '9' measures 2.5 and '10' measures 3.5. Lexicographically '10' sorts before
+    '9', so the relationship runs '10' -> '9' and the delta is
+    value('9') - value('10') = -1.0. Under numeric ordering, or under
+    start-minus-end, the sign is the other way round.
+    """
+    db = get_dbase("mmpdb", db_path=delta_mmpdb(
+        _DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, _DELTA_VALUES))
+    deltas = db.make_query("get_compound_property_delta_edges")
+
+    assert len(deltas) == 1
+    row = deltas.iloc[0]
+    assert (row["start_id"], row["end_id"]) == ("10", "9")
+    assert row["start_id"] <= row["end_id"]            # lexicographic
+    assert int(row["start_id"]) > int(row["end_id"])   # and deliberately not numeric
+    assert row["property_name"] == "1_logD_none_none"
+    assert row["delta"] == pytest.approx(-1.0)
+
+
+def test_the_delta_direction_matches_the_matched_pair_relationship(delta_mmpdb):
+    """The same ordering IS_MMP_OF uses, so the two run the same way round."""
+    path = delta_mmpdb(_DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, _DELTA_VALUES)
+    db = get_dbase("mmpdb", db_path=path)
+
+    pairs = db.make_query("get_compound_compound_edges")
+    deltas = db.make_query("get_compound_property_delta_edges")
+    assert set(zip(pairs["start_id"], pairs["end_id"], strict=True)) == set(
+        zip(deltas["start_id"], deltas["end_id"], strict=True)
+    )
+
+
+def test_a_property_only_one_compound_has_yields_no_delta(delta_mmpdb):
+    """A delta needs a value from each compound. '9' has a SOL value and '10'
+    has none, so SOL contributes nothing -- not a delta of zero, and not a
+    delta against a missing value treated as one."""
+    db = get_dbase("mmpdb", db_path=delta_mmpdb(
+        _DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, _DELTA_VALUES))
+    deltas = db.make_query("get_compound_property_delta_edges")
+
+    assert set(deltas["property_name"]) == {"1_logD_none_none"}
+
+
+def test_a_pair_sharing_no_property_is_counted_not_dropped(delta_mmpdb, caplog):
+    """The gap is reported, because a short export and missing rows look the
+    same from the count alone."""
+    import logging
+
+    # '9' has logD, '10' has SOL: a matched pair with nothing in common.
+    values = ((1, 1, 2.5), (2, 2, 40.0))
+    path = delta_mmpdb(_DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, values)
+    db = get_dbase("mmpdb", db_path=path)
+
+    assert db.make_query("get_compound_property_delta_edges").empty
+    gaps = db.make_query("get_pairs_without_shared_properties")
+    assert list(zip(gaps["start_id"], gaps["end_id"], strict=True)) == [("10", "9")]
+
+    with caplog.at_level(logging.WARNING, logger="mmp_kg.utils.mmpdb_utils"):
+        assert mmpdb_utils.report_pairs_without_deltas(db) == 1
+    assert "share no property at all" in caplog.text
+
+
+def test_the_statistics_and_the_deltas_are_checked_against_each_other(delta_mmpdb):
+    """For a statistic with ``count = n`` the mean of the corresponding deltas
+    must equal its ``avg``. mmpdb's direction is compound1 -> compound2, which
+    for this pair is '9' -> '10', so the delta it averaged is +1.0 where the
+    exported relationship carries -1.0.
+    """
+    statistics = ((1, 1, 1, 1.0),)      # rule environment 1, logD, n=1, avg=+1.0
+    db = get_dbase("mmpdb", db_path=delta_mmpdb(
+        _DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, _DELTA_VALUES, statistics))
+
+    result = mmpdb_utils.report_statistic_delta_agreement(db)
+    assert result == {
+        "statistics": 1, "disagreeing": 0, "count_mismatches": 0,
+        "mean_mismatches": 0, "missing": 0, "max_difference": 0.0,
+    }
+
+
+def test_a_disagreeing_statistic_is_reported(delta_mmpdb, caplog):
+    """The check is not vacuous: a statistic that does not match the deltas is
+    named. Nothing is recomputed or corrected -- the disagreement is the
+    finding."""
+    import logging
+
+    statistics = ((1, 1, 1, 0.25),)     # avg=0.25 where the delta is +1.0
+    db = get_dbase("mmpdb", db_path=delta_mmpdb(
+        _DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, _DELTA_VALUES, statistics))
+
+    with caplog.at_level(logging.WARNING, logger="mmp_kg.utils.mmpdb_utils"):
+        result = mmpdb_utils.report_statistic_delta_agreement(db)
+    assert result["mean_mismatches"] == 1
+    assert result["max_difference"] == pytest.approx(0.75)
+    assert "do not agree with the deltas" in caplog.text
+
+
+def test_a_statistic_with_no_deltas_at_all_is_reported(delta_mmpdb, caplog):
+    """A statistic whose property no pair shares is a different fault from a
+    mean that differs, and is counted separately."""
+    import logging
+
+    statistics = ((1, 2, 1, 0.5),)      # SOL, which only one compound measures
+    db = get_dbase("mmpdb", db_path=delta_mmpdb(
+        _DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, _DELTA_VALUES, statistics))
+
+    with caplog.at_level(logging.WARNING, logger="mmp_kg.utils.mmpdb_utils"):
+        result = mmpdb_utils.report_statistic_delta_agreement(db)
+    assert result["missing"] == 1
+    assert result["mean_mismatches"] == 0
+
+
+def test_one_statistic_wrong_in_two_ways_is_counted_once(delta_mmpdb, caplog):
+    """The headline counts statistics, not categories.
+
+    A statistic can differ in both ``count`` and ``avg``, and adding the two
+    category totals counted it twice -- "2 of 1 rule statistics do not agree"
+    for a single row. The categories stay in the parenthetical, where
+    overlapping is what they mean.
+    """
+    import logging
+
+    # n=3 against the single delta, and avg=0.25 against +1.0: both wrong.
+    statistics = ((1, 1, 3, 0.25),)
+    db = get_dbase("mmpdb", db_path=delta_mmpdb(
+        _DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, _DELTA_VALUES, statistics))
+
+    with caplog.at_level(logging.WARNING, logger="mmp_kg.utils.mmpdb_utils"):
+        result = mmpdb_utils.report_statistic_delta_agreement(db)
+
+    assert result["statistics"] == 1
+    assert result["count_mismatches"] == 1
+    assert result["mean_mismatches"] == 1
+    assert result["disagreeing"] == 1
+    assert "1 of 1 rule statistics do not agree" in caplog.text
+    assert "1 differ in count, 1 in mean" in caplog.text
+
+
+def test_a_compound_measured_twice_yields_two_contradictory_deltas(delta_mmpdb):
+    """Two values for one key give two deltas for one merge key.
+
+    '9' measured at both 2.5 and 4.5 against '10' at 3.5 exports -1.0 *and*
+    +1.0 for the same (pair, property, document set), and whichever lands last
+    is what the graph keeps -- with both counted as written, since both rows
+    match their endpoints. mmpdb only indexes (compound_id, property_name_id),
+    so the export has to refuse it.
+    """
+    values = _DELTA_VALUES + ((1, 1, 4.5),)     # '9' logD, a second time
+    path = delta_mmpdb(_DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, values)
+    db = get_dbase("mmpdb", db_path=path)
+
+    # The ambiguity, before the guard: both deltas, same pair and property.
+    deltas = db.make_query("get_compound_property_delta_edges")
+    assert sorted(round(d, 6) for d in deltas["delta"]) == [-1.0, 1.0]
+    assert set(zip(deltas["start_id"], deltas["end_id"], strict=True)) == {
+        ("10", "9")
+    }
+
+    found = db.make_query("get_duplicate_compound_properties")
+    assert len(found) == 1
+    assert found.iloc[0]["public_id"] == "9"
+    assert found.iloc[0]["property_name"] == "1_logD_none_none"
+    assert found.iloc[0]["rows_held"] == 2
+    assert found.iloc[0]["lowest_value"] == 2.5
+    assert found.iloc[0]["highest_value"] == 4.5
+
+    with pytest.raises(mmpdb_utils.DuplicateMeasurement) as excinfo:
+        mmpdb_utils.require_unique_measurements(db)
+    message = str(excinfo.value)
+    assert "9" in message and "1_logD_none_none" in message
+    assert "2.5" in message and "4.5" in message
+
+
+def test_a_delta_only_export_refuses_a_duplicated_measurement(
+    delta_mmpdb, settings, tmp_path
+):
+    """Including a spec that holds the deltas alone, and before any CSV.
+
+    ``write_csv=True`` so the refusal is shown to come first: nothing is written
+    to the export directory, which is where a reader would otherwise find two
+    contradictory deltas for one pair.
+    """
+    values = _DELTA_VALUES + ((1, 1, 4.5),)
+    path = delta_mmpdb(_DELTA_IDS, _DELTA_PAIRS, _DELTA_NAMES, values)
+    spec = tuple(item for item in mmpdb_utils.NODE_EDGE_SPEC
+                 if item["query"] == mmpdb_utils.PAIR_DELTA_QUERY)
+    assert len(spec) == 1
+
+    with pytest.raises(mmpdb_utils.DuplicateMeasurement):
+        mmpdb_utils.export_graph_elements(path, settings, spec=spec, write_csv=True)
+
+    written = sorted(p.name for p in settings.temp_dir.glob("*.csv")) \
+        if settings.temp_dir.exists() else []
+    assert written == []
+
+
+def test_the_deltas_are_not_on_measured_pair():
+    """Where they must not go. A delta is a function of (compound pair,
+    property) and has nothing to do with the rule environment or the radius, so
+    MEASURED_PAIR would hold each value about twelve times over -- 264,432 rows
+    against 21,481 unordered pairs."""
+    from mmp_kg.connectors.mmpdb_sql import QUERIES
+
+    assert "delta" not in QUERIES[mmpdb_utils.MEASURED_PAIR_QUERY]
+    spec = {item["query"]: item for item in mmpdb_utils.NODE_EDGE_SPEC}
+    assert spec[mmpdb_utils.PAIR_DELTA_QUERY]["type"] == "PROPERTY_DELTA"
+    # And not on IS_MMP_OF either, whose columns are the pair and its count.
+    assert "delta" not in QUERIES["get_compound_compound_edges"]
+
+
+def test_the_deltas_match_the_database(built_mmpdb):
+    """Against a database mmpdb built for itself, checked in SQL."""
+    frames = mmpdb_utils.export_graph_elements(built_mmpdb)
+    deltas = frames[mmpdb_utils.PAIR_DELTA_QUERY]
+    assert not deltas.empty
+
+    with sqlite3.connect(f"file:{built_mmpdb}?mode=ro", uri=True) as db:
+        expected = db.execute("""
+            WITH ordered AS (
+                SELECT DISTINCT
+                    MIN(c1.public_id, c2.public_id) AS a,
+                    MAX(c1.public_id, c2.public_id) AS b
+                FROM pair p
+                JOIN compound c1 ON c1.id = p.compound1_id
+                JOIN compound c2 ON c2.id = p.compound2_id
+            )
+            SELECT COUNT(*) FROM ordered
+            JOIN compound ca ON ca.public_id = ordered.a
+            JOIN compound cb ON cb.public_id = ordered.b
+            JOIN compound_property va ON va.compound_id = ca.id
+            JOIN compound_property vb ON vb.compound_id = cb.id
+                 AND vb.property_name_id = va.property_name_id
+        """).fetchone()[0]
+
+    assert len(deltas) == expected
+    # One per (pair, property), and every row carries a number.
+    assert len(deltas.drop_duplicates(["start_id", "end_id", "property_name"])) == len(deltas)
+    assert deltas["delta"].notna().all()
+    assert {"base_property", "scale"} <= set(deltas.columns)
+
+
+def test_the_statistics_agree_with_the_deltas_on_a_real_build(built_mmpdb):
+    """The same check against a database mmpdb built and computed for itself.
+
+    Neither side is derived from the other: mmpdb computed the statistics
+    during indexing, and the deltas are read from ``compound_property``.
+    """
+    db = get_dbase("mmpdb", db_path=built_mmpdb)
+    result = mmpdb_utils.report_statistic_delta_agreement(db)
+
+    assert result["statistics"] > 0
+    assert result["count_mismatches"] == 0
+    assert result["mean_mismatches"] == 0
+    assert result["missing"] == 0

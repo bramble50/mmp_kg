@@ -46,6 +46,12 @@ on the element:
     build's whole set, because the value is a function of the build; see
     :data:`DOCUMENT_KEYED_QUERIES`.
 
+``PROPERTY_DELTA``
+    Both, and they mean different things. ``documents`` is the union of the two
+    compounds', the delta being computed from a value of each, and
+    ``document_key`` is the build's whole set, because the values are a function
+    of the build; see :data:`DOCUMENT_KEYED_QUERIES`.
+
 ``MMP_RULE_ENVIRONMENT``
     The build's whole document set, not a single document. A rule statistic is
     computed by ``mmpdb index`` over every pair in the build that has a value
@@ -104,14 +110,16 @@ UNATTRIBUTED = "(unattributed)"
 #: on the ``log`` and ``z`` scales is transformed and standardised over the
 #: whole build as well -- so two builds covering different documents give the
 #: same compound and property different values, and one value is not a
-#: correction of the other.
+#: correction of the other. A pair delta is the difference between two such
+#: values, so it depends on the build in exactly the same way.
 #:
-#: Declared here rather than inferred from a column in the loader: the
-#: measurements carry no ``rule_key``, which is what the loader used to
-#: recognise.
+#: Declared here rather than inferred from a column in the loader: neither a
+#: measurement nor a delta carries a ``rule_key``, which is what the loader used
+#: to recognise.
 DOCUMENT_KEYED_QUERIES: frozenset[str] = frozenset({
     "get_fragment_fragment_edges",
     "get_compound_property_edges",
+    "get_compound_property_delta_edges",
 })
 
 #: The same set as relationship types, which is what the loader keys its
@@ -127,6 +135,7 @@ DOCUMENT_KEYED_QUERIES: frozenset[str] = frozenset({
 DOCUMENT_KEYED_TYPES: frozenset[str] = frozenset({
     "MMP_RULE_ENVIRONMENT",
     "HAS_PROPERTY",
+    "PROPERTY_DELTA",
 })
 
 #: Node label and key property for the document node.
@@ -161,6 +170,9 @@ _EDGE_SOURCES: dict[str, tuple[str, str | None]] = {
     # for a column of the properties file, not a measured element, so there is
     # nothing at the other end to union in.
     "get_compound_property_edges": ("compounds", None),
+    # PROPERTY_DELTA, between two measured compounds: the delta is computed
+    # from a value of each, so it came from the documents of either.
+    "get_compound_property_delta_edges": ("compounds", "compounds"),
     # Compound -> Fragment: the compound decides.
     "get_compound_fragment_edges": ("compounds", None),
     # Compound -> Constant: the compound decides, for the same reason. The
@@ -363,6 +375,14 @@ def attach(
     measurements = frames.get("get_compound_property_edges")
     if measurements is not None and not measurements.empty:
         measurements[DOCUMENT_KEY] = documents.key
+
+    # A delta's *identity* is the build's document set too, for the reason
+    # DOCUMENT_KEYED_QUERIES gives. Its ``documents`` list is left as the union
+    # of the two compounds', set above: that says which documents the two values
+    # came from, where the key says which build's numbers they are.
+    deltas = frames.get("get_compound_property_delta_edges")
+    if deltas is not None and not deltas.empty:
+        deltas[DOCUMENT_KEY] = documents.key
 
     _logger.info(
         "Attached provenance for %d document(s) (%s): %d compounds, "
