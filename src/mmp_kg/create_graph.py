@@ -18,7 +18,7 @@ import pandas as pd
 from mmp_kg import __version__
 from mmp_kg.connectors import get_dbase
 from mmp_kg.settings import Settings, get_settings, set_settings
-from mmp_kg.utils import mmpdb_utils, neo4j_loader, provenance
+from mmp_kg.utils import censoring, mmpdb_utils, neo4j_loader, provenance
 
 _logger = logging.getLogger(__name__)
 
@@ -201,21 +201,36 @@ def build_graph(
     # would assert a provenance the data does not have -- and would do it
     # silently, which is worse than exporting nothing at all. The export goes
     # out unattributed instead.
+    #
+    # The censored measurements go the same way and for the same reason. The
+    # record is derived from this run's assay data -- as the provenance is,
+    # rather than threaded out of the indexing step, because the export needs
+    # it whether or not this run built the database and a --skip-mmpdb run
+    # writes no properties file at all -- and the report it produces counts
+    # those measurements against the *database's* pairs. Where the database is
+    # not this request's, that join relates two different datasets, so no
+    # report is written rather than a wrong one.
     build_documents = None
+    censored = None
     if provenance_verified:
         build_documents = provenance.BuildDocuments.from_assay_data(
             documents, assay_data
         )
+        censored = censoring.CensoredMeasurements.from_assay_data(
+            assay_data, settings
+        )
     else:
         _logger.warning(
-            "Exporting %s without document provenance: it could not be verified "
-            "as the database for document(s) %s, so attributing it to them "
-            "would be false. Rebuild without --skip-mmpdb for an attributed "
-            "graph.",
+            "Exporting %s without document provenance or a censoring report: "
+            "it could not be verified as the database for document(s) %s, so "
+            "attributing it to them would be false and counting this request's "
+            "censored measurements against its pairs would describe neither "
+            "dataset. Rebuild without --skip-mmpdb for an attributed graph.",
             mmpdb_path, ", ".join(documents) or "(none)",
         )
     frames = mmpdb_utils.export_graph_elements(
-        mmpdb_path, settings, write_csv=write_csv, documents=build_documents
+        mmpdb_path, settings, write_csv=write_csv, documents=build_documents,
+        censored=censored,
     )
     summary = {
         "documents": documents if provenance_verified else [],

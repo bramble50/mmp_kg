@@ -747,10 +747,14 @@ A missing delta is therefore ambiguous, and **censoring makes it more so**.
 ``drop_censored_measurements`` in ``mmp_kg.utils.mmpdb_utils`` removes
 ``<``-qualified and ``>``-qualified activities before the properties file is
 written, so a compound can be missing a value that was in fact measured, only
-measured as a bound. Nothing in the graph distinguishes "these two compounds
+measured as a bound. Nothing *in the graph* distinguishes "these two compounds
 were never measured for this property" from "one of them was measured, but
-outside the assay's range". This release does not resolve that; it is recorded
-here so that an absent delta is not read as an absent measurement.
+outside the assay's range" -- so an absent delta must not be read as an absent
+measurement. How often it is in fact a censored one is no longer left to be
+guessed at: ``property_censoring.json`` counts it per property, and for
+``3301370_CL_mL.min-1.g-1_Homo_sapiens`` 920 of the pairs with no delta are
+pairs censoring alone made unusable, against 693 that have one. See
+`Censored measurements`_.
 
 What a delta has to be unambiguous about
 ----------------------------------------
@@ -1563,6 +1567,159 @@ carries the compound's documents and ``IS_IN_ENVIRONMENT`` the fragment's, so
 a fragment shared between two documents does not lend the second one to a
 single-document compound's edge. ``IS_MMP_OF`` is the exception and carries the
 union, both of its endpoints being measured compounds.
+
+Censored measurements
+=====================
+
+ChEMBL reports a result outside an assay's window as a **threshold, not a
+value**. Human liver microsome clearance (ChEMBL assay 3301370) reads from 3 to
+150; outside that, ``standard_value`` holds the limit and ``standard_relation``
+holds ``<`` or ``>``. ``drop_censored_measurements`` in
+``mmp_kg.utils.mmpdb_utils`` excludes those rows before the properties file is
+written, and is right to: treating ``<3.0`` as 3.0 invents a precision nobody
+measured, and the error propagates into every statistic derived from it.
+**Nothing is imputed in their place** -- not the limit, not the limit halved,
+not anything else.
+
+Why the loss is not ordinary missing data
+-----------------------------------------
+
+A matched pair needs a value for *both* of its compounds, so a pair with one
+censored member contributes nothing. The pairs that disappear are **not a
+random sample**: whether a pair survives depends on where its two measurements
+fell, which is the very quantity the statistics are about. Low clearance is the
+good outcome, so a transformation pushing a compound below the assay's floor
+produces a pair that vanishes, and the same holds at the ceiling. That is
+selection on the outcome, in both tails.
+
+What that selection did to any particular rule's statistics is **not settled by
+these counts, and no direction is claimed for it here**. Three reasons to be
+careful:
+
+- Truncation bounds the *measurements*, not the paired differences. Two results
+  both reported as ``<3.0`` may differ by almost nothing, while a pair running
+  from 10 to 100 survives intact. A removed pair is not necessarily a large
+  difference, nor a surviving one a small difference.
+- Discarding pairs whose difference was near zero -- both members against the
+  same bound -- can *raise* the mean magnitude of what remains rather than
+  lower it, so compression towards zero is not a safe assumption.
+- Where both members are censored **against the same bound** -- both ``<3.0``,
+  as in the worked example's eight -- the delta is not knowable at all and
+  those rows carry no direction. Two bounds on *opposite* sides are a different
+  case: ``<3.0`` against ``>150.0`` is an increase of more than 147, so the
+  direction is known and the magnitude bounded from below, even though the
+  value is not.
+
+What can be said is this: for an affected rule, ``count``, ``avg``, ``std`` and
+``p_value`` are computed over a subset selected partly by the outcome, and for
+the clearance assays that subset is a minority of the candidate pairs. (Not
+``num_pairs``: the export takes that from ``rule_environment``, independently
+of the property's statistics row, which is why the worked example below reports
+``num_pairs`` 123 against ``count`` 3.) The size of the resulting bias, its **direction**, and what
+any ``p_value`` would have been on the complete data are all **unknown from
+this report**, and settling them needs a model that uses the censored
+information -- see the section below on what this release does not do. What the
+report does give is the size of the discarded fraction per property, so a
+reader can see which rules rest on a small selected subset and which do not.
+
+Worked example
+--------------
+
+Rule ``[*:1]Cl -> [*:1][H]`` at radius 0, property
+``3301370_CL_mL.min-1.g-1_Homo_sapiens``, on the CHEMBL3301361 build::
+
+    USED (3 pairs):
+      1916264 (72.0) -> 1916082 (54.5)   delta = -17.5
+      2170994 (21.4) -> 2170989 ( 9.8)   delta = -11.6
+       403225 ( 8.7) ->  271012 ( 3.0)   delta =  -5.7
+      the graph reports count=3, avg=-11.59, p_value=0.077 -- it fails any p<0.05 filter
+
+    BLOCKED BY CENSORING (11 pair rows):
+      3 bounded improvements: 7.0 -> "<3.0", 6.0 -> "<3.0", 5.0 -> "<3.0"
+      8 with both members "<3.0"
+
+The second group is honest about what it is: both members below the floor means
+the delta is **not knowable**, only that both compounds are at the good end.
+They are not improvements and are not counted as any.
+
+Four further pair rows of this rule environment pair a censored compound with
+one that was never measured in the assay at all. They are unusable whatever the
+instrument had reported, so they are counted in
+``blocked_with_a_censored_member`` and not in ``blocked_by_censoring``; see
+below. The remaining 105 of its 123 pair rows involve no measurement for this
+property on either side.
+
+What the build now records
+--------------------------
+
+``property_censoring.json``, written beside ``property_scaling.json`` in the
+working directory, holds for each property: the measurements excluded by
+direction, the compounds whose only result was censored, and the matched pairs
+made unusable against those still usable, both as distinct unordered pairs and
+at ``pair``-row granularity. Every property appears, zeros included, so "no
+censoring" is stated rather than inferred from an absence. The build log carries
+the same per assay, replacing the single aggregate line that covered all fifteen
+at once.
+
+Two readings of "the pair censoring cost us", and both are reported:
+
+=================================== ==========================================
+``blocked_by_censoring``            Every member without a value had one, and
+                                    it was censored. Censoring alone is why
+                                    the pair contributes nothing.
+``blocked_with_a_censored_member``  At least one member's only result was
+                                    censored, but the other may never have
+                                    been measured at all. The wider figure --
+                                    it overstates what censoring cost.
+=================================== ==========================================
+
+On the CHEMBL3301361 build, 732 of 11,649 selected measurements (6.3%) are
+censored, concentrated in six of the fifteen assays:
+
+=========================================== ===== =====
+Assay                                       ``<`` ``>``
+=========================================== ===== =====
+3301370 CL, human liver microsomes            274    84
+3301371 CL, rat hepatocytes                   115   127
+3301372 CL, human hepatocytes                 104    15
+3301375 pKa_A1                                  8     0
+3301376 pKa_A2                                  3     0
+3301362 pKa_B1                                  0     2
+=========================================== ===== =====
+
+For assay 3301370 that is 358 of 1,102 measurements -- 32.5% -- and every one
+of them is the compound's only result for that assay, so 358 compounds carry no
+value at all. The pairs, for ``3301370_CL_mL.min-1.g-1_Homo_sapiens``:
+
+============================== ========= ==============
+Pairs                          unordered ``pair`` rows
+============================== ========= ==============
+usable (both members measured)       693          9,030
+blocked by censoring alone           920         11,700
+blocked with a censored member     1,775         19,926
+============================== ========= ==============
+
+Rat and human hepatocyte clearance show the same pattern; the two pKa assays
+are negligible (18 and 6 blocked pair rows).
+
+What this release does not do
+-----------------------------
+
+It does not correct the bias, and it does not put anything in the graph: the
+figures are counted and written beside the build. Using the censored
+information properly means a Tobit or survival model over the per-pair deltas
+``PROPERTY_DELTA`` now carries, which is machine-learning work, separately
+planned, and deliberately not started here.
+
+One trap worth naming, because it looks like a bug and is not.
+``standard_relation`` in this dataset is **never** ``=``: 10,917 of the 11,649
+selected rows carry no relation at all, 504 are ``<`` and 228 are ``>``. An
+exact measurement carries a null relation, which the default policy keeps. So
+``MMPKG_REQUIRE_EXACT_RELATION=1`` rejects **every row**, and the run stops
+before indexing: ``write_properties_file`` raises ``No exact measurements
+remain after excluding censored values; nothing to index.`` rather than writing
+an empty properties file or producing an empty build. That is strict mode
+behaving as documented, not a broken dataset.
 
 Property scales
 ===============

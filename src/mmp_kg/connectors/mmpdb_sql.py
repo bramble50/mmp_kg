@@ -633,6 +633,28 @@ QUERIES: dict[str, str] = {
           AND NOT EXISTS (SELECT 1 FROM used parent
                           WHERE parent.smarts = child.parent_smarts)
     """,
+    # Every ``pair`` row as the two compounds it relates, for counting what the
+    # censored measurements cost. Not a graph element -- ``MEASURED_PAIR``
+    # already carries the pair rows with their context -- and deliberately a
+    # query of its own rather than a reuse of that export, for two reasons.
+    #
+    #   * ``get_compound_measured_pair_edges`` inner-joins ``constant_smiles``,
+    #     so a row whose constant does not resolve is absent from it. Those rows
+    #     are refused before any export, but a count of what censoring cost must
+    #     not depend on a check that runs elsewhere.
+    #   * It is exported only when the spec names it, and the censoring report
+    #     is written whether or not the pair relationship is being loaded.
+    #
+    # No DISTINCT. One row per ``pair`` row is what the report counts at "pair
+    # row granularity"; the distinct unordered pairs are counted from the same
+    # rows by ``mmp_kg.utils.censoring.unordered_pair_key``.
+    "get_pair_compounds": """
+        SELECT c1.public_id AS compound1,
+               c2.public_id AS compound2
+        FROM pair p
+        JOIN compound c1 ON c1.id = p.compound1_id
+        JOIN compound c2 ON c2.id = p.compound2_id
+    """,
     "get_dataset": """
         SELECT d.id, d.mmpdb_version, d.title, d.num_compounds, d.num_rules,
                d.num_pairs, d.num_rule_environments, d.num_rule_environment_stats

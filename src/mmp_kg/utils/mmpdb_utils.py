@@ -26,7 +26,7 @@ import pandas as pd
 
 from mmp_kg.connectors import get_dbase
 from mmp_kg.settings import Settings, get_settings
-from mmp_kg.utils import property_scaling, provenance
+from mmp_kg.utils import censoring, property_scaling, provenance
 from mmp_kg.utils.other_utils import run_and_log_process
 
 _logger = logging.getLogger(__name__)
@@ -36,6 +36,11 @@ PROPERTIES_FILENAME = "properties.tsv"
 #: Where :func:`write_scaling_report` records the transform and the centre and
 #: spread used for each property column, beside the properties file.
 SCALING_FILENAME = "property_scaling.json"
+#: Where :func:`write_censoring_report` records, per property, the measurements
+#: the exact-value policy excluded and the matched pairs they cost. Written
+#: beside the scaling report, which is the established place for a report about
+#: the properties this build indexed. See :mod:`mmp_kg.utils.censoring`.
+CENSORING_FILENAME = "property_censoring.json"
 FRAGDB_FILENAME = "fragments.fragdb"
 MMPDB_FILENAME = "mmp.mmpdb"
 
@@ -209,10 +214,13 @@ CENSORED_RELATIONS = frozenset({"<", ">", "<=", ">=", "<<", ">>"})
 EXACT_RELATIONS = frozenset({"="})
 
 
-def drop_censored_measurements(
+def split_censored_measurements(
     frame: pd.DataFrame, settings: Settings | None = None
-) -> pd.DataFrame:
-    """Remove measurements that are not exact values.
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split measurements into the exact values and the censored ones.
+
+    Returns ``(kept, censored)``, the two halves being disjoint and together
+    the whole frame.
 
     ChEMBL records detection-limit results as a threshold in
     ``standard_value`` with the direction in ``standard_relation``, so a result
@@ -233,6 +241,13 @@ def drop_censored_measurements(
     Strict mode needs the relation to be present to mean anything, so a frame
     with no ``standard_relation`` column is rejected rather than silently
     passed through.
+
+    **The censored half is returned rather than dropped on the floor.** Until
+    this existed, :func:`drop_censored_measurements` ended at
+    ``return frame.loc[keep]`` and nothing downstream could see the rows it
+    removed, so a loss that falls on 32.5% of one assay's measurements left no
+    trace in the graph or beside it. Nothing here imputes anything; the rows
+    are kept to be counted. See :mod:`mmp_kg.utils.censoring`.
     """
     settings = settings or get_settings()
     strict = settings.require_exact_relation
@@ -244,7 +259,7 @@ def drop_censored_measurements(
                 "standard_relation column, so exact values cannot be "
                 "identified. Unset it, or supply the column."
             )
-        return frame
+        return frame, frame.iloc[0:0]
 
     relation = frame["standard_relation"].astype("string").str.strip()
     if strict:
@@ -252,16 +267,80 @@ def drop_censored_measurements(
     else:
         keep = relation.isin(EXACT_RELATIONS) | relation.isna() | relation.eq("")
 
+    log_censoring_by_property(frame, relation, keep, strict)
+    return frame.loc[keep], frame.loc[~keep]
+
+
+def log_censoring_by_property(
+    frame: pd.DataFrame,
+    relation: pd.Series,
+    keep: pd.Series,
+    strict: bool = False,
+    assay_column: str = "assay_concat",
+) -> None:
+    """Report the excluded measurements per property, then in total.
+
+    One aggregate warning covering every assay at once -- which is what this
+    replaced -- says nothing about where the loss falls, and it is not spread
+    evenly: on the CHEMBL3301361 build 732 of 11,649 measurements are censored
+    overall, 358 of them in assay 3301370 alone, which is 32.5% of that assay's
+    rows against 6.3% of the build's. A build now says which assays it lost and
+    in which direction, because an assay losing a third of its measurements is
+    a different finding from one losing none.
+
+    The summary line is kept and names how many assays carry the loss, so a
+    reader of a truncated log still sees the total.
+    """
     dropped = int((~keep).sum())
-    if dropped:
-        counts = relation[~keep].fillna("(none)").replace("", "(none)").value_counts()
-        _logger.warning(
-            "Excluding %d of %d measurements as not exact values (%s)%s",
-            dropped, len(frame),
-            ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())),
-            "; strict mode keeps only '='" if strict else "",
+    if not dropped:
+        return
+
+    if assay_column in frame.columns:
+        by_assay = (
+            frame.loc[~keep]
+            .assign(_relation=relation[~keep].fillna("(none)").replace("", "(none)"))
+            .groupby([assay_column, "_relation"])
+            .size()
         )
-    return frame.loc[keep]
+        assays = sorted({str(name) for name, _ in by_assay.index})
+        seen = frame[assay_column].astype(str).value_counts()
+    else:
+        by_assay = None
+        assays = []
+        seen = {}
+
+    counts = relation[~keep].fillna("(none)").replace("", "(none)").value_counts()
+    _logger.warning(
+        "Excluding %d of %d measurements as not exact values (%s), "
+        "falling on %d of %d assay(s)%s",
+        dropped, len(frame),
+        ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())),
+        len(assays),
+        frame[assay_column].nunique() if assay_column in frame.columns else 0,
+        "; strict mode keeps only '='" if strict else "",
+    )
+    if by_assay is None:
+        return
+    for assay in assays:
+        detail = by_assay.loc[assay]
+        total = int(detail.sum())
+        _logger.warning(
+            "  %s: excluding %d of %d measurement(s) (%s)",
+            assay, total, int(seen.get(assay, total)),
+            ", ".join(f"{k}: {v}" for k, v in sorted(detail.items())),
+        )
+
+
+def drop_censored_measurements(
+    frame: pd.DataFrame, settings: Settings | None = None
+) -> pd.DataFrame:
+    """The exact measurements alone, as the properties file is written from.
+
+    A thin wrapper over :func:`split_censored_measurements`, which documents
+    the policies and returns the censored rows as well.
+    """
+    kept, _ = split_censored_measurements(frame, settings)
+    return kept
 
 
 def write_properties_file(assay_data: pd.DataFrame, settings: Settings | None = None) -> Path:
@@ -335,6 +414,151 @@ def write_scaling_report(report: dict[str, dict], settings: Settings | None = No
         ),
     )
     return out
+
+
+#: Pair rows read to count what censoring cost. Not a graph element; see the
+#: query's own comment in :mod:`mmp_kg.connectors.mmpdb_sql`.
+PAIR_COMPOUND_QUERY = "get_pair_compounds"
+
+
+def censoring_summary(
+    mmpdb, record: censoring.CensoredMeasurements
+) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Per-property figures for what the censored measurements cost.
+
+    Returns ``(properties, unindexed)`` -- the properties the build indexed,
+    keyed as the graph names them, and the assays it indexed none for, keyed by
+    base property. See :func:`mmp_kg.utils.censoring.summarise_unindexed` for
+    why the second cannot come from the first.
+
+    The measurement counts come from ``record``, which was taken before
+    indexing; the pair counts need the mmpdb, because only the built database
+    knows which pairs exist and which compounds ended up with a value.
+
+    ``get_compound_property_edges`` is read directly rather than taken from the
+    export's frames, so the report does not depend on the spec naming it.
+    """
+    properties = mmpdb.make_query("get_property_nodes")
+    values = mmpdb.make_query(PROPERTY_EDGE_QUERY)
+    pairs = mmpdb.make_query(PAIR_COMPOUND_QUERY)
+    pairs = pairs.astype({"compound1": "string", "compound2": "string"})
+    pairs["pair_key"] = censoring.unordered_pair_key(pairs)
+
+    measured_by_property: dict[str, set[str]] = {}
+    if not values.empty:
+        for name, group in values.groupby("property_name"):
+            measured_by_property[str(name)] = set(group["start_id"].astype(str))
+
+    names = [str(name) for name in properties.get("name", [])]
+    return (
+        censoring.summarise(record, names, measured_by_property, pairs),
+        censoring.summarise_unindexed(record, names, pairs),
+    )
+
+
+def write_censoring_report(
+    record: censoring.CensoredMeasurements,
+    properties: dict[str, dict],
+    settings: Settings | None = None,
+    protected: tuple[Path, ...] = (),
+    unindexed: dict[str, dict] | None = None,
+) -> Path:
+    """Record what censoring cost, beside the property scaling report.
+
+    Written whatever the figures are, zeros included. A report that appears
+    only when something was lost cannot be told apart from a build that was
+    never asked, and "no measurement was censored" is itself worth stating.
+
+    ``protected`` names files this write must not land on, for the reason the
+    CSV writer passes the mmpdb database through: by the time the report is
+    written that database exists, so filesystem identity catches a report path
+    that names it under another spelling, which the up-front
+    :func:`validate_paths` cannot do while neither file exists yet -- and a
+    direct :func:`export_graph_elements` call never runs that check at all.
+    Without it, exporting a database that happens to sit at
+    ``<temp_dir>/property_censoring.json`` replaced the database with the
+    report.
+    """
+    settings = settings or get_settings()
+    out = guard_output_path(
+        settings.ensure_temp_dir() / CENSORING_FILENAME, settings, extra=protected
+    )
+    payload = censoring.report_payload(record, properties, unindexed)
+    atomic_write(
+        out,
+        lambda target: Path(target).write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        ),
+    )
+    return out
+
+
+def discard_censoring_report(
+    settings: Settings | None = None, protected: tuple[Path, ...] = ()
+) -> Path | None:
+    """Remove a censoring report this export is not in a position to replace.
+
+    An absent report means "this export counted nothing", which is the
+    contract :func:`export_graph_elements` documents. A report left behind by
+    an earlier export breaks it: a reader of the working directory sees a
+    valid-looking file of unrelated counts beside this export's CSVs, with
+    nothing in it to say which dataset it describes. This is the case
+    :func:`mmp_kg.utils.provenance.empty_document_frames` exists for, answered
+    the same way -- the stale file does not get to stand for this export.
+
+    Returns the path removed, or ``None`` where there was nothing to remove.
+    """
+    settings = settings or get_settings()
+    # Guarded before the unlink, not only before a write: a report path that
+    # resolves to the database being exported would otherwise be deleted.
+    out = guard_output_path(
+        settings.ensure_temp_dir() / CENSORING_FILENAME, settings, extra=protected
+    )
+    if not out.exists():
+        return None
+    out.unlink()
+    _logger.warning(
+        "Removed the censoring report at %s: this export carries no censoring "
+        "record, and the report it found describes an earlier one. An absent "
+        "report means nothing was counted; a stale one would be read as this "
+        "export's figures.", out,
+    )
+    return out
+
+
+def report_censoring(
+    mmpdb,
+    record: censoring.CensoredMeasurements,
+    settings: Settings | None = None,
+    protected: tuple[Path, ...] = (),
+) -> tuple[dict[str, dict], Path]:
+    """Count the censoring loss, log it per property and write the report."""
+    settings = settings or get_settings()
+    properties, unindexed = censoring_summary(mmpdb, record)
+    totals = record.totals()
+    if totals["censored"] or unindexed:
+        _logger.warning(
+            "Censored measurements: %d of %d (%.1f%%) were excluded as "
+            "thresholds rather than values (below: %d, above: %d), and a "
+            "further %d as inexact for another reason. Nothing is imputed in "
+            "their place; the pairs below are absent from the graph.",
+            totals["censored"], totals["measurements_seen"],
+            100.0 * totals["censored"] / totals["measurements_seen"]
+            if totals["measurements_seen"] else 0.0,
+            totals["below"], totals["above"], totals["excluded_other"],
+        )
+        censoring.log_property_losses(record, properties, unindexed)
+    else:
+        _logger.info(
+            "Censored measurements: none of the %d measurements in this build "
+            "was censored (%d were excluded as inexact for another reason)",
+            totals["measurements_seen"], totals["excluded_other"],
+        )
+    out = write_censoring_report(
+        record, properties, settings, protected, unindexed
+    )
+    _logger.info("  wrote %s", out)
+    return properties, out
 
 
 def _resolve(path: Path | str) -> Path:
@@ -436,6 +660,7 @@ def planned_output_paths(
         "the SMILES file": temp_dir / SMILES_FILENAME,
         "the properties file": temp_dir / PROPERTIES_FILENAME,
         "the property scaling report": temp_dir / SCALING_FILENAME,
+        "the censoring report": temp_dir / CENSORING_FILENAME,
         "the fragment database": temp_dir / FRAGDB_FILENAME,
         "the mmpdb database": Path(mmpdb_file) if mmpdb_file else temp_dir / MMPDB_FILENAME,
     }
@@ -1079,6 +1304,7 @@ def export_graph_elements(
     spec: tuple[dict, ...] = NODE_EDGE_SPEC,
     write_csv: bool = False,
     documents: provenance.BuildDocuments | None = None,
+    censored: censoring.CensoredMeasurements | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Run every export query against the mmpdb database.
 
@@ -1089,6 +1315,14 @@ def export_graph_elements(
     before the CSVs are written, so the CSVs and the Neo4j load hold the same
     elements. Left out, the export is exactly what mmpdb holds and carries no
     provenance.
+
+    ``censored`` carries the measurements the exact-value policy excluded
+    before indexing. Given, the censoring report is written beside the scaling
+    report and the loss is logged per property; left out, no report is written
+    and any report already in the working directory is removed, because a
+    report of no censoring and a report made without the record are not the
+    same statement, and an earlier export's figures must not pass for this
+    one's. See :mod:`mmp_kg.utils.censoring`.
     """
     settings = settings or get_settings()
     mmpdb = get_dbase("mmpdb", db_path=mmpdb_file)
@@ -1122,6 +1356,15 @@ def export_graph_elements(
     if PAIR_DELTA_QUERY in frames:
         report_pairs_without_deltas(mmpdb)
         report_statistic_delta_agreement(mmpdb)
+
+    # After the checks that can refuse the export and before the CSVs: a run
+    # that is going to be refused should not leave a censoring report behind
+    # describing a graph it never wrote. The database is passed as a protected
+    # input for the reason the CSV writer passes it.
+    if censored is not None:
+        report_censoring(mmpdb, censored, settings, protected=(mmpdb_file,))
+    else:
+        discard_censoring_report(settings, protected=(mmpdb_file,))
 
     if documents is not None:
         provenance.attach(frames, documents)
