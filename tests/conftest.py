@@ -178,6 +178,70 @@ def pair_mmpdb(tmp_path):
     return build
 
 
+#: The three tables ``get_property_nodes`` and ``get_compound_property_edges``
+#: read, as mmpdb declares them (mmpdblib/schema.sql). ``compound_property``
+#: has no UNIQUE constraint on (compound_id, property_name_id) in the schema;
+#: ``mmpdb index`` writes one row per pair all the same, which is what the
+#: export relies on and what a test can therefore break on purpose.
+_PROPERTY_SCHEMA = """
+CREATE TABLE compound (
+    id INTEGER PRIMARY KEY,
+    public_id VARCHAR(255) NOT NULL UNIQUE,
+    input_smiles VARCHAR(255) NOT NULL,
+    clean_smiles VARCHAR(255) NOT NULL,
+    clean_num_heavies INTEGER NOT NULL
+);
+CREATE TABLE property_name (
+    id INTEGER PRIMARY KEY,
+    name VARCHAR(255) NOT NULL UNIQUE
+);
+CREATE TABLE compound_property (
+    id INTEGER PRIMARY KEY,
+    compound_id INTEGER NOT NULL REFERENCES compound (id),
+    property_name_id INTEGER NOT NULL REFERENCES property_name (id),
+    value REAL NOT NULL
+);
+"""
+
+
+@pytest.fixture
+def property_mmpdb(tmp_path):
+    """Build a minimal mmpdb holding only the property tables.
+
+    Call it with ``(public_ids, property_names, values)``, where ``values`` are
+    ``(compound_id, property_name_id, value)`` tuples and both ids are 1-based
+    positions in the two lists. A real build cannot be made to hold a property
+    name that no compound has a value for -- ``mmpdb index`` decides that from
+    which compounds survive fragmentation -- so writing the tables directly is
+    the only way to pin it.
+    """
+    import sqlite3
+
+    def build(public_ids, property_names, values, name="properties.mmpdb"):
+        path = tmp_path / name
+        with sqlite3.connect(path) as db:
+            db.executescript(_PROPERTY_SCHEMA)
+            db.executemany(
+                "INSERT INTO compound VALUES (?, ?, ?, ?, ?)",
+                [
+                    (i, public_id, "C" * i, "C" * i, i)
+                    for i, public_id in enumerate(public_ids, start=1)
+                ],
+            )
+            db.executemany(
+                "INSERT INTO property_name VALUES (?, ?)",
+                list(enumerate(property_names, start=1)),
+            )
+            db.executemany(
+                "INSERT INTO compound_property (compound_id, property_name_id, "
+                "value) VALUES (?, ?, ?)",
+                list(values),
+            )
+        return path
+
+    return build
+
+
 @pytest.fixture(scope="session")
 def chembl_db() -> Path:
     if not CHEMBL_FIXTURE.exists():

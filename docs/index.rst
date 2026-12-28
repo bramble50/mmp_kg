@@ -46,6 +46,8 @@ Fragment               node               ``smiles`` (key), ``num_heavies``
 Environment            node               ``smarts`` (key), ``pseudosmiles``, ``parent_smarts``
 Constant               node               ``smiles`` (key), the scaffold a matched pair holds
                                           constant; see `Scaffolds`_
+Property               node               ``name`` (key), ``base_property``, ``scale``; one per
+                                          property mmpdb indexed
 Document               node               ``chembl_id`` (key), the ChEMBL document
 IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds; read it
                                           undirected, ``-[:IS_MMP_OF]-``. Carries
@@ -53,6 +55,9 @@ IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds;
 HAS_CONSTANT           Compound->Constant one per (compound, scaffold): this compound
                                           holds this scaffold constant in some matched
                                           pair; see `Scaffolds`_
+HAS_PROPERTY           Compound->Property one per measured value: ``value``,
+                                          ``base_property``, ``scale``, ``documents``,
+                                          ``document_key``; see `Compound property values`_
 IS_FRAGMENT_OF         Compound->Fragment
 IS_IN_ENVIRONMENT      Fragment->Env
 HAS_PARENT_ENVIRONMENT Env->Env           child (specific) -> parent (general); see
@@ -278,6 +283,54 @@ pair measured on a different scaffold.
 
 What the node adds is the scaffold itself — which scaffold two compounds share,
 which compounds sit on one, and a node to group, rank or project on.
+
+Compound property values
+------------------------
+
+The measurements mmpdb was given, which nothing read until now: 19,284 of them
+in the build from CHEMBL3301361, over all 4,190 compounds. Each is a
+relationship to a ``Property`` node,
+``(:Compound)-[:HAS_PROPERTY {value, base_property, scale}]->(:Property {name})``,
+one node per property mmpdb indexed — 39 in this build, of which 2 carry no
+measurement because the only compounds measured for them did not survive
+fragmentation.
+
+A key on the ``Compound`` node would have been simpler and is wrong for this
+graph: ``node_query`` emits ``SET n.<p> = row.<p>``, so a second document
+measuring the same compound and property would replace the first document's
+number silently. The value is a function of the build — it is the mean of that
+compound's measurements across the build's documents, and on the ``log`` and
+``z`` scales it is standardised over every compound in the build — so the
+relationship is keyed on ``document_key`` and two builds' values sit side by
+side. ``documents`` on the same relationship is the compound's own, which can be
+a subset of the build's set.
+
+``base_property`` and ``scale`` are split out of the written name during the
+export, so selecting one scale is a property lookup rather than a suffix match:
+
+.. code-block:: cypher
+
+    MATCH (c:Compound)-[r:HAS_PROPERTY]->()
+    WHERE r.base_property = '3301363_LogD7.4_none_none'
+      AND r.scale = 'raw' AND r.value > 3.0
+    RETURN count(DISTINCT c)
+
+which is served by the composite index ``HAS_PROPERTY(base_property, scale,
+value)``: 864 dbHits against 47,947 for the same query as a relationship type
+scan. ``DISTINCT`` because ``count(c)`` counts matching measurements, which in a
+graph accumulated over several documents is one per build rather than one per
+compound; add ``AND r.document_key = $build`` to ask the question of one build.
+
+The raw value is kept and readable, the ChEMBL number with no transform applied
+— where the build retained several measurements of one compound and property, it
+is their unweighted mean, censored results having been dropped first. See
+`Property scales`_.
+
+A compound cannot hold two values for one property: mmpdb only indexes
+``(compound_id, property_name_id)`` without making it unique, so
+``require_unique_measurements`` refuses such a database before the export,
+naming the compound, the property and the values. Both rows would otherwise
+reach the same ``MERGE`` and the second would replace the first in place.
 
 Document provenance
 -------------------

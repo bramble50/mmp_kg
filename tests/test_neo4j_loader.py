@@ -40,10 +40,11 @@ def test_keys_are_stable_values_not_mmpdb_row_ids():
         "Fragment": "smiles",
         "Environment": "smarts",
         "Constant": "smiles",
+        "Property": "name",
         "Document": "chembl_id",
     }
     keyed = {prop for _, _, prop in neo4j_loader.CONSTRAINTS}
-    assert keyed == {"public_id", "smiles", "smarts", "chembl_id"}
+    assert keyed == {"public_id", "smiles", "smarts", "name", "chembl_id"}
     # A Fragment and a Constant are both keyed on a SMILES and are different
     # kinds of thing, so they are separate labels with separate constraints.
     labels = {label for _, label, _ in neo4j_loader.CONSTRAINTS}
@@ -101,9 +102,12 @@ def driver():
         pytest.skip(f"{message} Set MMPKG_NEO4J_* to run it.")
     yield drv, settings
     with drv.session(database=settings.neo4j_database) as s:
+        # ``n.name`` is the Property node's key; without it the measurements
+        # these tests write would accumulate in the graph between runs.
         s.run(
             "MATCH (n) WHERE n.public_id STARTS WITH $p OR n.smiles STARTS WITH $p "
-            "OR n.smarts STARTS WITH $p OR n.chembl_id STARTS WITH $p DETACH DELETE n",
+            "OR n.smarts STARTS WITH $p OR n.chembl_id STARTS WITH $p "
+            "OR n.name STARTS WITH $p DETACH DELETE n",
             p=PREFIX,
         ).consume()
     drv.close()
@@ -2102,3 +2106,260 @@ def test_a_shared_scaffold_is_one_node_however_many_compounds_hold_it(driver):
         ).single()
     assert row["nodes"] == 1
     assert row["links"] == 3
+# ------------------------------------------------- compound property values
+#
+# The measurements mmpdb was given, as
+# ``(:Compound)-[:HAS_PROPERTY {value, base_property, scale}]->(:Property)``.
+# The value is a function of the build -- see
+# ``provenance.DOCUMENT_KEYED_QUERIES`` -- so the document set is part of the
+# relationship's identity, as it is for a rule statistic.
+
+TEST_PROPERTY = f"{PREFIX}1_logD_none_none"
+TEST_PROPERTY_Z = f"{PREFIX}1_logD_none_none__z"
+
+
+def _measurement_frames(documents, raw, z, *, document_key=None):
+    """``_document_frames`` plus the two property frames."""
+    frames = _document_frames(documents, 0.5, document_key=document_key)
+    key = (document_key if document_key is not None
+           else "+".join(sorted(documents)))
+    frames["get_property_nodes"] = pd.DataFrame([
+        {"name": TEST_PROPERTY, "base_property": TEST_PROPERTY, "scale": "raw"},
+        {"name": TEST_PROPERTY_Z, "base_property": TEST_PROPERTY, "scale": "z"},
+    ])
+    frames["get_compound_property_edges"] = pd.DataFrame([
+        {"start_id": TEST_COMPOUNDS[0], "end_id": TEST_PROPERTY,
+         "property_name": TEST_PROPERTY, "value": raw,
+         "base_property": TEST_PROPERTY, "scale": "raw",
+         "documents": list(documents), "document_key": key},
+        {"start_id": TEST_COMPOUNDS[0], "end_id": TEST_PROPERTY_Z,
+         "property_name": TEST_PROPERTY_Z, "value": z,
+         "base_property": TEST_PROPERTY, "scale": "z",
+         "documents": list(documents), "document_key": key},
+    ])
+    return frames
+
+
+def _measurement_rows(drv, settings):
+    """Every test measurement as a sorted ``(document_key, scale, value)`` list.
+
+    A list rather than a dict, for the reason ``_rule_rows`` gives: a duplicate
+    relationship would be collapsed by a dict and an idempotence assertion
+    would pass without checking anything.
+    """
+    with drv.session(database=settings.neo4j_database) as s:
+        return sorted(
+            (r["document_key"], r["scale"], r["value"])
+            for r in s.run(
+                "MATCH (:Compound)-[r:HAS_PROPERTY]->(p:Property) "
+                "WHERE p.name STARTS WITH $p "
+                "RETURN r.document_key AS document_key, r.scale AS scale, "
+                "       r.value AS value", p=PREFIX,
+            )
+        )
+
+
+def test_measurements_are_declared_document_keyed():
+    """Declared, not inferred from a ``rule_key`` column: by query name for the
+    export's own provenance, and by relationship type for the loader's
+    ``UNATTRIBUTED`` fallback, which must also hold for an aliased frame."""
+    from mmp_kg.utils import provenance
+
+    assert "get_compound_property_edges" in provenance.DOCUMENT_KEYED_QUERIES
+    assert "get_fragment_fragment_edges" in provenance.DOCUMENT_KEYED_QUERIES
+    assert provenance.DOCUMENT_KEYED_TYPES == {
+        "HAS_PROPERTY", "MMP_RULE_ENVIRONMENT",
+    }
+
+
+def test_property_nodes_are_keyed_on_their_name():
+    assert neo4j_loader._KEY_PROPERTY["Property"] == "name"
+    assert ("property_name_unique", "Property", "name") in neo4j_loader.CONSTRAINTS
+
+
+def test_edge_query_matches_the_property_node_on_its_name():
+    q = neo4j_loader.edge_query(
+        "HAS_PROPERTY", "Compound", "Property",
+        ["start_id", "end_id", "value", "scale", "document_key"],
+        ("document_key",),
+    )
+    assert "MATCH (a:Compound {public_id: row.start_id})" in q
+    assert "MATCH (b:Property {name: row.end_id})" in q
+    assert "MERGE (a)-[r:HAS_PROPERTY {document_key: row.document_key}]->(b)" in q
+    assert "SET r.value = row.value" in q
+    assert "SET r.scale = row.scale" in q
+
+
+def test_a_measurement_round_trips_with_its_raw_value(driver):
+    """The acceptance criterion: the value is readable back out of the graph,
+    with its base property and scale queryable without matching suffixes."""
+    drv, settings = driver
+    written = neo4j_loader.load_frames(
+        _measurement_frames([DOC_A], 3.34, 0.9587), settings, driver=drv
+    )
+    assert written["get_property_nodes"] == 2
+    assert written["get_compound_property_edges"] == 2
+
+    with drv.session(database=settings.neo4j_database) as s:
+        rows = {
+            r["scale"]: (r["value"], r["name"], r["base_property"], r["documents"])
+            for r in s.run(
+                "MATCH (c:Compound {public_id: $id})-[r:HAS_PROPERTY]->(p:Property) "
+                "RETURN r.scale AS scale, r.value AS value, p.name AS name, "
+                "       r.base_property AS base_property, "
+                "       r.documents AS documents",
+                id=TEST_COMPOUNDS[0],
+            )
+        }
+    assert rows["raw"] == (3.34, TEST_PROPERTY, TEST_PROPERTY, [DOC_A])
+    assert rows["z"] == (0.9587, TEST_PROPERTY_Z, TEST_PROPERTY, [DOC_A])
+
+    # Asking for one scale is a property lookup, not a string match.
+    with drv.session(database=settings.neo4j_database) as s:
+        raw_only = s.run(
+            "MATCH (c:Compound {public_id: $id})-[r:HAS_PROPERTY]->() "
+            "WHERE r.scale = 'raw' AND r.base_property = $base "
+            "RETURN r.value AS value", id=TEST_COMPOUNDS[0], base=TEST_PROPERTY,
+        ).single()["value"]
+    assert raw_only == 3.34
+
+
+def test_a_reloaded_measurement_is_not_duplicated(driver):
+    drv, settings = driver
+    neo4j_loader.load_frames(
+        _measurement_frames([DOC_A], 3.34, 0.9587), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _measurement_frames([DOC_A], 3.34, 0.9587), settings, driver=drv)
+
+    assert _measurement_rows(drv, settings) == [
+        (DOC_A, "raw", 3.34), (DOC_A, "z", 0.9587),
+    ]
+
+
+def test_two_document_sets_keep_both_measurements(driver):
+    """The schema decision this relationship exists for.
+
+    A scalar on the ``Compound`` node is overwritten by the second build that
+    measures the same property. Here the two coexist, because the value is a
+    function of the build: the raw value is the mean of that compound's
+    measurements across the build's documents, and the ``z`` value is
+    standardised over the whole build.
+    """
+    drv, settings = driver
+    neo4j_loader.load_frames(
+        _measurement_frames([DOC_A], 3.34, 0.9587), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _measurement_frames([DOC_A, DOC_B], 2.50, -0.25), settings, driver=drv)
+
+    assert _measurement_rows(drv, settings) == [
+        (DOC_A, "raw", 3.34),
+        (DOC_A, "z", 0.9587),
+        (f"{DOC_A}+{DOC_B}", "raw", 2.50),
+        (f"{DOC_A}+{DOC_B}", "z", -0.25),
+    ]
+
+
+def test_an_unattributed_measurement_cannot_overwrite_an_attributed_one(driver):
+    """An export made without provenance carries no ``document_key``.
+
+    Merged on the two endpoints alone it would match the attributed
+    relationship and replace its value, leaving the ``documents`` list in place
+    to claim a provenance the number no longer has -- the hazard the rule
+    statistics already guard against. It must be its own relationship instead.
+    """
+    drv, settings = driver
+    neo4j_loader.load_frames(
+        _measurement_frames([DOC_A], 3.34, 0.9587), settings, driver=drv)
+
+    legacy = _measurement_frames([DOC_A], 99.0, 99.0)
+    for name in ("get_compound_property_edges",):
+        legacy[name] = legacy[name].drop(columns=["document_key", "documents"])
+    neo4j_loader.load_frames(legacy, settings, driver=drv)
+
+    assert _measurement_rows(drv, settings) == [
+        ("(unattributed)", "raw", 99.0),
+        ("(unattributed)", "z", 99.0),
+        (DOC_A, "raw", 3.34),
+        (DOC_A, "z", 0.9587),
+    ]
+
+
+def test_an_aliased_unattributed_measurement_cannot_overwrite_either_build(driver):
+    """``load_frames(spec=...)`` takes a frame under any name the caller likes.
+
+    The fallback is keyed on the relationship *type* rather than the query name
+    for exactly this case: an aliased frame writing ``HAS_PROPERTY`` is the same
+    relationship in the graph, so merged on its endpoints alone it would match
+    every attributed copy at once and one ``SET`` would replace both builds'
+    values. Two attributed builds first, so the test fails if the aliased load
+    reaches either of them.
+    """
+    drv, settings = driver
+    neo4j_loader.load_frames(
+        _measurement_frames([DOC_A], 3.34, 0.9587), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _measurement_frames([DOC_A, DOC_B], 7.25, 1.5), settings, driver=drv)
+
+    aliased = _measurement_frames([DOC_A], 99.0, 99.0)
+    frame = aliased["get_compound_property_edges"].drop(
+        columns=["document_key", "documents"])
+    spec = (
+        {"kind": "edges", "type": "HAS_PROPERTY", "query": "custom_measurements",
+         "start": "Compound", "end": "Property"},
+    )
+    neo4j_loader.load_frames(
+        {"custom_measurements": frame}, settings, driver=drv, spec=spec)
+
+    assert _measurement_rows(drv, settings) == [
+        ("(unattributed)", "raw", 99.0),
+        ("(unattributed)", "z", 99.0),
+        (DOC_A, "raw", 3.34),
+        (DOC_A, "z", 0.9587),
+        (f"{DOC_A}+{DOC_B}", "raw", 7.25),
+        (f"{DOC_A}+{DOC_B}", "z", 1.5),
+    ]
+
+
+def test_an_aliased_unattributed_rule_cannot_overwrite_either_build(driver):
+    """The same for the statistics, which is what the ``rule_key`` test guarded.
+
+    A frame carrying ``rule_key`` under a name of the caller's choosing is
+    covered twice over now -- by its type and by the column -- and either alone
+    is enough to keep it off the attributed relationships.
+    """
+    drv, settings = driver
+    neo4j_loader.load_frames(_document_frames([DOC_A], 0.5), settings, driver=drv)
+    neo4j_loader.load_frames(
+        _document_frames([DOC_A, DOC_B], 7.25), settings, driver=drv)
+
+    frame = _document_frames([DOC_A], 99.0)["get_fragment_fragment_edges"].drop(
+        columns=["document_key", "documents"])
+    spec = (
+        {"kind": "edges", "type": "MMP_RULE_ENVIRONMENT", "query": "custom_rules",
+         "start": "Fragment", "end": "Fragment"},
+    )
+    neo4j_loader.load_frames(
+        {"custom_rules": frame}, settings, driver=drv, spec=spec)
+
+    assert _rule_rows(drv, settings) == [
+        ("(unattributed)", 99.0), (DOC_A, 0.5), (f"{DOC_A}+{DOC_B}", 7.25),
+    ]
+
+
+def test_the_measurement_index_and_constraint_are_created(driver):
+    """The composite index is what turns the selection a reader makes --
+    "which compounds measure above x for this property, on this scale" -- from
+    a scan of every ``HAS_PROPERTY`` relationship into a seek. Measured on the
+    CHEMBL3301361 build: 47,947 dbHits against 864."""
+    drv, settings = driver
+    neo4j_loader.create_constraints(drv, settings)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        indexes = {
+            r["name"]: (r["entityType"], r["labelsOrTypes"], r["properties"])
+            for r in s.run("SHOW INDEXES")
+        }
+    assert indexes["has_property_base_scale_value"] == (
+        "RELATIONSHIP", ["HAS_PROPERTY"], ["base_property", "scale", "value"]
+    )
+    assert indexes["property_name_unique"][:2] == ("NODE", ["Property"])
