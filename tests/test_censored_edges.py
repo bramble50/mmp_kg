@@ -309,28 +309,37 @@ def test_strictness_survives_the_clipping_endpoint_it_points_away_from(tmp_path)
         ).iloc[0] == censored_edges.INCREASE
 
 
-def test_the_upper_endpoint_is_not_reachable_from_a_percentage(tmp_path):
-    """The mirror case is sound but unreachable, and 99.9% is not it.
+def test_the_upper_endpoint_is_the_mirror_of_the_lower_one(tmp_path):
+    """At 99.9% a ``<`` bound proves a fall, since only what is above collapses.
 
-    ``0.1 / 100`` is exactly ``0.001``, so a percentage does land on the lower
-    clipping endpoint. No percentage lands on the upper one: ``99.9 / 100`` is
-    ``0.9990000000000001``, a hair *above* ``1 - 1e-3``, so 99.9% is clipped
-    like anything beyond the endpoint and proves nothing on the logit -- the
-    opposite of what the lower endpoint does. The ``<=`` in the ``BELOW``
-    branch is still the correct condition, and is what would hold if the
-    epsilon or the units changed; it is simply not exercised by a percentage.
-    Asserting a provable fall here would be asserting the arithmetic away.
+    This test previously asserted the opposite, on the grounds that
+    ``99.9 / 100`` is ``0.9990000000000001`` and so lands a representable step
+    *above* the clip point. That conflated two different questions: whether a
+    value's own fraction is clipped, and whether the values on one side of it
+    collapse together. No percentage lies between the clip point and 99.9%, so
+    every smaller one still has a strictly smaller logit and the fall is real.
+    The comparison is made in percentage units for exactly this reason.
     """
     record = _percent_record([("A", 99.9, None), ("B", 99.9, "<")], tmp_path)
     pairs = pd.DataFrame({"compound1": ["A"], "compound2": ["B"]})
     exact = censored_edges._exact_by_compound(record, PERCENT_PROPERTY)
     bounds = censored_edges._bounds(record, PERCENT_PROPERTY)
-    assert censored_edges.pair_directions(
-        pairs, exact, *bounds, "identity"
-    ).iloc[0] == censored_edges.DECREASE
-    assert censored_edges.pair_directions(
-        pairs, exact, *bounds, "logit"
-    ).iloc[0] == censored_edges.NO_DIRECTION
+    for transform in ("identity", "logit"):
+        assert censored_edges.pair_directions(
+            pairs, exact, *bounds, transform
+        ).iloc[0] == censored_edges.DECREASE
+
+
+def test_a_non_strict_bound_at_an_endpoint_proves_nothing_either_way(tmp_path):
+    """``<=99.9`` permits equality, so the scale cannot rescue it."""
+    record = _percent_record([("A", 99.9, None), ("B", 99.9, "<=")], tmp_path)
+    pairs = pd.DataFrame({"compound1": ["A"], "compound2": ["B"]})
+    exact = censored_edges._exact_by_compound(record, PERCENT_PROPERTY)
+    bounds = censored_edges._bounds(record, PERCENT_PROPERTY)
+    for transform in ("identity", "logit"):
+        assert censored_edges.pair_directions(
+            pairs, exact, *bounds, transform
+        ).iloc[0] == censored_edges.NO_DIRECTION
 
 
 def test_the_direction_the_endpoint_does_collapse_still_proves_nothing(tmp_path):
@@ -341,9 +350,11 @@ def test_the_direction_the_endpoint_does_collapse_still_proves_nothing(tmp_path)
     Widening faithfulness must not reach this case.
     """
     for value, relation, raw_direction in (
+        # Each endpoint collapses the side it faces: below 0.1% and above 99.9%.
         (0.1, "<", censored_edges.DECREASE),
+        (99.9, ">", censored_edges.INCREASE),
         (0.05, ">", censored_edges.INCREASE),
-        (99.95, ">", censored_edges.INCREASE),
+        (99.95, "<", censored_edges.DECREASE),
     ):
         record = _percent_record(
             [("A", value, None), ("B", value, relation)], tmp_path
