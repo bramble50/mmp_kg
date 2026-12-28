@@ -549,6 +549,48 @@ def test_a_delta_carries_both_compounds_documents_and_the_build():
     }
 
 
+def test_a_measurement_claims_no_document_its_compound_lacks():
+    """The Property node is a label, not a measured element, so there is
+    nothing at the far end of the edge to union in. Compound 1 is in A only, so
+    its measurement is in A only, whatever else the build covers."""
+    frames = _full_export()
+    frames["get_compound_property_edges"] = pd.DataFrame([
+        {"start_id": "1", "end_id": "P", "property_name": "P", "value": 1.0},
+        {"start_id": "2", "end_id": "P", "property_name": "P", "value": 2.0},
+    ])
+    documents = provenance.BuildDocuments.from_assay_data(
+        [DOC_A, DOC_B], _assay_data(("1", DOC_A), ("2", DOC_B))
+    )
+    measurements = provenance.attach(frames, documents)["get_compound_property_edges"]
+
+    assert measurements["documents"].tolist() == [[DOC_A], [DOC_B]]
+    # The identity is still the build's whole set: both rows are values this
+    # build produced, and another build's are different numbers.
+    assert set(measurements["document_key"]) == {
+        provenance.document_key([DOC_A, DOC_B])
+    }
+
+
+def test_a_measurement_carries_both_the_compound_and_the_build(built_mmpdb):
+    """``documents`` is the compound's; ``document_key`` is the build's.
+
+    They answer different questions, and for a measurement both are needed: the
+    list says which documents the compound was measured in, and the key says
+    which build's numbers these are -- the raw value being the mean over the
+    build's documents and the ``z`` value standardised over the whole build.
+    """
+    database, settings, assay_data = built_mmpdb
+    documents = provenance.BuildDocuments.from_assay_data([DOC_A], assay_data)
+    frames = mmpdb_utils.export_graph_elements(
+        database, settings, documents=documents
+    )
+
+    measurements = frames["get_compound_property_edges"]
+    assert not measurements.empty
+    assert set(measurements["document_key"]) == {DOC_A}
+    assert measurements["documents"].map(tuple).unique().tolist() == [(DOC_A,)]
+
+
 def test_the_delta_export_carries_provenance(built_mmpdb):
     database, settings, assay_data = built_mmpdb
     documents = provenance.BuildDocuments.from_assay_data([DOC_A], assay_data)

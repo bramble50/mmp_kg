@@ -28,6 +28,17 @@ on the element:
     Derived the same way, through ``IS_IN_ENVIRONMENT`` from the fragments in
     it.
 
+``Property``
+    None. A ``Property`` node is the name of a column of the properties file,
+    not a measured element: it has no provenance of its own, and the
+    measurements hanging off it carry theirs. See ``HAS_PROPERTY`` below.
+
+``HAS_PROPERTY``
+    Both, and they mean different things. ``documents`` is the compound's --
+    the documents the compound was measured in -- and ``document_key`` is the
+    build's whole set, because the value is a function of the build; see
+    :data:`DOCUMENT_KEYED_QUERIES`.
+
 ``PROPERTY_DELTA``
     Both, and they mean different things. ``documents`` is the union of the two
     compounds', the delta being computed from a value of each, and
@@ -87,17 +98,20 @@ UNATTRIBUTED = "(unattributed)"
 #: an export carries no provenance at all, :data:`UNATTRIBUTED` in its place.
 #:
 #: Two so far, for the same reason. A rule statistic is computed over every pair
-#: in the build. A pair delta is the difference between two values that
-#: ``mmpdb index`` was given, and those are the mean of each compound's
-#: measurements across the build's documents, transformed and standardised over
-#: the whole build on the ``log`` and ``z`` scales -- so a build covering other
-#: documents gives the same pair and property a different delta, and neither is
-#: a correction of the other.
+#: in the build. A measurement is the value ``mmpdb index`` was given, which is
+#: the mean of that compound's measurements across the build's documents, and
+#: on the ``log`` and ``z`` scales is transformed and standardised over the
+#: whole build as well -- so two builds covering different documents give the
+#: same compound and property different values, and one value is not a
+#: correction of the other. A pair delta is the difference between two such
+#: values, so it depends on the build in exactly the same way.
 #:
-#: Declared here rather than inferred from a column in the loader: a delta
-#: carries no ``rule_key``, which is what the loader used to recognise.
+#: Declared here rather than inferred from a column in the loader: neither a
+#: measurement nor a delta carries a ``rule_key``, which is what the loader used
+#: to recognise.
 DOCUMENT_KEYED_QUERIES: frozenset[str] = frozenset({
     "get_fragment_fragment_edges",
+    "get_compound_property_edges",
     "get_compound_property_delta_edges",
 })
 
@@ -113,6 +127,7 @@ DOCUMENT_KEYED_QUERIES: frozenset[str] = frozenset({
 #: enforces, so the type is what the fallback tests.
 DOCUMENT_KEYED_TYPES: frozenset[str] = frozenset({
     "MMP_RULE_ENVIRONMENT",
+    "HAS_PROPERTY",
     "PROPERTY_DELTA",
 })
 
@@ -144,6 +159,10 @@ _EDGE_SOURCES: dict[str, tuple[str, str | None]] = {
     # behaves; the rule *statistics* differ because a statistic is computed over
     # a document set and so is a different value per set.
     "get_compound_measured_pair_edges": ("compounds", "compounds"),
+    # Compound -> Property: the compound decides. The Property node is a label
+    # for a column of the properties file, not a measured element, so there is
+    # nothing at the other end to union in.
+    "get_compound_property_edges": ("compounds", None),
     # PROPERTY_DELTA, between two measured compounds: the delta is computed
     # from a value of each, so it came from the documents of either.
     "get_compound_property_delta_edges": ("compounds", "compounds"),
@@ -332,6 +351,16 @@ def attach(
     if rules is not None and not rules.empty:
         rules[DOCUMENTS] = [list(documents.ids)] * len(rules)
         rules[DOCUMENT_KEY] = documents.key
+
+    # A measurement's *identity* is the build's document set too, for the
+    # reason given on DOCUMENT_KEYED_QUERIES, so it takes the same key. Its
+    # ``documents`` list is not overwritten: that was set above from the
+    # compound, and it says which documents the compound was measured in, which
+    # can be a subset of the build. The two answer different questions -- where
+    # the measurement came from, and which build's numbers these are.
+    measurements = frames.get("get_compound_property_edges")
+    if measurements is not None and not measurements.empty:
+        measurements[DOCUMENT_KEY] = documents.key
 
     # A delta's *identity* is the build's document set too, for the reason
     # DOCUMENT_KEYED_QUERIES gives. Its ``documents`` list is left as the union

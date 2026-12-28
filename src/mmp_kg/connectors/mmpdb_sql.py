@@ -83,6 +83,26 @@ QUERIES: dict[str, str] = {
         FROM environment_fingerprint ef
         WHERE ef.id IN (SELECT environment_fingerprint_id FROM rule_environment)
     """,
+    # The properties mmpdb indexed, one node per ``property_name`` row.
+    #
+    # Every row is exported, not only the ones some compound has a value for.
+    # In the database built from CHEMBL3301361 that is 39 names of which 37
+    # carry measurements: ``3301374_pKa_B3_none_none`` and its ``__z`` variant
+    # have none, because the properties file holds that column for exactly two
+    # compounds (``280148`` and ``2144205``) and neither survives into mmpdb's
+    # ``compound`` table. Filtering them out would make the graph quietly
+    # disagree with the database about how many properties the build defined;
+    # they are exported instead and carry no ``HAS_PROPERTY`` relationship,
+    # which says the same thing and says it where it can be read.
+    #
+    # ``base_property`` and ``scale`` are added after the query by
+    # ``mmp_kg.utils.property_scaling.annotate_property_scale``, which the
+    # export runs over the ``name`` column for this frame; see the
+    # ``scale_column`` entry in ``mmp_kg.utils.mmpdb_utils.NODE_EDGE_SPEC``.
+    "get_property_nodes": """
+        SELECT pn.name AS name
+        FROM property_name pn
+    """,
     # ---------------------------------------------------------------- edges
     # Environment -> Environment : HAS_PARENT_ENVIRONMENT
     #
@@ -303,6 +323,45 @@ QUERIES: dict[str, str] = {
         WHERE cs.id IS NULL
         ORDER BY p.id
     """,
+    # Compound -> Property : HAS_PROPERTY (the measurements themselves)
+    #
+    # mmpdb's ``compound_property`` table is one row per (compound, property)
+    # with the value the properties file gave it: 19,284 rows over 4,190
+    # compounds in the database built from CHEMBL3301361, every compound
+    # carrying at least two. Until now nothing read it, so the graph held the
+    # rule statistics computed *from* these values but not the values.
+    #
+    # One relationship per row, to a ``Property`` node rather than a key on the
+    # ``Compound`` node; see README.rst, "Compound property values", for why.
+    #
+    # ``value`` is the number mmpdb indexed, which for a ``__log`` or ``__z``
+    # name is the transformed or standardised value, and for the plain name is
+    # the raw ChEMBL measurement. ``property_name`` is carried as well as being
+    # the end node's key, so a measurement can be read off the relationship
+    # alone; ``base_property`` and ``scale`` are derived from it after the
+    # query by ``property_scaling.annotate_property_scale``, so a query can ask
+    # for one scale without matching suffixes in Cypher.
+    #
+    # No DISTINCT: ``compound_property`` is one row per (compound_id,
+    # property_name_id) -- 19,284 rows and 19,284 distinct combinations in this
+    # build -- so one row out per row in. mmpdb's schema only *indexes* that
+    # pair, it does not make it unique, so a database this pipeline did not
+    # build could hold two; ``get_duplicate_compound_properties`` below is what
+    # refuses one before anything is written.
+    "get_compound_property_edges": """
+        SELECT c.public_id AS start_id,
+               pn.name     AS end_id,
+               pn.name     AS property_name,
+               cp.value    AS value
+        FROM compound_property cp
+        JOIN compound c ON c.id = cp.compound_id
+        JOIN property_name pn ON pn.id = cp.property_name_id
+    """,
+    # Compounds measured twice for the same property. HAS_PROPERTY is keyed on
+    # (compound, property, document set), so two rows for one key reach the same
+    # MERGE and the second SET replaces the first value -- and because the loader
+    # counts the input rows whose endpoints matched, both are counted and the
+    # load looks complete. The export refuses rather than choose a winner; see
     # Compound -> Compound : PROPERTY_DELTA (how much the property changed)
     #
     # One relationship per (unordered compound pair, property both compounds
@@ -381,9 +440,8 @@ QUERIES: dict[str, str] = {
     #
     # ``mmpdb index`` cannot produce such a row from this pipeline's properties
     # file, which is pivoted one value per (compound, property) before it is
-    # written, so this guards the schema's allowance -- mmpdb only indexes
-    # ``(compound_id, property_name_id)``, it does not make it unique -- and a
-    # database loaded by other means.
+    # written, so this guards the schema's allowance and a database loaded by
+    # other means.
     "get_duplicate_compound_properties": """
         SELECT c.public_id          AS public_id,
                pn.name              AS property_name,

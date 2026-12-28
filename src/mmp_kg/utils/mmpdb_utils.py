@@ -48,15 +48,19 @@ PARENT_GAP_QUERY = "get_environment_parent_gaps"
 CONSTANT_GAP_QUERY = "get_pairs_with_unresolvable_constants"
 #: The per-``pair``-row export, which the constant check guards.
 MEASURED_PAIR_QUERY = "get_compound_measured_pair_edges"
+#: The measured values themselves.
+PROPERTY_EDGE_QUERY = "get_compound_property_edges"
 #: The per-(pair, property) deltas, and the two checks reported beside them:
 #: the pairs that share no property and so can have none, and the agreement
 #: between mmpdb's rule statistics and the deltas they were computed over.
 PAIR_DELTA_QUERY = "get_compound_property_delta_edges"
 DELTA_GAP_QUERY = "get_pairs_without_shared_properties"
 STATISTIC_AGREEMENT_QUERY = "get_statistic_delta_agreement"
-#: Compounds measured twice for one property. Refused before the deltas are
-#: exported, because each such row gives a delta for the same (pair, property,
-#: document set) and the second would replace the first in place.
+#: Compounds measured twice for one property. Refused before either export,
+#: because HAS_PROPERTY is keyed on the compound, the property and the document
+#: set, and a delta from such a row carries the same (pair, property, document
+#: set) as its twin -- so in both cases the second row replaces the first in
+#: place.
 DUPLICATE_PROPERTY_QUERY = "get_duplicate_compound_properties"
 
 # Graph elements exported from the mmpdb database, in load order.
@@ -67,6 +71,12 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     {"kind": "nodes", "label": "Compound", "query": "get_compound_nodes", "key": "public_id"},
     {"kind": "nodes", "label": "Fragment", "query": "get_fragment_nodes", "key": "smiles"},
     {"kind": "nodes", "label": "Environment", "query": "get_environment_nodes", "key": "smarts"},
+    # One node per ``property_name`` row. ``scale_column`` names the column
+    # ``property_scaling.annotate_property_scale`` splits into
+    # ``base_property`` and ``scale``; this frame's property name is its key,
+    # where every other frame carries it as ``property_name``.
+    {"kind": "nodes", "label": "Property", "query": "get_property_nodes",
+     "key": "name", "scale_column": "name"},
     {"kind": "edges", "type": "IS_MMP_OF", "query": "get_compound_compound_edges",
      "start": "Compound", "end": "Compound"},
     # One per ``pair`` row, against IS_MMP_OF's one per unordered pair. Directed,
@@ -74,6 +84,10 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     # after the Compound nodes above, so both endpoints exist.
     {"kind": "edges", "type": "MEASURED_PAIR", "query": "get_compound_measured_pair_edges",
      "start": "Compound", "end": "Compound"},
+    # The measurements themselves, one per ``compound_property`` row. Loaded
+    # after the Compound and Property nodes above, so both endpoints exist.
+    {"kind": "edges", "type": "HAS_PROPERTY", "query": PROPERTY_EDGE_QUERY,
+     "start": "Compound", "end": "Property"},
     # One per (unordered compound pair, shared property). ``merge_keys`` is
     # given explicitly: without ``property_name`` in it every property's delta
     # for one pair would merge into a single relationship, and because the
@@ -913,65 +927,6 @@ def report_statistic_delta_agreement(mmpdb, rel_tol: float = 1e-9) -> dict:
     return result
 
 
-class DuplicateMeasurement(ValueError):
-    """A compound holds more than one value for one property.
-
-    Every delta is computed from one value of each compound, so a second row for
-    one key produces a second delta for the same (pair, property, document set).
-    Both reach the same ``MERGE`` and the second ``SET`` replaces the first: a
-    pair whose compounds hold 2.5 and 4.5 against the other's 3.5 exports both
-    -1.0 and +1.0 and keeps whichever lands last. The loader cannot catch it,
-    counting the input rows whose endpoints matched -- and both do.
-
-    Raised before the export, like :class:`UnresolvableConstant`, because
-    choosing between the two values is a decision about the data and not one
-    this pipeline can make. Where a mean is wanted, that is what
-    :func:`write_properties_file` already computes before ``mmpdb index`` is
-    run; where the rows disagree because they came from different documents,
-    the documents should be built separately so each value carries its own
-    ``document_key``.
-    """
-
-
-def require_unique_measurements(mmpdb) -> None:
-    """Raise unless each compound holds one value per property.
-
-    mmpdb's schema indexes ``(compound_id, property_name_id)`` but does not make
-    it unique, so a database loaded by other means -- ``mmpdb loadprops`` run
-    twice over overlapping files, for instance -- can hold two rows for one key.
-    This pipeline's own properties file cannot produce one: it is pivoted to a
-    single value per (compound, property) before ``mmpdb index`` sees it. The
-    CHEMBL3301361 build holds 19,284 rows and 19,284 distinct keys.
-    """
-    duplicates = mmpdb.make_query(DUPLICATE_PROPERTY_QUERY)
-    if duplicates.empty:
-        _logger.info(
-            "Pair deltas: every compound holds at most one value per property, "
-            "so no delta can overwrite another"
-        )
-        return
-    first = duplicates.iloc[0]
-    named = ", ".join(
-        f"{row.public_id}/{row.property_name} ({row.rows_held} rows)"
-        for row in duplicates.head(20).itertuples()
-    )
-    raise DuplicateMeasurement(
-        f"{len(duplicates)} (compound, property) pair(s) hold more than one "
-        f"compound_property row, so one delta would silently replace another: "
-        f"each row of the pair gives a delta for the same (pair, property, "
-        f"document set), which is the whole merge key. First: compound "
-        f"{first['public_id']} (compound_id {first['compound_id']}) holds "
-        f"{first['rows_held']} rows for {first['property_name']!r} "
-        f"(property_name_id {first['property_name_id']}), from "
-        f"{first['lowest_value']} to {first['highest_value']}. Affected: "
-        f"{named}{' ...' if len(duplicates) > 20 else ''}. Resolve the "
-        f"duplicates in the database -- this pipeline's own properties file "
-        f"holds one value per compound and property, so rebuild with "
-        f"create_graph, or build the documents separately so each value carries "
-        f"its own document_key."
-    )
-
-
 class UnresolvableConstant(ValueError):
     """A ``pair`` row names a constant the database does not hold.
 
@@ -1019,6 +974,69 @@ def require_resolvable_constants(mmpdb) -> None:
     )
 
 
+class DuplicateMeasurement(ValueError):
+    """A compound holds more than one value for one property.
+
+    ``HAS_PROPERTY`` is keyed on the compound, the property and the build's
+    document set, so two such rows reach the same ``MERGE`` and the second
+    ``SET`` replaces the first value in place. The loader cannot catch it: it
+    counts the input rows whose endpoints matched, and both rows match, so the
+    load reports itself complete while the graph holds one number.
+
+    The same row breaks ``PROPERTY_DELTA``, which is why the check guards that
+    export as well: every delta is computed from one value of each compound, so
+    a pair whose compounds hold 2.5 and 4.5 against the other's 3.5 exports both
+    -1.0 and +1.0 for one (pair, property, document set) and keeps whichever
+    lands last.
+
+    Raised before the export, like :class:`UnresolvableConstant`, because
+    choosing between the two values is a decision about the data and not one
+    this pipeline can make. Where a mean is wanted, that is what
+    :func:`write_properties_file` already computes before ``mmpdb index`` is
+    run; where the rows disagree because they came from different documents,
+    the documents should be built separately so each value carries its own
+    ``document_key``.
+    """
+
+
+def require_unique_measurements(mmpdb) -> None:
+    """Raise unless each compound holds one value per property.
+
+    mmpdb's schema indexes ``(compound_id, property_name_id)`` but does not make
+    it unique, so a database loaded by other means -- ``mmpdb loadprops`` run
+    twice over overlapping files, for instance -- can hold two rows for one key.
+    This pipeline's own properties file cannot produce one: it is pivoted to a
+    single value per (compound, property) before ``mmpdb index`` sees it. The
+    CHEMBL3301361 build holds 19,284 rows and 19,284 distinct keys.
+    """
+    duplicates = mmpdb.make_query(DUPLICATE_PROPERTY_QUERY)
+    if duplicates.empty:
+        _logger.info(
+            "Compound properties: every compound holds at most one value per "
+            "property, so no measurement or delta can overwrite another"
+        )
+        return
+    first = duplicates.iloc[0]
+    named = ", ".join(
+        f"{row.public_id}/{row.property_name} ({row.rows_held} rows)"
+        for row in duplicates.head(20).itertuples()
+    )
+    raise DuplicateMeasurement(
+        f"{len(duplicates)} (compound, property) pair(s) hold more than one "
+        f"compound_property row, so one value would silently replace another in "
+        f"the HAS_PROPERTY export, which is keyed on the compound, the property "
+        f"and the document set. First: compound {first['public_id']} "
+        f"(compound_id {first['compound_id']}) holds {first['rows_held']} rows "
+        f"for {first['property_name']!r} (property_name_id "
+        f"{first['property_name_id']}), from {first['lowest_value']} to "
+        f"{first['highest_value']}. Affected: {named}"
+        f"{' ...' if len(duplicates) > 20 else ''}. Resolve the duplicates in "
+        f"the database -- this pipeline's own properties file holds one value "
+        f"per compound and property, so rebuild with create_graph, or build the "
+        f"documents separately so each value carries its own document_key."
+    )
+
+
 def export_graph_elements(
     mmpdb_file: Path,
     settings: Settings | None = None,
@@ -1044,10 +1062,14 @@ def export_graph_elements(
         query = item["query"]
         _logger.info("Exporting %s ...", query)
         df = mmpdb.make_query(query)
-        # Statistics carry the written property name, which encodes the scale;
-        # splitting it here means the graph can be filtered on ``scale``
-        # instead of matching suffixes in Cypher.
-        df = property_scaling.annotate_property_scale(df)
+        # Statistics and measurements carry the written property name, which
+        # encodes the scale; splitting it here means the graph can be filtered
+        # on ``scale`` instead of matching suffixes in Cypher. ``scale_column``
+        # says which column holds the name where it is not ``property_name``:
+        # the Property nodes carry it as their key, ``name``.
+        df = property_scaling.annotate_property_scale(
+            df, item.get("scale_column", "property_name")
+        )
         frames[query] = df
 
     if PARENT_EDGE_QUERY in frames:
@@ -1056,10 +1078,11 @@ def export_graph_elements(
     if MEASURED_PAIR_QUERY in frames:
         require_resolvable_constants(mmpdb)
 
-    if PAIR_DELTA_QUERY in frames:
-        # Before the reports, and before any CSV is written: a delta computed
-        # from an ambiguous measurement cannot be reconciled downstream.
+    # Before the reports, and before any CSV is written: neither a measurement
+    # nor a delta computed from an ambiguous value can be reconciled downstream.
+    if PROPERTY_EDGE_QUERY in frames or PAIR_DELTA_QUERY in frames:
         require_unique_measurements(mmpdb)
+    if PAIR_DELTA_QUERY in frames:
         report_pairs_without_deltas(mmpdb)
         report_statistic_delta_agreement(mmpdb)
 

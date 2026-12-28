@@ -174,9 +174,26 @@ def pair_mmpdb(tmp_path):
     return build
 
 
-#: The two property tables the delta export reads, beside :data:`_PAIR_SCHEMA`,
-#: as mmpdb declares them (mmpdblib/schema.sql). ``compound_property.value`` is
-#: NOT NULL there, which is why a missing delta can only mean a missing row.
+#: The compound table, for a fixture that holds the property tables alone.
+#: :data:`_PROPERTY_SCHEMA` leaves it out so that it can also be layered onto a
+#: database :data:`_PAIR_SCHEMA` has already built.
+_COMPOUND_SCHEMA = """
+CREATE TABLE compound (
+    id INTEGER PRIMARY KEY,
+    public_id VARCHAR(255) NOT NULL UNIQUE,
+    input_smiles VARCHAR(255) NOT NULL,
+    clean_smiles VARCHAR(255) NOT NULL,
+    clean_num_heavies INTEGER NOT NULL
+);
+"""
+
+#: The property tables ``get_property_nodes``, ``get_compound_property_edges``
+#: and the delta export read, as mmpdb declares them (mmpdblib/schema.sql).
+#: ``compound_property`` has no UNIQUE constraint on
+#: (compound_id, property_name_id) in the schema; ``mmpdb index`` writes one row
+#: per pair all the same, which is what the export relies on and what a test can
+#: therefore break on purpose. ``value`` is NOT NULL, which is why a missing
+#: delta can only mean a missing row.
 _PROPERTY_SCHEMA = """
 CREATE TABLE property_name (
     id INTEGER PRIMARY KEY,
@@ -188,6 +205,12 @@ CREATE TABLE compound_property (
     property_name_id INTEGER NOT NULL REFERENCES property_name (id),
     value REAL NOT NULL
 );
+"""
+
+#: mmpdb's aggregate statistics, read by the delta-versus-statistic agreement
+#: check. Layered on a database :data:`_PAIR_SCHEMA` built, which holds the
+#: ``rule_environment`` table this references.
+_STATISTICS_SCHEMA = """
 CREATE TABLE rule_environment_statistics (
     id INTEGER PRIMARY KEY,
     rule_environment_id INTEGER NOT NULL REFERENCES rule_environment (id),
@@ -196,6 +219,44 @@ CREATE TABLE rule_environment_statistics (
     avg FLOAT
 );
 """
+
+
+@pytest.fixture
+def property_mmpdb(tmp_path):
+    """Build a minimal mmpdb holding only the property tables.
+
+    Call it with ``(public_ids, property_names, values)``, where ``values`` are
+    ``(compound_id, property_name_id, value)`` tuples and both ids are 1-based
+    positions in the two lists. A real build cannot be made to hold a property
+    name that no compound has a value for -- ``mmpdb index`` decides that from
+    which compounds survive fragmentation -- so writing the tables directly is
+    the only way to pin it.
+    """
+    import sqlite3
+
+    def build(public_ids, property_names, values, name="properties.mmpdb"):
+        path = tmp_path / name
+        with sqlite3.connect(path) as db:
+            db.executescript(_COMPOUND_SCHEMA + _PROPERTY_SCHEMA)
+            db.executemany(
+                "INSERT INTO compound VALUES (?, ?, ?, ?, ?)",
+                [
+                    (i, public_id, "C" * i, "C" * i, i)
+                    for i, public_id in enumerate(public_ids, start=1)
+                ],
+            )
+            db.executemany(
+                "INSERT INTO property_name VALUES (?, ?)",
+                list(enumerate(property_names, start=1)),
+            )
+            db.executemany(
+                "INSERT INTO compound_property (compound_id, property_name_id, "
+                "value) VALUES (?, ?, ?)",
+                list(values),
+            )
+        return path
+
+    return build
 
 
 @pytest.fixture
@@ -216,7 +277,7 @@ def delta_mmpdb(pair_mmpdb, tmp_path):
               name="deltas.mmpdb"):
         path = pair_mmpdb(public_ids, pairs, name=name)
         with sqlite3.connect(path) as db:
-            db.executescript(_PROPERTY_SCHEMA)
+            db.executescript(_PROPERTY_SCHEMA + _STATISTICS_SCHEMA)
             db.executemany(
                 "INSERT INTO property_name VALUES (?, ?)",
                 list(enumerate(property_names, start=1)),
