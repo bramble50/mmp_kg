@@ -327,8 +327,18 @@ def apply_transform(values: pd.Series, transform: str) -> pd.Series:
     raise ValueError(f"Unknown property transform {transform!r}.")
 
 
-def is_order_faithful(values: pd.Series, transform: str) -> pd.Series:
-    """Where ``transform`` is strictly increasing, so it preserves a difference.
+#: A bound saying the true value lies strictly *above* the limit given -- a
+#: ``>`` result. See :func:`is_order_faithful`.
+ABOVE = "above"
+#: A bound saying the true value lies strictly *below* the limit given -- a
+#: ``<`` result. See :func:`is_order_faithful`.
+BELOW = "below"
+
+
+def is_order_faithful(
+    values: pd.Series, transform: str, direction: str
+) -> pd.Series:
+    """Where ``transform`` keeps a strict inequality strict, in one direction.
 
     :func:`apply_transform` is non-decreasing, but it is not injective
     everywhere: ``log10`` sends every non-positive value to NaN, and ``logit``
@@ -337,11 +347,31 @@ def is_order_faithful(values: pd.Series, transform: str) -> pd.Series:
     the raw data can therefore be equal on the scale the property is indexed
     on, and a difference proved on one scale does not hold on the other.
 
+    Faithfulness is **one-sided at the clipping endpoints**, which is why
+    ``direction`` is required rather than defaulted. At the lower endpoint --
+    exactly 0.1% -- every valid percentage above it still transforms to a
+    strictly larger number, so a ``>0.1%`` result proves an increase; it is
+    only the values *below* that collapse together. The upper endpoint is the
+    mirror. Asking about both directions at once and excluding both endpoints
+    is sound but discards provable evidence, which is what this did before.
+
+    ``direction`` is :data:`ABOVE` for a lower bound, whose strictness says the
+    true value is above the limit, and :data:`BELOW` for an upper bound.
+
+    ``log10`` is answered the same way in both directions, on whether the limit
+    itself has a logarithm. A value below a positive limit may be non-positive
+    and so have no indexed value at all, but then the relationship holds no
+    value for that compound and there is no delta to sign; that case is the
+    subject of :func:`apply_transform`'s dropping rather than of this.
+
     Used by :mod:`mmp_kg.utils.censored_edges` to decide whether a bound that
     proves a direction in the raw data still proves it for the ``log`` and
-    ``z`` relationships, where this returns false and the transformed values
-    coincide.
+    ``z`` relationships.
     """
+    if direction not in (ABOVE, BELOW):
+        raise ValueError(
+            f"direction must be {ABOVE!r} or {BELOW!r}, not {direction!r}."
+        )
     numeric = _clean_numeric(values)
     if transform == IDENTITY:
         return numeric.notna()
@@ -349,7 +379,9 @@ def is_order_faithful(values: pd.Series, transform: str) -> pd.Series:
         return numeric > 0
     if transform == LOGIT:
         fraction = numeric / 100.0
-        return (fraction > _LOGIT_EPS) & (fraction < 1.0 - _LOGIT_EPS)
+        if direction == ABOVE:
+            return (fraction >= _LOGIT_EPS) & (fraction < 1.0 - _LOGIT_EPS)
+        return (fraction > _LOGIT_EPS) & (fraction <= 1.0 - _LOGIT_EPS)
     raise ValueError(f"Unknown property transform {transform!r}.")
 
 
