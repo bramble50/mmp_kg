@@ -86,11 +86,14 @@ Censored pairs reach the graph
   every valid percentage above 0.1% has a strictly larger logit, so a
   ``>0.1%`` result proves an increase on the indexed scale, and only the values
   *below* 0.1% come out together. The symmetric test discarded that evidence.
-  It now takes a required ``direction``. Only the lower endpoint is reachable
-  from a percentage -- ``0.1 / 100`` is exactly ``0.001`` while ``99.9 / 100``
-  is a hair above ``1 - 1e-3`` -- so the upper endpoint's equality is the
-  correct condition but is not exercised by percentage data, and 99.9% is
-  clipped like anything past it.
+  It now takes a required ``direction``, and the comparison is made in
+  percentage units against ``100 * eps`` and ``100 - 100 * eps`` rather than on
+  the fraction ``apply_transform`` clips. Whether a value's own fraction is
+  clipped is a different question from whether the values on one side of it
+  collapse, and at 99.9% the answers differ: ``99.9 / 100`` rounds a
+  representable step above the clip point, yet no percentage lies between them,
+  so every smaller one still maps strictly lower and ``<99.9%`` does prove a
+  fall. ``100 - 100 * eps`` is exactly ``99.9``.
 - **The record resolves a property's transform on the rows the build indexes.**
   It resolved on the whole of ``assay_data``, censored rows included, while
   ``write_properties_file`` resolves on the rows it keeps. ``choose_transform``

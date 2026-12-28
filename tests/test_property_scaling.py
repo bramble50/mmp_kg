@@ -479,22 +479,51 @@ def test_faithfulness_at_the_lower_clipping_endpoint_is_one_sided():
         lower, "logit", property_scaling.BELOW).iloc[0])
 
 
-def test_no_percentage_lands_on_the_upper_clipping_endpoint():
-    """So the ``BELOW`` branch's equality is correct but never exercised here.
+def test_faithfulness_at_the_upper_clipping_endpoint_is_the_mirror():
+    """99.9% collapses what is above it and nothing below it.
 
-    ``99.9 / 100`` is ``0.9990000000000001``, above ``1 - 1e-3`` rather than on
-    it, so 99.9% is clipped and faithful in neither direction. A test asserting
-    the mirror of the lower endpoint would be asserting the arithmetic away.
+    An earlier version of this asserted that 99.9% was faithful in neither
+    direction, because ``99.9 / 100`` is ``0.9990000000000001`` and so sits a
+    representable step above the clip point. That is true of the division and
+    false of the data: no percentage lies between the two, so every smaller
+    percentage still maps strictly lower. The comparison is therefore made in
+    percentage units, where ``100 - 100 * eps`` is exactly 99.9.
     """
-    assert 99.9 / 100.0 > 1.0 - 1e-3
-    for direction in (property_scaling.ABOVE, property_scaling.BELOW):
-        assert not bool(property_scaling.is_order_faithful(
-            pd.Series([99.9]), "logit", direction).iloc[0])
+    upper = pd.Series([99.9])
+    assert bool(property_scaling.is_order_faithful(
+        upper, "logit", property_scaling.BELOW).iloc[0])
+    assert not bool(property_scaling.is_order_faithful(
+        upper, "logit", property_scaling.ABOVE).iloc[0])
+    assert 100.0 - 100.0 * property_scaling._LOGIT_EPS == 99.9
+
+
+def test_faithfulness_agrees_with_what_the_transform_actually_does():
+    """The predicate, checked against ``apply_transform`` rather than argued for.
+
+    Both endpoint mistakes on this change came from reasoning about the
+    arithmetic instead of running it, in opposite directions. ``delta`` is far
+    above a representable step -- at which the logit's *output* can round to the
+    same double in the interior, which is resolution and not collapse -- and far
+    below any real measurement's precision.
+    """
+    delta = 1e-6
+    for value in (0.0, 0.05, 0.0999, 0.1, 0.1001, 0.2, 1.0, 50.0, 99.0,
+                  99.8999, 99.9, 99.9001, 99.95, 100.0):
+        transformed = property_scaling.apply_transform(
+            pd.Series([value - delta, value, value + delta]), "logit"
+        )
+        for direction, actual in (
+            (property_scaling.ABOVE, transformed.iloc[2] > transformed.iloc[1]),
+            (property_scaling.BELOW, transformed.iloc[0] < transformed.iloc[1]),
+        ):
+            assert bool(property_scaling.is_order_faithful(
+                pd.Series([value]), "logit", direction).iloc[0]
+            ) == bool(actual), (value, direction)
 
 
 def test_beyond_a_clipping_endpoint_neither_direction_is_faithful():
     """Past the endpoint the values collapse whichever way the bound points."""
-    for value in (0.05, 99.95, 99.9, 105.0, -1.0):
+    for value in (0.05, 99.95, 105.0, -1.0):
         for direction in (property_scaling.ABOVE, property_scaling.BELOW):
             assert not bool(property_scaling.is_order_faithful(
                 pd.Series([value]), "logit", direction).iloc[0]), (value, direction)

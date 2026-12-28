@@ -327,6 +327,17 @@ def apply_transform(values: pd.Series, transform: str) -> pd.Series:
     raise ValueError(f"Unknown property transform {transform!r}.")
 
 
+#: The logit's clipping endpoints in the units the values arrive in --
+#: percentages -- rather than as fractions. ``100 - 100 * _LOGIT_EPS`` is
+#: exactly ``99.9``, whereas ``99.9 / 100`` is ``0.9990000000000001``, one
+#: representable step *above* ``1 - _LOGIT_EPS``. That step is an artefact of
+#: the division, not a fact about the data: no percentage lies between the two,
+#: so everything strictly below 99.9 still has a strictly smaller logit and a
+#: ``<99.9%`` result does prove a fall. Comparing in fractions mistook the
+#: artefact for a collapse and discarded that. See :func:`is_order_faithful`.
+_LOGIT_FLOOR_PCT = 100.0 * _LOGIT_EPS
+_LOGIT_CEILING_PCT = 100.0 - 100.0 * _LOGIT_EPS
+
 #: A bound saying the true value lies strictly *above* the limit given -- a
 #: ``>`` result. See :func:`is_order_faithful`.
 ABOVE = "above"
@@ -349,11 +360,20 @@ def is_order_faithful(
 
     Faithfulness is **one-sided at the clipping endpoints**, which is why
     ``direction`` is required rather than defaulted. At the lower endpoint --
-    exactly 0.1% -- every valid percentage above it still transforms to a
-    strictly larger number, so a ``>0.1%`` result proves an increase; it is
-    only the values *below* that collapse together. The upper endpoint is the
-    mirror. Asking about both directions at once and excluding both endpoints
-    is sound but discards provable evidence, which is what this did before.
+    0.1% -- every valid percentage above it still transforms to a strictly
+    larger number, so a ``>0.1%`` result proves an increase; it is only the
+    values *below* that collapse together. The upper endpoint, 99.9%, is the
+    mirror: a ``<99.9%`` result proves a fall. Asking about both directions at
+    once and excluding both endpoints is sound but discards provable evidence,
+    which is what this did before.
+
+    The comparison is made in **percentage units**, against 0.1% and 99.9% as
+    this module computes them from its epsilon, and not on the fraction
+    :func:`apply_transform` clips. Whether a value's own fraction is
+    clipped is a different question from whether the values on one side of it
+    collapse, and at 99.9% the two answers differ: its fraction rounds a
+    representable step above the clip point, yet nothing lies between them, so
+    every smaller percentage still maps strictly lower.
 
     ``direction`` is :data:`ABOVE` for a lower bound, whose strictness says the
     true value is above the limit, and :data:`BELOW` for an upper bound.
@@ -378,10 +398,9 @@ def is_order_faithful(
     if transform == LOG10:
         return numeric > 0
     if transform == LOGIT:
-        fraction = numeric / 100.0
         if direction == ABOVE:
-            return (fraction >= _LOGIT_EPS) & (fraction < 1.0 - _LOGIT_EPS)
-        return (fraction > _LOGIT_EPS) & (fraction <= 1.0 - _LOGIT_EPS)
+            return (numeric >= _LOGIT_FLOOR_PCT) & (numeric < _LOGIT_CEILING_PCT)
+        return (numeric > _LOGIT_FLOOR_PCT) & (numeric <= _LOGIT_CEILING_PCT)
     raise ValueError(f"Unknown property transform {transform!r}.")
 
 
