@@ -80,6 +80,18 @@ Censored pairs reach the graph
   ``property_scaling.is_order_faithful``, and the measurement record carries
   the transform each property was resolved to. ``censored_pairs`` itself is the
   same on every scale -- a missing value is missing whatever the units.
+- **The record resolves a property's transform on the rows the build indexes.**
+  It resolved on the whole of ``assay_data``, censored rows included, while
+  ``write_properties_file`` resolves on the rows it keeps. ``choose_transform``
+  reads the values to decide whether a column reported as a percentage behaves
+  like one, so a single censored ``>105`` result moved a genuine percentage
+  property from ``logit`` to ``log10`` in the record while the build held it on
+  ``logit`` -- and the record then reported a fall on ``__log`` and ``__z`` for
+  a pair whose endpoints both clip to the same indexed value. New
+  ``mmpdb_utils.prepared_properties`` is the preprocessing both now share; it
+  also sanitises the labels before the grouping rather than after it, so two
+  labels sanitising alike are resolved as the one property the writer pivots
+  them into.
 - **An export with no censoring record clears the columns rather than writing
   nought.** It counted nothing, so it asserts nothing: nought would claim that
   nothing was blocked, and leaving the columns out would let an earlier build's

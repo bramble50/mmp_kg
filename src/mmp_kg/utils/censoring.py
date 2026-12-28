@@ -271,15 +271,21 @@ class CensoredMeasurements:
         kept, censored = mmpdb_utils.split_censored_measurements(
             assay_data, settings
         )
-        # Resolved from the same frame and overrides the properties writer
-        # resolves them from, so the record and the build cannot disagree about
-        # which scale a property is indexed on.
-        transforms = {
-            property_scaling.sanitise_property_name(str(name)): transform
-            for name, transform in property_scaling.resolve_transforms(
-                assay_data, settings.property_transforms
-            ).items()
-        }
+        # Resolved on the rows the build indexes, prepared the way the
+        # properties writer prepares them, so the record and the build cannot
+        # disagree about which scale a property is indexed on. Resolving on the
+        # whole of ``assay_data`` was wrong rather than merely untidy: a
+        # censored ``>105`` row carries a value the build never indexes, and
+        # ``choose_transform`` reads the values to decide whether a column
+        # reported in ``%`` behaves like a percentage, so one such row moved a
+        # genuine percentage column from ``logit`` to ``log10`` here while the
+        # writer kept it on ``logit``. ``prepared_properties`` also sanitises
+        # the labels before the grouping rather than after it, so two labels
+        # sanitising alike are resolved as the one property the writer pivots
+        # them into.
+        transforms = property_scaling.resolve_transforms(
+            mmpdb_utils.prepared_properties(kept), settings.property_transforms
+        )
         return cls.from_split(
             kept, censored, strict=settings.require_exact_relation,
             transforms=transforms,
