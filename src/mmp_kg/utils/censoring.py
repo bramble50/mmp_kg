@@ -19,9 +19,10 @@ clearance is the good outcome, so a transformation pushing a compound below the
 floor produces a pair that vanishes, and the same holds at the ceiling. The
 selection is on the outcome, in both tails.
 
-What that selection did to a given rule's ``count``, ``avg``, ``std``,
-``p_value`` and ``num_pairs`` is **not determined by the figures here, and this
-module claims no direction for it**:
+What that selection did to a given rule's ``count``, ``avg``, ``std`` and
+``p_value`` is **not determined by the figures here, and this module claims no
+direction for it** (``num_pairs`` is not among them: the export reads it from
+``rule_environment``, not from the property's statistics row):
 
 * truncation bounds the measurements, not the paired differences -- two results
   both reported as ``<3.0`` may differ by almost nothing, while a pair running
@@ -29,8 +30,10 @@ module claims no direction for it**:
 * discarding pairs whose difference was near zero, both members against the
   same bound, can raise the mean magnitude of what remains rather than lower
   it;
-* a pair with both members censored has no knowable delta, so it carries no
-  direction at all.
+* a pair with both members censored against the same bound has no knowable
+  delta, so it carries no direction at all -- though two bounds on opposite
+  sides do give one, ``<3.0`` against ``>150.0`` being an increase of more than
+  147.
 
 So the bias is potential, its direction and magnitude unknown from these counts
 alone, and what any ``p_value`` would have been on complete data is unknown with
@@ -111,6 +114,15 @@ DIRECTION = "direction"
 #: one.
 BELOW = frozenset({"<", "<=", "<<"})
 ABOVE = frozenset({">", ">=", ">>"})
+
+#: Values of ``unindexed_reason`` on an entry in the report's
+#: ``unindexed_properties`` section -- why the build holds no property for the
+#: assay. ``ALL_MEASUREMENTS_EXCLUDED`` is the case the section exists for.
+#: ``NO_COLUMN_DESPITE_EXACT_MEASUREMENTS`` says only that exact measurements
+#: survived and no column was written from them, which the requested scales can
+#: cause on their own, so the loss there is not the whole assay.
+ALL_MEASUREMENTS_EXCLUDED = "all_measurements_excluded"
+NO_COLUMN_DESPITE_EXACT_MEASUREMENTS = "no_column_despite_exact_measurements"
 
 
 def direction_of(relation: str | None) -> str:
@@ -483,16 +495,37 @@ def summarise_unindexed(
 
     Keyed on the base property, in a section of its own, and carrying
     ``scale: null`` with ``indexed: false``. No property name, node or scale is
-    invented for an assay the graph does not hold; what is reported is the
-    exclusions, and the pairs that would have been usable had the assay been
-    readable -- which is none of them, every member being without a value.
+    invented for an assay the graph does not hold.
+
+    **An absent column does not prove every measurement was excluded**, and the
+    two are reported apart under ``unindexed_reason``. The requested scales can
+    leave an assay with no column while its exact measurements survive: a ``z``
+    column needs spread to standardise, so under ``--property-scale z`` an assay
+    measured exactly on one compound and censored on the other is written on no
+    scale at all. The compounds that kept an exact value are taken from
+    ``record.measured``, as they are for an indexed property, so the pair counts
+    answer the same question in both sections -- a pair of a measured compound
+    and a censored-only one is blocked by censoring here too, and asserting an
+    empty measured set reported it as nothing at all.
+
+    An assay that lost no measurement is not here whether or not it was
+    indexed: this report covers the exclusions, and a column missing for want
+    of spread is ``property_scaling``'s to report, which it does.
     """
     indexed = {property_scaling.split_scale(name)[0] for name in property_names}
-    return {
-        base: _entry(record, base, None, frozenset(), pairs, indexed=False)
-        for base in record.base_properties
-        if base not in indexed
-    }
+    out: dict[str, dict] = {}
+    for base in record.base_properties:
+        if base in indexed:
+            continue
+        measured = frozenset(record.measured.get(base, frozenset()))
+        entry = _entry(record, base, None, measured, pairs, indexed=False)
+        entry["unindexed_reason"] = (
+            ALL_MEASUREMENTS_EXCLUDED
+            if entry["compounds_measured"] == 0
+            else NO_COLUMN_DESPITE_EXACT_MEASUREMENTS
+        )
+        out[base] = entry
+    return out
 
 
 def report_payload(
@@ -506,8 +539,9 @@ def report_payload(
     the established pattern for a report written beside the properties file.
 
     ``unindexed`` holds the assays the build indexed no property for, keyed by
-    base property; see :func:`summarise_unindexed`. Always present, empty where
-    every assay kept at least one measurement.
+    base property, each carrying ``unindexed_reason``; see
+    :func:`summarise_unindexed`. Always present, empty where every assay that
+    lost a measurement was indexed.
     """
     return {
         "policy": "strict" if record.strict else "default",
@@ -531,7 +565,10 @@ def report_payload(
             "scales of one assay because censoring is a property of the "
             "measurement. 'unindexed_properties' holds assays the build "
             "indexed no property for at all, which carry no graph node or "
-            "scale. These counts size a potential selection bias; they do not "
+            "scale; 'unindexed_reason' says whether every measurement was "
+            "excluded or exact measurements survived with no column written "
+            "from them, which the requested scales can cause on their own. "
+            "These counts size a potential selection bias; they do not "
             "measure its direction or correct any statistic."
         ),
     }
@@ -549,7 +586,10 @@ def log_property_losses(
     only afterwards, and it is the pairs that decide whether a statistic is
     worth reading. An assay the build indexed no property for is named last and
     said to be absent from the graph, that being the largest loss available and
-    the easiest to miss.
+    the easiest to miss -- but only an assay whose every measurement was
+    excluded is reported as having lost everything; where exact measurements
+    survived, the line says how many were excluded and that the column is
+    absent for some other reason.
     """
     for name, entry in sorted(properties.items()):
         if not entry["censored"]:
@@ -565,6 +605,21 @@ def log_property_losses(
             entry["pairs"][BLOCKED_WITH_A_CENSORED_MEMBER],
         )
     for name, entry in sorted((unindexed or {}).items()):
+        if entry.get("unindexed_reason") == NO_COLUMN_DESPITE_EXACT_MEASUREMENTS:
+            # Exact measurements survived, so the absent column is not this
+            # assay losing everything: say what was excluded and no more.
+            _logger.warning(
+                "  %s: NOT INDEXED -- %d of %d measurement(s) excluded (%d "
+                "censored, %d other) and %d compound(s) kept an exact value, "
+                "so the build holds no property for this assay for another "
+                "reason; %d pair(s) that censoring alone blocked have nothing "
+                "in the graph to hang from",
+                name, entry["censored"] + entry["excluded_other"],
+                entry["measurements_seen"], entry["censored"],
+                entry["excluded_other"], entry["compounds_measured"],
+                entry["pairs"][BLOCKED_BY_CENSORING],
+            )
+            continue
         _logger.warning(
             "  %s: NOT INDEXED -- all %d measurement(s) were excluded (%d "
             "censored, %d other), so the build holds no property for this "

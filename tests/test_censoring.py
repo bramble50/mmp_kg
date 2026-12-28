@@ -578,3 +578,86 @@ def test_the_unindexed_section_is_present_and_empty_when_every_assay_survived(
     assert censoring.report_payload(record, properties, unindexed)[
         "unindexed_properties"
     ] == {}
+
+
+def test_an_assay_with_no_z_column_is_not_reported_as_losing_everything(
+    tmp_path, caplog
+):
+    """An absent column is not proof that every measurement was excluded.
+
+    A ``z`` column needs spread to standardise, so under
+    ``--property-scale z`` an assay measured exactly on one compound and
+    censored on the other is written on no scale at all -- while its exact
+    endpoint is still in ``record.measured``. Asserting an empty measured set
+    for every unindexed assay reported that compound as not measured, dropped
+    the pair it blocks, and had the log claim all of the rows were excluded.
+    """
+    assay_data = pd.DataFrame([
+        # Assay A varies, so it keeps a z column and the build succeeds.
+        {"molregno": "P", "standard_relation": None, "standard_value": 1.0,
+         "assay_concat": "1 A none none"},
+        {"molregno": "Q", "standard_relation": None, "standard_value": 5.0,
+         "assay_concat": "1 A none none"},
+        # Assay D has one exact value and one bound, so it has no spread.
+        {"molregno": "P", "standard_relation": None, "standard_value": 7.0,
+         "assay_concat": "2 D none none"},
+        {"molregno": "Q", "standard_relation": "<", "standard_value": 3.0,
+         "assay_concat": "2 D none none"},
+    ])
+    settings = Settings(temp_dir=tmp_path, property_scales=("z",))
+
+    # The premise, through the real writer rather than assumed: only A is
+    # written, so D reaches mmpdb as no property at all.
+    written = mmpdb_utils.write_properties_file(assay_data, settings)
+    columns = written.read_text().splitlines()[0].split()[1:]
+    assert columns == ["1_A_none_none__z"]
+
+    record = censoring.CensoredMeasurements.from_assay_data(assay_data, settings)
+    pairs = pd.DataFrame({"compound1": ["P"], "compound2": ["Q"]})
+    pairs["pair_key"] = censoring.unordered_pair_key(pairs)
+    unindexed = censoring.summarise_unindexed(record, columns, pairs)
+
+    assert set(unindexed) == {"2_D_none_none"}
+    entry = unindexed["2_D_none_none"]
+    assert entry["unindexed_reason"] == censoring.NO_COLUMN_DESPITE_EXACT_MEASUREMENTS
+    assert entry["measurements_seen"] == 2
+    assert entry["censored"] == 1 and entry["excluded_other"] == 0
+    # P kept an exact 7.0, so it is measured and the pair it makes with the
+    # censored-only Q is blocked by censoring alone.
+    assert entry["compounds_measured"] == 1
+    assert entry["pairs"]["blocked_by_censoring"] == 1
+    assert entry["pairs"]["usable"] == 0
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="mmp_kg.utils.censoring"):
+        censoring.log_property_losses(record, {}, unindexed)
+    line = next(
+        r.getMessage() for r in caplog.records
+        if r.name == "mmp_kg.utils.censoring" and "2_D_none_none" in r.getMessage()
+    )
+    assert "1 of 2 measurement(s) excluded" in line, line
+    assert "all 2 measurement(s)" not in line, line
+
+
+def test_an_assay_that_lost_everything_says_so(delta_mmpdb, tmp_path):
+    """The other branch of the same field, so the two are never conflated."""
+    assay_data = pd.DataFrame([
+        {"molregno": "A", "standard_relation": None, "standard_value": 1.0,
+         "assay_concat": "1 A none none"},
+        {"molregno": "B", "standard_relation": None, "standard_value": 2.0,
+         "assay_concat": "1 A none none"},
+        {"molregno": "A", "standard_relation": "<", "standard_value": 3.0,
+         "assay_concat": "2 B none none"},
+        {"molregno": "B", "standard_relation": ">", "standard_value": 150.0,
+         "assay_concat": "2 B none none"},
+    ])
+    record = censoring.CensoredMeasurements.from_assay_data(
+        assay_data, Settings(temp_dir=tmp_path)
+    )
+    database = delta_mmpdb(["A", "B"], [(1, 1, 2, 1)], ["1_A_none_none"],
+                           [(1, 1, 1.0), (2, 1, 2.0)])
+    mmpdb = get_dbase("mmpdb", db_path=database)
+    _, unindexed = mmpdb_utils.censoring_summary(mmpdb, record)
+    entry = unindexed["2_B_none_none"]
+    assert entry["unindexed_reason"] == censoring.ALL_MEASUREMENTS_EXCLUDED
+    assert entry["compounds_measured"] == 0

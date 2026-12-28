@@ -1603,14 +1603,19 @@ careful:
 - Discarding pairs whose difference was near zero -- both members against the
   same bound -- can *raise* the mean magnitude of what remains rather than
   lower it, so compression towards zero is not a safe assumption.
-- Where both members are censored the delta is not knowable at all, so those
-  rows carry **no direction**. In the worked example below, eight of the eleven
-  blocked rows are of that kind.
+- Where both members are censored **against the same bound** -- both ``<3.0``,
+  as in the worked example's eight -- the delta is not knowable at all and
+  those rows carry no direction. Two bounds on *opposite* sides are a different
+  case: ``<3.0`` against ``>150.0`` is an increase of more than 147, so the
+  direction is known and the magnitude bounded from below, even though the
+  value is not.
 
-What can be said is this: for an affected rule, ``count``, ``avg``, ``std``,
-``p_value`` and ``num_pairs`` are computed over a subset selected partly by the
-outcome, and for the clearance assays that subset is a minority of the
-candidate pairs. The size of the resulting bias, its **direction**, and what
+What can be said is this: for an affected rule, ``count``, ``avg``, ``std`` and
+``p_value`` are computed over a subset selected partly by the outcome, and for
+the clearance assays that subset is a minority of the candidate pairs. (Not
+``num_pairs``: the export takes that from ``rule_environment``, independently
+of the property's statistics row, which is why the worked example below reports
+``num_pairs`` 123 against ``count`` 3.) The size of the resulting bias, its **direction**, and what
 any ``p_value`` would have been on the complete data are all **unknown from
 this report**, and settling them needs a model that uses the censored
 information -- see the section below on what this release does not do. What the

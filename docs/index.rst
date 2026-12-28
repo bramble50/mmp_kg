@@ -475,18 +475,22 @@ measurements fell -- the quantity the statistics are about. For human liver
 microsome clearance (ChEMBL assay 3301370) low is the good outcome, so a
 transformation pushing a compound below the floor produces a pair that
 vanishes, and the same holds at the ceiling. This is selection on the outcome,
-in both tails, and an affected rule's ``count``, ``avg``, ``std``, ``p_value``
-and ``num_pairs`` are therefore computed over a subset chosen partly by the
-outcome.
+in both tails, and an affected rule's ``count``, ``avg``, ``std`` and
+``p_value`` are therefore computed over a subset chosen partly by the outcome.
+Not ``num_pairs``, which the export takes from ``rule_environment`` rather than
+from the property's statistics row, and which therefore counts the rule
+environment's pairs whatever was measured on them.
 
 The **direction and size of that bias are not claimed here**, and the counts
 cannot establish them. Truncation bounds the measurements, not the paired
 differences: two results both reported as ``<3.0`` may differ by almost
 nothing, while a pair running from 10 to 100 survives, and discarding pairs
 whose difference was near zero can raise the mean magnitude of what remains.
-Where both members are censored the delta is not knowable at all, so those rows
-give no direction. What a corrected ``p_value`` would have been is likewise
-unknown from this report.
+Where both members are censored against the *same* bound the delta is not
+knowable at all, so those rows give no direction; two bounds on opposite sides
+are a different case, ``<3.0`` against ``>150.0`` being an increase of more
+than 147 with the value still unknown. What a corrected ``p_value`` would have
+been is likewise unknown from this report.
 
 How much of this a build lost is now counted rather than left to be inferred.
 ``property_censoring.json``, written beside ``property_scaling.json``, holds

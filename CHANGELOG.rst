@@ -32,13 +32,16 @@ Censored measurements are counted and reported
   is the good outcome, so a transformation pushing a compound below the floor
   produces a pair that vanishes, and the same holds at the ceiling. This is
   selection on the outcome, not missing data at random, and an affected rule's
-  statistics are computed over a subset chosen partly by the outcome. The
+  ``count``, ``avg``, ``std`` and ``p_value`` are computed over a subset chosen
+  partly by the outcome -- not ``num_pairs``, which the export reads from
+  ``rule_environment`` rather than from the property's statistics row. The
   **direction and size of the resulting bias are not claimed**: truncation
   bounds the measurements rather than the paired differences, discarding pairs
   whose difference was near zero can raise the mean magnitude of what remains,
-  and a pair with both members censored has no knowable delta and so gives no
-  direction. What a corrected ``p_value`` would have been is unknown from these
-  counts.
+  and a pair censored against the *same* bound on both sides has no knowable
+  delta and so gives no direction -- though opposite bounds do give one,
+  ``<3.0`` against ``>150.0`` being an increase of more than 147. What a
+  corrected ``p_value`` would have been is unknown from these counts.
 - For ``3301370_CL_mL.min-1.g-1_Homo_sapiens``, measured on this build: 693
   unordered pairs usable (9,030 ``pair`` rows) against 920 that censoring alone
   made unusable (11,700 rows) and 1,775 with a censored member (19,926 rows).
@@ -88,6 +91,14 @@ Censored measurements are counted and reported
   for. These now appear under ``unindexed_properties``, with ``indexed: false``
   and a null scale, carrying their direction counts and blocked pairs without
   inventing graph nodes or a scale for them.
+- An assay can be absent from the graph **without having lost everything**:
+  a ``z`` column needs spread to standardise, so under ``--property-scale z``
+  an assay measured exactly on one compound and censored on the other is
+  written on no scale at all. Each ``unindexed_properties`` entry therefore
+  carries ``unindexed_reason``, and the compounds that kept an exact value come
+  from the record rather than being assumed to be none -- which had reported
+  that compound as unmeasured, dropped the pair censoring blocked for it, and
+  had the log claim every row was excluded.
 
 Scaffolds: the part of a matched pair that does not change
 ----------------------------------------------------------
