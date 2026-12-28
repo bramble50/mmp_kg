@@ -35,20 +35,36 @@ computed. ``r.avg IS NULL`` is the truthful reading, and a query that means "a
 transformation we measured" should say ``r.count > 0``.
 
 Those statistics are written as explicit nulls rather than left out, so that
-``count`` and the statistics always agree on a relationship -- see
-:data:`SUPERSEDED_STATISTICS`.
+``count`` and the statistics always agree on a relationship; the section below
+says why that is safe.
 
 Why a frame of its own, writing the same type
 =============================================
 
-The statistics columns are *absent* rather than null because in this codebase a
-null cell is a deletion: ``edge_query`` emits ``SET r.<p> = row.<p>`` for every
-column of the frame, so a blank ``avg`` riding along in the measured frame
-would erase a real statistic the next time a build merged onto the same
-``rule_key``. Frames are keyed by query name and
+Because in this codebase a null cell is a **deletion**: ``edge_query`` emits
+``SET r.<p> = row.<p>`` for every column of the frame, and a missing cell is
+written as ``null``. A censored row carried in the measured frame would
+therefore blank the statistics of whatever row it sat beside, which within one
+build is a real statistic computed from real pairs. Keeping the two in separate
+frames makes that impossible: frames are keyed by query name and
 :data:`mmp_kg.utils.neo4j_loader.TYPE_MERGE_KEYS` by relationship type, so two
-frames write one type, merge on one key, and neither carries the other's
-columns.
+frames write one type and merge on one key, and :func:`attach` asks the
+*database* which keys have a statistic, so the two sets are disjoint within a
+build whatever spec the run selected.
+
+Given that separation, the censored frame writes the statistics as explicit
+nulls -- see :data:`SUPERSEDED_STATISTICS` -- and the deletion is the point: the
+only relationship such a row can land on is one an **earlier** build wrote,
+whose statistics describe pairs that this build finds censored. (An earlier
+revision of this module left the columns out instead, to protect a statistic
+from being blanked. That protection is what the disjoint key sets now provide,
+and leaving them out had the cost of publishing ``count = 0`` beside a live
+``avg``.)
+
+The same reasoning runs the other way, in :func:`clear_counts`: an export that
+carried no censoring record writes ``censored_pairs`` and its directions as
+nulls, because it counted nothing and so can assert nothing -- neither a figure
+nor the nought that would claim it had looked.
 
 What is counted, and in what unit
 =================================
