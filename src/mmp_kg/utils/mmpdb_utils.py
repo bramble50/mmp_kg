@@ -26,7 +26,12 @@ import pandas as pd
 
 from mmp_kg.connectors import get_dbase
 from mmp_kg.settings import Settings, get_settings
-from mmp_kg.utils import censoring, property_scaling, provenance
+from mmp_kg.utils import (
+    censored_edges,
+    censoring,
+    property_scaling,
+    provenance,
+)
 from mmp_kg.utils.other_utils import run_and_log_process
 
 _logger = logging.getLogger(__name__)
@@ -136,6 +141,20 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
      "start": "Fragment", "end": "Fragment"},
 )
 
+# The transformations that have no statistics for a property because censoring
+# blocked every candidate pair. The same relationship type as the statistics
+# above, on the same ``rule_key``, carrying ``count = 0`` and no statistics
+# column at all -- a frame of its own so that a blank statistic is never
+# written over a real one. Not exported from mmpdb: the frame needs the run's
+# assay data as well as the database, so it is attached to the export, as the
+# document provenance is, and kept in a spec of its own.
+# See :mod:`mmp_kg.utils.censored_edges`.
+CENSORED_SPEC: tuple[dict, ...] = (
+    {"kind": "edges", "type": "MMP_RULE_ENVIRONMENT",
+     "query": censored_edges.CENSORED_EDGE_QUERY,
+     "start": "Fragment", "end": "Fragment"},
+)
+
 # Graph elements that record which ChEMBL document(s) an element came from.
 # They are not exported from mmpdb -- mmpdb knows nothing about ChEMBL
 # documents -- but derived from the run's own assay data and attached to the
@@ -154,7 +173,7 @@ DOCUMENT_SPEC: tuple[dict, ...] = (
 
 #: Every element the loader writes, being what mmpdb exports followed by the
 #: document provenance attached to it.
-GRAPH_SPEC: tuple[dict, ...] = NODE_EDGE_SPEC + DOCUMENT_SPEC
+GRAPH_SPEC: tuple[dict, ...] = NODE_EDGE_SPEC + CENSORED_SPEC + DOCUMENT_SPEC
 
 
 def _require_mmpdb() -> list[str]:
@@ -453,6 +472,37 @@ def censoring_summary(
     return (
         censoring.summarise(record, names, measured_by_property, pairs),
         censoring.summarise_unindexed(record, names, pairs),
+    )
+
+
+def attach_censored_edges(
+    mmpdb,
+    frames: dict[str, pd.DataFrame],
+    record: censoring.CensoredMeasurements,
+) -> dict[str, pd.DataFrame]:
+    """Add the censored rule relationships to an export, in place.
+
+    Reads the same three things :func:`censoring_summary` does -- the property
+    names, the compounds that ended with a value, and the ``pair`` rows -- plus
+    the rule environment contexts, which only this needs. Read directly rather
+    than taken from the export's frames for the reason the report reads them
+    that way: the figures must not depend on the spec naming a query.
+    """
+    properties = mmpdb.make_query("get_property_nodes")
+    values = mmpdb.make_query(PROPERTY_EDGE_QUERY)
+    pairs = mmpdb.make_query(PAIR_COMPOUND_QUERY)
+    pairs = pairs.astype({"compound1": "string", "compound2": "string"})
+    contexts = mmpdb.make_query(censored_edges.CONTEXT_QUERY)
+
+    measured_by_property: dict[str, set[str]] = {}
+    if not values.empty:
+        for name, group in values.groupby("property_name"):
+            measured_by_property[str(name)] = set(group["start_id"].astype(str))
+
+    return censored_edges.attach(
+        frames, record, pairs, contexts,
+        [str(name) for name in properties.get("name", [])],
+        measured_by_property,
     )
 
 
@@ -1363,8 +1413,14 @@ def export_graph_elements(
     # input for the reason the CSV writer passes it.
     if censored is not None:
         report_censoring(mmpdb, censored, settings, protected=(mmpdb_file,))
+        attach_censored_edges(mmpdb, frames, censored)
     else:
         discard_censoring_report(settings, protected=(mmpdb_file,))
+        # An export with no record writes the frame empty rather than leaving
+        # it out, for the reason the provenance frames are written empty: an
+        # earlier export's censored relationships sitting beside these CSVs
+        # would be read as this export's.
+        frames[censored_edges.CENSORED_EDGE_QUERY] = censored_edges.empty_edge_frame()
 
     if documents is not None:
         provenance.attach(frames, documents)

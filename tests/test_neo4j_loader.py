@@ -16,7 +16,7 @@ import pandas as pd
 import pytest
 
 from mmp_kg.settings import Settings
-from mmp_kg.utils import mmpdb_utils, neo4j_loader, provenance
+from mmp_kg.utils import censored_edges, mmpdb_utils, neo4j_loader, provenance
 
 PREFIX = "mmpkg-test-"
 TEST_COMPOUNDS = (f"{PREFIX}c1", f"{PREFIX}c2")
@@ -2774,3 +2774,84 @@ def test_the_delta_index_is_created(driver):
     assert index["entityType"] == "RELATIONSHIP"
     assert index["labelsOrTypes"] == ["PROPERTY_DELTA"]
     assert index["properties"] == ["base_property", "scale", "delta"]
+
+
+# ---------------------------------- the censored rule relationships
+#
+# Two export frames write MMP_RULE_ENVIRONMENT: the statistics mmpdb computed,
+# and the relationships :mod:`mmp_kg.utils.censored_edges` adds where censoring
+# left no pair to compute one from. These check on the graph itself that the
+# two coexist, that a reader can tell them apart, and that the second cannot
+# erase the first.
+def _censored_frame(rule_key, censored_pairs=4, **extra):
+    """One censored rule relationship, as the export writes it."""
+    row = {
+        "start_id": TEST_FRAGMENTS[0], "end_id": TEST_FRAGMENTS[1],
+        "rule_key": rule_key, "property_name": "logD",
+        "environment_smarts": TEST_ENVIRONMENTS[0],
+        "environment_pseudosmiles": "[*:1]", "radius": 0, "num_pairs": 9,
+        "count": 0, "censored_pairs": censored_pairs,
+        "censored_pairs_decrease": 1, "censored_pairs_increase": 1,
+        "censored_pairs_no_direction": censored_pairs - 2,
+    }
+    row.update(extra)
+    # Tied to the real frame's columns, so that a statistics column added to it
+    # breaks these graph tests too and not only the frame's own.
+    assert set(row) == set(censored_edges.EDGE_COLUMNS)
+    return pd.DataFrame([row])
+
+
+def test_a_censored_rule_relationship_is_told_apart_by_its_count(driver, tiny_frames):
+    """``count > 0`` means measured; the censored one has no ``avg`` at all."""
+    drv, settings = driver
+    frames = dict(tiny_frames)
+    frames["get_fragment_nodes"] = pd.DataFrame(
+        [{"smiles": f, "num_heavies": 1} for f in TEST_FRAGMENTS])
+    frames[mmpdb_utils.CENSORED_SPEC[0]["query"]] = _censored_frame(
+        f"{PREFIX}rule-censored")
+    neo4j_loader.load_frames(frames, settings, driver=drv, spec=mmpdb_utils.GRAPH_SPEC)
+
+    with drv.session(database=settings.neo4j_database) as s:
+        rows = {
+            r["key"]: r for r in s.run(
+                "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
+                "WHERE r.rule_key STARTS WITH $p "
+                "RETURN r.rule_key AS key, r.count AS count, r.avg AS avg, "
+                "r.censored_pairs AS censored, "
+                "r.censored_pairs_decrease AS decrease", p=PREFIX)
+        }
+    assert set(rows) == {f"{PREFIX}rule-a", f"{PREFIX}rule-censored"}
+    measured, censored = rows[f"{PREFIX}rule-a"], rows[f"{PREFIX}rule-censored"]
+    assert measured["count"] == 2 and measured["avg"] == 0.5
+    # No statistic was computed, so none is stored -- not a nought, not a null.
+    assert censored["count"] == 0 and censored["avg"] is None
+    assert censored["censored"] == 4 and censored["decrease"] == 1
+
+
+def test_a_censored_row_cannot_erase_a_statistic_it_merges_onto(driver, tiny_frames):
+    """The cross-build case: the same key measured once, censored later.
+
+    Within one export the censored frame holds no key the statistics frame
+    holds, so this cannot arise; across builds it can, and a frame carrying a
+    blank ``avg`` would delete the stored one, because a missing cell is
+    written as ``null``. The frame carries no statistics column at all, so
+    there is nothing to delete.
+    """
+    drv, settings = driver
+    key = f"{PREFIX}rule-a"
+    neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
+    neo4j_loader.load_frames(
+        {mmpdb_utils.CENSORED_SPEC[0]["query"]: _censored_frame(
+            key, start_id=TEST_FRAGMENTS[0], end_id=TEST_FRAGMENTS[0])},
+        settings, driver=drv, spec=mmpdb_utils.CENSORED_SPEC,
+    )
+
+    with drv.session(database=settings.neo4j_database) as s:
+        row = s.run(
+            "MATCH ()-[r:MMP_RULE_ENVIRONMENT {rule_key: $k}]->() "
+            "RETURN r.avg AS avg, r.median AS median, r.censored_pairs AS censored, "
+            "count(r) AS n", k=key,
+        ).single()
+    assert row["n"] == 1, "one relationship, merged, not a parallel second"
+    assert row["avg"] == 0.5 and row["median"] == 0.5
+    assert row["censored"] == 4

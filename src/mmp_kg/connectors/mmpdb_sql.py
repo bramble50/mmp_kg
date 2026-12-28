@@ -648,12 +648,46 @@ QUERIES: dict[str, str] = {
     # No DISTINCT. One row per ``pair`` row is what the report counts at "pair
     # row granularity"; the distinct unordered pairs are counted from the same
     # rows by ``mmp_kg.utils.censoring.unordered_pair_key``.
+    #
+    # ``rule_environment_id`` rides along because the censored relationships of
+    # ``mmp_kg.utils.censored_edges`` are counted per rule environment and the
+    # blocked rows are the same rows. The report ignores the column.
+    #
+    # ``compound1`` is the transformation's *from* side and ``compound2`` its
+    # *to* side, which is the direction ``rule_environment_statistics.avg``
+    # is signed in: verified on this dataset, where ``avg`` equals
+    # ``mean(value(compound2) - value(compound1))`` exactly for every rule
+    # environment statistic. A censored pair's direction depends on that
+    # orientation, so it is stated here rather than assumed at the call site.
     "get_pair_compounds": """
-        SELECT c1.public_id AS compound1,
+        SELECT p.rule_environment_id AS rule_environment_id,
+               c1.public_id AS compound1,
                c2.public_id AS compound2
         FROM pair p
         JOIN compound c1 ON c1.id = p.compound1_id
         JOIN compound c2 ON c2.id = p.compound2_id
+    """,
+    # The context of every rule environment, with no join to the statistics:
+    # what a censored relationship needs to name the same transformation, in
+    # the same environment, at the same radius, as a measured one.
+    #
+    # ``num_pairs`` is the rule environment's own column, not a count of the
+    # pairs that had values -- the same column ``get_fragment_fragment_edges``
+    # carries, so the two agree for a transformation that has both kinds of
+    # relationship.
+    "get_rule_environment_contexts": """
+        SELECT re.id              AS rule_environment_id,
+               rs_from.smiles     AS start_id,
+               rs_to.smiles       AS end_id,
+               ef.smarts          AS environment_smarts,
+               ef.pseudosmiles    AS environment_pseudosmiles,
+               re.radius          AS radius,
+               re.num_pairs       AS num_pairs
+        FROM rule_environment re
+        JOIN rule r ON r.id = re.rule_id
+        JOIN rule_smiles rs_from ON rs_from.id = r.from_smiles_id
+        JOIN rule_smiles rs_to ON rs_to.id = r.to_smiles_id
+        JOIN environment_fingerprint ef ON ef.id = re.environment_fingerprint_id
     """,
     "get_dataset": """
         SELECT d.id, d.mmpdb_version, d.title, d.num_compounds, d.num_rules,

@@ -21,7 +21,6 @@ Requirements
 - Python >= 3.11
 - Neo4j >= 5.x (tested on 5.26.0 Community)
 - A ChEMBL SQLite dump (tested on ChEMBL 37)
-- Neo4j Graph Data Science >= 2.13, for the analysis notebook only
 
 Python dependencies (``mmpdb``, ``rdkit``, ``neo4j``, ``pandas``,
 ``SQLAlchemy``, ``pydantic-settings``, ``click``) are installed with the
@@ -35,9 +34,12 @@ Installation
     git clone https://github.com/bramble50/mmp_kg.git
     cd mmp_kg
     python -m venv .venv && source .venv/bin/activate
-    pip install -e '.[dev,notebook]'
+    pip install -e '.[dev]'
 
-Unlike version 0.1, nothing has to be edited before installation.
+Unlike version 0.1, nothing has to be edited before installation. The
+``notebook`` extra installs JupyterLab, the GDS client, Bokeh and scikit-learn;
+nothing in the repository needs it at present (see `Analysis`_), and it is kept
+for the notebooks that will replace the ones removed.
 
 Getting the data
 ================
@@ -1702,14 +1704,103 @@ blocked with a censored member     1,775         19,926
 Rat and human hepatocyte clearance show the same pattern; the two pKa assays
 are negligible (18 and 6 blocked pair rows).
 
+What the graph records
+----------------------
+
+The report answers "how much was lost"; the graph answers "lost from *what*",
+which is the question a query can act on. Both are now on
+``MMP_RULE_ENVIRONMENT``, in the two places the loss falls.
+
+**On the statistics that exist.** Every ``MMP_RULE_ENVIRONMENT`` relationship
+carries ``censored_pairs``, nought included, so ``count`` and the cost of
+getting it sit side by side. The worked example above reads ``count = 3,
+num_pairs = 123, censored_pairs = 11``. ``avg``, ``std`` and ``p_value`` are
+untouched: they are what mmpdb computed over the pairs it had, and this does
+not correct them.
+
+**Where no statistic exists at all.** A transformation that lost *every*
+candidate pair for a property has no statistics row, so before this it had no
+relationship for that property and the graph could not be asked about it. It
+now gets one, keyed the same way, carrying ``count = 0`` and **no statistics
+property whatsoever** -- no ``avg``, no ``p_value``, no quartiles, because none
+was computed. Hence the one rule a query against this graph must follow:
+
+.. code-block:: cypher
+
+    // "a transformation we measured" -- not just "a transformation"
+    MATCH (f1:Fragment)-[r:MMP_RULE_ENVIRONMENT]->(f2:Fragment)
+    WHERE r.count > 0 AND r.scale = 'z'
+    RETURN r.rule_key, r.avg, r.censored_pairs
+
+Anything that ranks, weights or projects on a statistic must say ``r.count >
+0``; a GDS projection weighted on ``r.avg`` must do so, or the censored
+relationships enter it with a null weight.
+
+On the CHEMBL3301361 build that is **45,792 further relationships, 6.8% more**
+than the 674,873 the statistics produce. They are not new transformations:
+92.9% of the rule environments they belong to already carry a relationship for
+some *other* property, and they are separate relationships only because
+``MMP_RULE_ENVIRONMENT`` is keyed per property. 127 pairs of fragments
+(0.4% of the 29,962 connected) are newly connected by any relationship at all.
+Of the measured relationships, 1,611 carry ``censored_pairs`` above nought,
+3,096 pair rows in all.
+
+What the counts are, exactly
+----------------------------
+
+``censored_pairs`` is the **narrow** reading, ``blocked_by_censoring`` above:
+every member of the pair without a value *had* one, and it was a threshold. A
+pair whose partner was never measured in the assay at all is not counted,
+because censoring is not why it is missing. The wider figure stays in the
+report only.
+
+It is counted in ``pair`` **rows**, not distinct unordered pairs, because
+``count`` is: on this build ``rule_environment_statistics.count`` equals the
+number of ``pair`` rows with a value on both sides for all 674,873 statistics,
+and the number of distinct pairs for all but 819 of them. Mixing the two units
+on one relationship would make ``count`` and ``censored_pairs`` incomparable.
+
+Three further properties split that total by what the bounds *prove*:
+
+================================= =============================================
+``censored_pairs_decrease``       The value fell. An exact result against the
+                                  other member's ceiling, two bounds on
+                                  opposite sides, or the mirror of either.
+``censored_pairs_increase``       The value rose, on the same evidence
+                                  reversed.
+``censored_pairs_no_direction``   The bounds settle nothing: both members
+                                  against the same limit, or an exact value
+                                  inside it (1.0 against ``<3.0`` may have
+                                  gone either way).
+================================= =============================================
+
+The three partition the total exactly. **This is not imputation.** A direction
+is an inequality the reported bounds entail -- 7.0 to ``<3.0`` fell, by more
+than 4.0 and by an unknown amount -- not a substituted value. No number is
+invented for a censored measurement anywhere in the pipeline, and a direction
+count says nothing about magnitude. A compound bounded in *both* directions in
+the same assay contributes to none of the three: reading both of its limits as
+evidence would claim more than was measured.
+
+Across the build, the 49,260 censored pair rows on the ``count = 0``
+relationships split 14,943 decrease, 15,093 increase and 19,224 no direction --
+which is itself the reason the earlier sections claim no direction for the
+bias: the loss is substantial at *both* tails, not concentrated at one.
+
 What this release does not do
 -----------------------------
 
-It does not correct the bias, and it does not put anything in the graph: the
-figures are counted and written beside the build. Using the censored
-information properly means a Tobit or survival model over the per-pair deltas
-``PROPERTY_DELTA`` now carries, which is machine-learning work, separately
-planned, and deliberately not started here.
+It does not correct the bias. Everything above is a count of what was lost and
+a bound on its direction; no statistic is adjusted, recomputed or replaced, and
+nothing is imputed. Using the censored information properly means a Tobit or
+survival model over the per-pair deltas ``PROPERTY_DELTA`` carries, which is
+machine-learning work, separately planned, and deliberately not started here.
+
+Nor does it reconcile the two halves into one relationship per transformation:
+the censored counts on a measured relationship and a ``count = 0``
+relationship for a property that lost everything are the same fact recorded in
+two shapes, because the measured one cannot be created where no statistics row
+exists.
 
 One trap worth naming, because it looks like a bug and is not.
 ``standard_relation`` in this dataset is **never** ``=``: 10,917 of the 11,649
@@ -1768,19 +1859,23 @@ to ``property_scaling.json`` in the working directory.
 Analysis
 ========
 
-``notebooks/mmpkg_analysis.ipynb`` runs node similarity, degree, weighted
-PageRank, Adamic-Adar link prediction and a comparison against Morgan and MACCS
-fingerprint similarity. ``notebooks/nodes2020.ipynb`` is the original Neo4j
-NODES 2020 notebook, kept as a record; it targets Neo4j 3.5 and will not run
-against a current server.
+There are no analysis notebooks in this repository at present. The two that
+were here — a port of the Neo4j NODES 2020 analysis to current GDS, and the
+2020 original — were removed while the schema is still changing, because a
+worked example that encodes a schema under revision teaches the wrong one. They
+will be written again once it has settled.
 
-Because the same transformation appears once per scale, the notebook picks one
-scale — in a cell near the top — and uses it throughout: everything that ranks,
-weights or counts rule relationships is filtered to it, so a degree is a count
-of transformations rather than of transformations times scales. It prefers
-``z``, falling back to ``raw`` for a graph built with ``--property-scale raw``;
-``MMPKG_ANALYSIS_SCALE`` forces one. Mean changes a chemist can read come from
-the ``raw`` scale, one property at a time.
+Two things a query against this graph has to get right, whatever form it takes:
+
+- The same transformation appears once per property **and** once per scale, so
+  anything that ranks, weights or counts ``MMP_RULE_ENVIRONMENT``
+  relationships must filter on ``r.scale`` first, or a degree counts
+  transformations times scales. ``r.base_property`` and ``r.scale`` are on
+  every one of them for this purpose.
+- ``MMP_RULE_ENVIRONMENT`` now also carries relationships with no statistics,
+  where censoring left no pair to compute one from, so a query that means "a
+  transformation we measured" must say ``r.count > 0``. See `Censored
+  measurements`_.
 
 Testing
 =======

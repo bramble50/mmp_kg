@@ -112,8 +112,7 @@ jobs:
     services:
       neo4j:
         # Community edition, matching the version the pipeline is verified
-        # against. GDS is not installed: the test suite does not use it, only
-        # the analysis notebook does.
+        # against. GDS is not installed: nothing in this repository uses it.
         image: neo4j:5.26-community
         env:
           NEO4J_AUTH: neo4j/testpassword

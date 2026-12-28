@@ -53,4 +53,3 @@ line-length = 100
 # Notebooks are excluded: ruff analyses each cell in isolation, so imports used
 # in a later cell read as unused, and nodes2020.ipynb is kept verbatim as a
 # record of the 2020 analysis rather than maintained.
-extend-exclude = ["notebooks"]
