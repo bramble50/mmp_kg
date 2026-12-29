@@ -487,10 +487,29 @@ def _activity_rows(
     identifier share one key space.
     """
     acts = record.activities
+    own_assays = {a["assay_chembl_id"] for a in record.assays}
     rows = []
     for i, a in enumerate(acts, start=1):
         mid = a.get("molecule_chembl_id")
-        if mid not in smiles or a["assay_chembl_id"] not in assay_pk:
+        assay = a["assay_chembl_id"]
+        # The assay has to be one of *this document's*. assay_pk spans every
+        # requested document, so an activity naming an assay that belongs to
+        # another document passed this check and was inserted with
+        # activities.doc_id and assays.doc_id disagreeing. The pipeline reads a
+        # measurement's provenance from its assay's document, so the
+        # measurement would change documents depending on which documents
+        # happened to be fetched together -- silently, and only in a
+        # multi-document build.
+        if assay not in own_assays:
+            raise RuntimeError(
+                f"Activity {a.get('activity_id', '(unnumbered)')} in document "
+                f"{record.document['document_chembl_id']} names assay {assay}, "
+                f"which is not one of that document's assays. The measurement "
+                f"would be stored against another document's assay, so its "
+                f"provenance would depend on which documents were fetched "
+                f"together; the payload is not what this builder expects."
+            )
+        if mid not in smiles:
             continue
         val = a.get("standard_value")
         rows.append((

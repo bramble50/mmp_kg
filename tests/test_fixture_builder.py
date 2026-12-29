@@ -618,3 +618,52 @@ def test_the_order_of_the_documents_does_not_change_the_refusal(
     output = tmp_path / "fixture.db"
     with pytest.raises(RuntimeError, match="across this build carry an activity_id"):
         _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL20")
+
+
+def test_an_activity_naming_another_document_s_assay_is_refused(
+    builder, monkeypatch, tmp_path
+):
+    """A measurement must be stored against its own document's assay.
+
+    ``assay_pk`` spans every requested document, so an activity in document 1
+    naming an assay that belongs only to document 2 was inserted with
+    ``activities.doc_id`` 1 against ``assays.doc_id`` 2. The pipeline reads
+    provenance from the assay's document, so the measurement changed documents
+    depending on which documents were fetched together.
+    """
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {"assays": [_assay("CHEMBL101")],
+                     # This activity names CHEMBL201, which is CHEMBL20's.
+                     "activities": [_measurement(1, "CHEMBL201", "CHEMBL1", 1.0)]},
+        "CHEMBL20": {"assays": [_assay("CHEMBL201")],
+                     "activities": [_measurement(2, "CHEMBL201", "CHEMBL2", 2.0)]},
+    })
+    output = tmp_path / "fixture.db"
+    with pytest.raises(RuntimeError, match="not one of that document's assays"):
+        _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL20")
+
+
+def test_a_refused_payload_leaves_an_existing_fixture_untouched(
+    builder, monkeypatch, tmp_path
+):
+    """The failure must not cost the fixture that was already there.
+
+    The builder writes to a temporary file and moves it into place, so a
+    refusal partway through has to leave the previous output exactly as it
+    was rather than half-replacing it.
+    """
+    output = tmp_path / "fixture.db"
+    output.write_bytes(b"an earlier fixture")
+
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {"assays": [_assay("CHEMBL101")],
+                     "activities": [_measurement(1, "CHEMBL201", "CHEMBL1", 1.0)]},
+        "CHEMBL20": {"assays": [_assay("CHEMBL201")],
+                     "activities": [_measurement(2, "CHEMBL201", "CHEMBL2", 2.0)]},
+    })
+    with pytest.raises(RuntimeError, match="not one of that document's assays"):
+        _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL20")
+
+    assert output.read_bytes() == b"an earlier fixture"
+    # And no temporary file is left beside it.
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["fixture.db"]

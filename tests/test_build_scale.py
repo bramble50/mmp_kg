@@ -210,8 +210,10 @@ def test_a_projection_that_does_not_fit_is_recorded_not_raised(measurer):
     assert out["estimate"]["requiredMemory"] == "3500 MiB"
     assert out["projected"] is None
     assert "memory pool limit" in out["error"]
-    # It still cleans up, so the next measurement starts from the same state.
-    assert sum("gds.graph.drop" in q for q in session.queries) == 2
+    # Nothing was created, so there is nothing to drop. The tool used to drop
+    # the name twice -- once before projecting, which destroyed whatever
+    # already held it, and once after.
+    assert sum("gds.graph.drop" in q for q in session.queries) == 0
 
 
 def test_the_estimate_can_be_taken_without_projecting(measurer):
@@ -323,3 +325,63 @@ def test_the_totals_match_a_direct_count_on_a_live_server(measurer, live_session
     ).single()["n"]
     assert out["total_relationships"] == direct_rels
     assert out["settings"]["server.memory.heap.max_size"]
+
+
+# ------------------------------------------- the projection's own lifecycle
+def test_a_graph_this_run_did_not_create_is_left_alone(measurer):
+    """A measurement tool must not delete someone else's projection.
+
+    The name was dropped before projecting, so an existing graph of that name
+    disappeared -- including on a successful run, and including a concurrent
+    run's, because the default name was a constant shared by every invocation.
+    """
+    session = FakeSession(_answers(**{
+        "gds.graph.project.cypher.estimate": [
+            {"requiredMemory": "40 MiB", "bytesMin": 1, "bytesMax": 2,
+             "nodeCount": 3, "relationshipCount": 4},
+        ],
+        "gds.graph.exists": [{"exists": True}],
+    }))
+    out = measurer.projection_measurement(session, "someone-elses-graph")
+
+    assert "already exists" in out["error"]
+    assert out["projected"] is None
+    assert not any("gds.graph.drop" in q for q in session.queries)
+    assert not any("gds.graph.project.cypher(" in q for q in session.queries)
+
+
+def test_a_failure_reading_the_heap_still_drops_this_run_s_projection(measurer):
+    """Cleanup cannot depend on a telemetry call succeeding.
+
+    ``heap_use`` is a JMX call and can fail by itself. It ran in the same
+    ``finally`` as the drop and before it, so its failure left the projection
+    behind -- which the next run would then have refused, or, before this
+    change, silently destroyed.
+    """
+    session = FakeSession(
+        _answers(**{
+            "gds.graph.project.cypher.estimate": [
+                {"requiredMemory": "40 MiB", "bytesMin": 1, "bytesMax": 2,
+                 "nodeCount": 3, "relationshipCount": 4},
+            ],
+            "gds.graph.exists": [{"exists": False}],
+            "gds.graph.project.cypher(": [
+                {"nodeCount": 3, "relationshipCount": 4, "projectMillis": 10},
+            ],
+            "gds.graph.list": [
+                {"graphName": "t", "memoryUsage": "25 MiB", "sizeInBytes": 1},
+            ],
+        }),
+        fail="java.lang:type=Memory",
+    )
+    with pytest.raises(RuntimeError):
+        measurer.projection_measurement(session, "t")
+
+    assert sum("gds.graph.drop" in q for q in session.queries) == 1
+
+
+def test_the_default_projection_name_is_unique_to_the_invocation(measurer):
+    """Two runs must not share a name, whatever order they overlap in."""
+    first = measurer._unique_name()
+    assert first.startswith("mmpkg-scale-test-")
+    assert str(os.getpid()) in first

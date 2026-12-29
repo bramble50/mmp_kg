@@ -8,9 +8,11 @@ whether a larger build is possible are not in the loader's report. Two of them
 are not reported anywhere: the store's size on disk, and whether a GDS
 projection still fits in the configured heap.
 
-Every count here is read **from Neo4j by Cypher**, never from the loader. The
-loader reports the rows it sent; ``edge_query()`` silently drops a row whose
-endpoint is missing, so the two can differ and only the graph can settle it.
+Every count here is read **from Neo4j by Cypher**, never from the loader. Not
+because the loader cannot be trusted -- it counts the input rows its query
+matched and raises on a shortfall -- but because the two count different
+things: several input rows can merge into one relationship, so the rows written
+and the relationships standing differ legitimately, and sizing needs the latter.
 
 Three stages:
 
@@ -39,6 +41,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -200,6 +203,24 @@ def _tree_bytes(target: Path) -> int:
     return sum(f.stat().st_size for f in target.rglob("*") if f.is_file())
 
 
+def _unique_name() -> str:
+    """A projection name no concurrent run will be using.
+
+    The default used to be a constant, so two runs of this tool shared one
+    name and the second destroyed the first's graph. The process id and the
+    clock are enough: this only has to be unique among the runs that could
+    overlap, not globally.
+    """
+    return f"mmpkg-scale-test-{os.getpid()}-{int(time.time())}"
+
+
+def _graph_exists(session, name: str) -> bool:
+    """Whether the GDS catalog already holds a graph of this name."""
+    rows = _rows(session, "CALL gds.graph.exists($name) YIELD exists "
+                          "RETURN exists", name=name)
+    return bool(rows and rows[0].get("exists"))
+
+
 def projection_measurement(
     session, name: str, estimate_only: bool = False
 ) -> dict:
@@ -216,9 +237,22 @@ def projection_measurement(
     if estimate_only:
         return out
 
-    _rows(session, "CALL gds.graph.drop($name, false) YIELD graphName",
-          name=name)
+    # The name must not already be taken. Dropping it first, as this did,
+    # destroys whatever owns it -- a real projection someone is working with,
+    # or a concurrent run's, since the default name used to be shared. A
+    # measurement tool has no business deleting a graph it did not make, so a
+    # collision is reported and nothing is touched.
+    if _graph_exists(session, name):
+        out["error"] = (
+            f"A projection named {name!r} already exists. This tool will not "
+            f"replace a graph it did not create; drop it yourself or pass a "
+            f"different --name."
+        )
+        out["wall_seconds"] = 0.0
+        return out
+
     started = time.time()
+    created = False
     try:
         projected = _rows(
             session,
@@ -227,6 +261,7 @@ def projection_measurement(
             "RETURN nodeCount, relationshipCount, projectMillis",
             name=name, nodes=PROJECTION_NODES, rels=PROJECTION_RELATIONSHIPS,
         )
+        created = True
         out["projected"] = projected[0] if projected else None
         out["projected_memory"] = _rows(
             session,
@@ -240,9 +275,18 @@ def projection_measurement(
         out["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         out["wall_seconds"] = round(time.time() - started, 1)
-        out["heap_after"] = heap_use(session)
-        _rows(session, "CALL gds.graph.drop($name, false) YIELD graphName",
-              name=name)
+        # Nested, so that a failure reading the heap -- a JMX call, which can
+        # fail on its own -- cannot skip the cleanup and leave this run's
+        # projection behind. Only a graph this invocation created is dropped.
+        try:
+            out["heap_after"] = heap_use(session)
+        finally:
+            if created:
+                _rows(
+                    session,
+                    "CALL gds.graph.drop($name, false) YIELD graphName",
+                    name=name,
+                )
     return out
 
 
@@ -311,8 +355,11 @@ def main(argv: list[str] | None = None) -> int:
 
     projection = with_output(sub.add_parser(
         "projection", help="Whether the GDS projection fits in the heap."))
-    projection.add_argument("--name", default="mmpkg-scale-test",
-                            help="Name for the projected graph; dropped afterwards.")
+    projection.add_argument("--name", default=None,
+                            help="Name for the projected graph; dropped "
+                                 "afterwards. Default: a name unique to this "
+                                 "invocation, so concurrent runs cannot "
+                                 "collide.")
     projection.add_argument("--estimate-only", action="store_true",
                             help="Report the estimate without projecting.")
 
@@ -330,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
                 payload = graph_measurement(session, args.label)
             elif args.stage == "projection":
                 payload = projection_measurement(
-                    session, args.name, args.estimate_only
+                    session, args.name or _unique_name(), args.estimate_only
                 )
             else:
                 payload = watch_heap(

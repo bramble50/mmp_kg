@@ -61,6 +61,21 @@ Loading several documents, and measuring what it costs
   failed the insert with a UNIQUE constraint. A build mixing the two is now
   refused, with the same reasoning that already refused a mixture inside a
   single document.
+- **A projection this tool did not create is left alone.** ``projection``
+  dropped its ``--name`` before projecting, which destroyed whatever already
+  held that name -- on a successful run too, and across concurrent runs, since
+  the default name was a constant. A collision is now reported and nothing is
+  touched, the default name is unique to the invocation, and only a graph the
+  run created is dropped. The drop also moved into a nested ``finally``, so a
+  failing heap reading, which is a JMX call that can fail by itself, can no
+  longer leave the run's own projection behind.
+- **An activity is validated against its own document's assays.** ``assay_pk``
+  spans every requested document, so an activity naming another document's
+  assay was inserted with ``activities.doc_id`` and ``assays.doc_id``
+  disagreeing. The pipeline reads a measurement's provenance from its assay's
+  document, so the measurement changed documents depending on which documents
+  were fetched together. Such a payload is now refused, naming both
+  identifiers, and the previous output is left untouched.
 - The growth in censored relationships is **attributed to what the columns
   censored, not to what they never measured**. A compound a column never tested
   is in neither ``measured`` nor ``censored_only``, so ``blocked_pairs``

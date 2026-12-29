@@ -595,9 +595,14 @@ size on disk, and whether a GDS projection still fits in the configured heap.
     $ python tools/measure_build_scale.py watch --seconds 1800 -o heap.json &
     $ python tools/measure_build_scale.py projection -o projection.json
 
-Every count it reports is read **from Neo4j by Cypher**, never from the loader:
-the loader reports the rows it sent, ``edge_query()`` drops a row whose endpoint
-is missing without complaint, and only the graph settles the difference.
+Every count it reports is read **from Neo4j by Cypher**, never from the loader.
+That is no longer because the loader cannot be trusted -- it counts the input
+rows its query matched and raises
+:class:`~mmp_kg.utils.neo4j_loader.RowsNotWritten` on a shortfall, so a missing
+endpoint stops the load rather than passing unnoticed. The reason is that the
+two count different things: several input rows can merge into one relationship,
+so the rows written and the relationships standing in the graph differ
+legitimately, and sizing a build needs the second.
 
 Measured growth
 ---------------
@@ -660,17 +665,20 @@ times. They too are per (rule environment, property), but what drives the extra
 growth is which compounds a column *censored*, not which it never measured: a
 compound the column never tested is in neither ``measured`` nor
 ``censored_only``, so :func:`~mmp_kg.utils.censored_edges.blocked_pairs`
-excludes its pairs entirely. The build's own censoring report gives the
-mechanism: columns holding at least one censored-only compound went 15, 41, 80
-across the three builds, the censored-only compounds in them 2,183, 4,167,
-7,188, and the pair rows blocked by censoring 52,356, 234,330, 552,564 -- a
-10.6-fold rise that tracks the 10.4-fold rise in the relationships. The largest
-single contributors are columns where the censored-only compounds *outnumber*
-the measured ones, such as a solubility assay with 169 against 92 and a rat
-half-life assay with 178 against 90, each blocking around 31,000 and 28,000
-pair rows. A column's contribution scales with the product of its two counts,
-so one assay that mostly reports detection limits costs more than many that
-report none.
+excludes its pairs entirely. What that function counts is matched pairs in which
+neither member is untested and at least one was bounded, the case of *both*
+members bounded included.
+
+The build's own censoring report gives the measured figures. Columns holding at
+least one censored-only compound went 15, 41, 80 across the three builds; the
+censored-only compounds in them 2,183, 4,167, 7,188; and the pair rows blocked
+by censoring 52,356, 234,330, 552,564 -- a 10.6-fold rise that tracks the
+10.4-fold rise in the relationships. The largest single contributors are columns
+where the censored-only compounds *outnumber* the measured ones: a solubility
+assay with 169 against 92 blocked 31,218 pair rows, and a rat half-life assay
+with 178 against 90 blocked 28,206. Those are the observed counts, not a
+formula: what a column costs depends on which of its compounds form matched
+pairs at all, so it cannot be predicted from the two totals.
 
 **The Neo4j load is the cost**, 84% of the third build's wall clock, and its
 cost per relationship worsens as the store grows: 205 microseconds per
