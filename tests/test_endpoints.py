@@ -1359,3 +1359,34 @@ def test_a_second_build_adds_to_an_endpoints_targets_rather_than_replacing(
         session.run(query, rows=[{endpoints.ENDPOINT_KEY: key,
                                   endpoints.TARGET_CHEMBL_IDS: None}])
         assert targets(session) == ["CHEMBL203", "CHEMBL204", "CHEMBL999"]
+
+
+def test_the_report_names_the_endpoints_whose_assays_differ_on_target():
+    """The per-build statement the graph cannot make.
+
+    The endpoint's own list accumulates across builds, so "these assays, in
+    this build, were measured against different things" is only recordable in a
+    report describing one build -- and it is what says whether a disagreement
+    between two columns is about calibration at all.
+    """
+    build = endpoints.BuildEndpoints.from_assay_data(_frame([
+        _row("1", *CLEARANCE, molregno=1, target="CHEMBL203"),
+        _row("2", *CLEARANCE, molregno=2, target="CHEMBL204"),
+        _row("3", *LOGD, molregno=3, target="CHEMBL203"),
+    ]))
+    payload = endpoints.report_payload(build, None)
+    differing = payload["endpoints_with_several_targets"]
+    assert differing == {
+        endpoints.endpoint_key(*CLEARANCE): ["CHEMBL203", "CHEMBL204"]
+    }
+    # The endpoint whose single assay names one target is not in there.
+    assert endpoints.endpoint_key(*LOGD) not in differing
+
+
+def test_the_report_omits_the_section_when_every_endpoint_agrees():
+    build = endpoints.BuildEndpoints.from_assay_data(_frame([
+        _row("1", *CLEARANCE, molregno=1, target="CHEMBL203"),
+        _row("2", *CLEARANCE, molregno=2, target="CHEMBL203"),
+    ]))
+    payload = endpoints.report_payload(build, None)
+    assert payload["endpoints_with_several_targets"] == {}

@@ -762,6 +762,21 @@ def report_payload(
         "endpoints_with_several_assays": {
             endpoint: names for endpoint, names in sorted(shared.items())
         },
+        # The per-build view of the targets, which the graph deliberately no
+        # longer holds: its list accumulates across builds, so "the assays of
+        # this endpoint, in this build, disagreed" is a statement only a report
+        # describing one build can make. The pairs under these endpoints are
+        # the ones whose disagreement has an explanation other than
+        # calibration.
+        "endpoints_with_several_targets": {
+            endpoint: endpoint_targets(
+                [endpoints.columns[name] for name in names]
+            )
+            for endpoint, names in sorted(endpoints.by_endpoint().items())
+            if len(endpoint_targets(
+                [endpoints.columns[name] for name in names]
+            )) > 1
+        },
         "candidate_pairs": len(rows),
         "verdicts": verdicts,
         "evidence": rows,
@@ -773,7 +788,10 @@ def report_payload(
             "unchanged. Correlations are over the compounds the two assays "
             "share, on exact measurements only -- a bounded value is not a "
             f"number -- and are omitted below {MIN_SHARED_FOR_STATISTICS} "
-            "shared compounds."
+            "shared compounds. Where an endpoint appears under "
+            "endpoints_with_several_targets, its assays were not measured "
+            "against the same thing, so a disagreement between them is not "
+            "evidence about calibration."
         ),
     }
 

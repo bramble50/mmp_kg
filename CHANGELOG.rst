@@ -20,6 +20,9 @@ What the assays of an endpoint were measured against
   against a live server, an endpoint written with two targets and then with one
   read back as having one. ``ACCUMULATING_NODE_PROPERTIES`` is the node-side
   counterpart of the existing relationship list.
+- ``endpoint_pooling.json`` gains ``endpoints_with_several_targets``, the
+  per-build view the accumulating list cannot give -- and the thing that says
+  whether two columns disagreeing is about calibration at all.
 - ``assays_for_docid`` and ``assay_compounds_for_assay_ids`` join
   ``target_dictionary``. A LEFT JOIN, because most ADME and physicochemical
   assays name no target and an inner join would silently drop every one of

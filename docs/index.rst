@@ -581,6 +581,13 @@ physicochemical endpoints: ChEMBL points those at a placeholder target
     RETURN e.endpoint_key, e.target_chembl_ids,
            collect(DISTINCT p.target_chembl_id) AS per_assay
 
+``endpoint_pooling.json`` names, under ``endpoints_with_several_targets``, the
+endpoints whose assays differed on target *in that build* -- the statement the
+graph cannot make, its list being cumulative. It is what says whether a
+disagreement between two columns is about calibration at all: two assays
+measured against different proteins are expected to disagree, and that is not
+evidence about pooling.
+
 The list **accumulates**, like a relationship's ``documents`` and for the same
 reason. An ``Endpoint`` is keyed on its endpoint key alone, so every build
 measuring that endpoint writes the same node, while the targets belong to the
