@@ -45,12 +45,29 @@ What each property column measures, and the evidence for pooling two of them
   they are -- a build whose assays share no endpoint is itself the answer to
   "may these be pooled?", and an absent report cannot be told from a question
   never asked.
-- Correlations are over the compounds two assays share, on **exact measurements
-  only** -- a bounded value is not a number -- with replicates averaged as the
-  properties file averages them, and are omitted below five shared compounds,
-  where a perfect correlation is as likely to be chance as agreement. Where a
-  figure cannot be computed it is written as ``(unknown)`` rather than left
-  null, because a null cell removes a stored property rather than leaving it.
+- Correlations are over the compounds two assays share, on **the measurements
+  the build kept** -- ``CensoredMeasurements.exact``, the rows that survived the
+  same exact-value policy and the same settings that decide what reaches the
+  properties file -- with replicates averaged as the properties file averages
+  them, and are omitted below five shared compounds, where a perfect correlation
+  is as likely to be chance as agreement. Where a figure cannot be computed it
+  is written as ``(unknown)`` rather than left null, because a null cell removes
+  a stored property rather than leaving it.
+- A ``COMPARABLE_WITH`` relationship is written **only between ``Property`` nodes
+  this export actually wrote**. The evidence names columns by their base
+  property, and a column can have no node: ``--property-scale z`` alone writes
+  only ``<base>__z``, and a column whose every measurement was censored is
+  dropped before the properties file is pivoted. Those comparisons stay in
+  ``endpoint_pooling.json`` and are left out of the graph, where the row would
+  either fail the load or attach itself to a node left by an earlier build and
+  state a comparison this build did not make.
+- **Nothing counts the assays reaching an endpoint.** An ``Endpoint`` is shared
+  by key across every build and ``node_query`` assigns each incoming node
+  property unconditionally, so a stored count would be overwritten by whichever
+  document was loaded last -- two assays, then one document holding one of them,
+  would leave ``assays = 1``. The ``MEASURES`` relationships are the record and
+  ``count(DISTINCT p.assay_id)`` over them is right whatever the load order; the
+  per-build figure stays in the report, which describes one build.
 - Measured on the ``CHEMBL3301361`` build: **15 columns, 15 endpoints, no two
   of them sharing one**, so within that document there is nothing to pool and
   grouping on the endpoint alone would change nothing. On a five-document build

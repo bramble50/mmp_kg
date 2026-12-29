@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 
 from mmp_kg.settings import Settings
-from mmp_kg.utils import endpoints, mmpdb_utils, property_scaling
+from mmp_kg.utils import censoring, endpoints, mmpdb_utils, property_scaling
 
 CLEARANCE = ("CL", "mL.min-1.g-1", "Homo sapiens")
 LOGD = ("LogD7.4", None, None)
@@ -36,6 +36,23 @@ def _row(assay_id, standard_type, units, organism, molregno=1, value=1.0,
 
 def _frame(rows) -> pd.DataFrame:
     return pd.DataFrame(rows)
+
+
+def _retained(data: pd.DataFrame, settings: Settings | None = None):
+    """The measurements the build's own exact-value policy keeps.
+
+    ``comparability`` is given these rather than the raw assay data, so the
+    tests go through the same policy the build does instead of a second copy
+    of it that can drift from it.
+    """
+    record = censoring.CensoredMeasurements.from_assay_data(
+        data, settings or Settings()
+    )
+    return record.exact
+
+
+def _compared(data: pd.DataFrame, build, settings: Settings | None = None):
+    return endpoints.comparability(_retained(data, settings), build)
 
 
 # ----------------------------------------------------------- the key itself
@@ -185,7 +202,7 @@ def test_a_pair_sharing_no_compounds_is_reported_not_dropped():
         _row("2", *CLEARANCE, molregno=2, value=11.0),
     ])
     build = endpoints.BuildEndpoints.from_assay_data(data)
-    evidence = endpoints.comparability(data, build)
+    evidence = _compared(data, build)
     assert len(evidence) == 1
     assert evidence.iloc[0]["verdict"] == "no_overlap"
     assert evidence.iloc[0]["n_shared"] == 0
@@ -197,7 +214,7 @@ def test_two_assays_that_agree_are_measured_as_agreeing():
         + [_row("2", *CLEARANCE, molregno=m, value=float(m)) for m in range(1, 9)]
     )
     build = endpoints.BuildEndpoints.from_assay_data(data)
-    row = endpoints.comparability(data, build).iloc[0]
+    row = _compared(data, build).iloc[0]
     assert row["verdict"] == "measured"
     assert row["n_shared"] == 8
     assert row["pearson_r"] == pytest.approx(1.0)
@@ -211,7 +228,7 @@ def test_two_assays_that_disagree_are_measured_as_disagreeing():
            for m in range(1, 9)]
     )
     build = endpoints.BuildEndpoints.from_assay_data(data)
-    row = endpoints.comparability(data, build).iloc[0]
+    row = _compared(data, build).iloc[0]
     assert row["pearson_r"] == pytest.approx(-1.0)
     assert row["mean_difference"] == pytest.approx(0.0)
     assert row["median_abs_difference"] > 0
@@ -227,7 +244,7 @@ def test_too_few_shared_compounds_gets_no_correlation():
            for m in range(1, shared + 1)]
     )
     build = endpoints.BuildEndpoints.from_assay_data(data)
-    row = endpoints.comparability(data, build).iloc[0]
+    row = _compared(data, build).iloc[0]
     assert row["verdict"] == "too_few_shared"
     assert row["pearson_r"] == endpoints.UNKNOWN
 
@@ -241,7 +258,7 @@ def test_a_bounded_measurement_is_not_a_number_and_does_not_count():
            for m in (7, 8)]
     )
     build = endpoints.BuildEndpoints.from_assay_data(data)
-    row = endpoints.comparability(data, build).iloc[0]
+    row = _compared(data, build).iloc[0]
     assert row["n_shared"] == 6
     assert row["pearson_r"] == pytest.approx(1.0)
 
@@ -255,7 +272,7 @@ def test_replicates_are_averaged_as_the_build_averages_them():
            for m in range(1, 9)]
     )
     build = endpoints.BuildEndpoints.from_assay_data(data)
-    row = endpoints.comparability(data, build).iloc[0]
+    row = _compared(data, build).iloc[0]
     assert row["n_shared"] == 8
     assert row["median_abs_difference"] == pytest.approx(0.0)
 
@@ -263,7 +280,7 @@ def test_replicates_are_averaged_as_the_build_averages_them():
 def test_nothing_to_pool_produces_no_rows_rather_than_a_guess():
     data = _frame([_row("1", *CLEARANCE), _row("2", "LogD7.4", None, None)])
     build = endpoints.BuildEndpoints.from_assay_data(data)
-    evidence = endpoints.comparability(data, build)
+    evidence = _compared(data, build)
     assert evidence.empty
     assert list(evidence.columns)[:4] == [
         "start_id", "end_id", endpoints.ENDPOINT_KEY, "n_shared",
@@ -284,7 +301,7 @@ def test_the_evidence_never_holds_a_null_cell():
         + [_row("3", *CLEARANCE, molregno=99, value=1.0)]
     )
     build = endpoints.BuildEndpoints.from_assay_data(data)
-    evidence = endpoints.comparability(data, build)
+    evidence = _compared(data, build)
     assert len(evidence) == 3
     assert set(evidence["verdict"]) == {"measured", "no_overlap"}
     assert not evidence.isna().to_numpy().any()
@@ -322,7 +339,7 @@ def test_a_column_with_no_spread_records_the_sentinel_not_a_null():
            for m in range(1, 9)]
     )
     build = endpoints.BuildEndpoints.from_assay_data(data)
-    row = endpoints.comparability(data, build).iloc[0]
+    row = _compared(data, build).iloc[0]
     assert row["verdict"] == "measured"
     assert row["pearson_r"] == endpoints.UNKNOWN
     assert row["sd_difference"] == pytest.approx(row["sd_difference"])
@@ -352,7 +369,7 @@ def _export(rows) -> tuple[dict[str, pd.DataFrame], endpoints.BuildEndpoints]:
                           "rule_key": [f"a>>b|[*:1]C|1|{n}" for n in names]})
         ),
     }
-    evidence = endpoints.comparability(data, build)
+    evidence = _compared(data, build)
     return endpoints.attach(frames, build, evidence), build
 
 
@@ -385,9 +402,29 @@ def test_the_endpoint_node_is_keyed_the_way_the_relationships_name_it():
         == node_keys
 
 
-def test_the_endpoint_node_counts_the_assays_measuring_it():
+def test_the_endpoint_node_stores_no_count_of_its_assays():
+    """A count of this build's assays would be wrong in an accumulating graph.
+
+    An ``Endpoint`` is shared by key across every build, and ``node_query``
+    assigns each incoming node property unconditionally, so a stored count
+    would be overwritten by whichever document was loaded last -- two assays
+    then one document holding one would leave ``assays = 1`` with three
+    reaching the endpoint. The ``MEASURES`` relationships are the record, and
+    ``count(DISTINCT p.assay_id)`` over them is right whatever the load order.
+    """
     frames, _ = _export([_row("1", *CLEARANCE), _row("2", *CLEARANCE)])
-    assert frames["get_endpoint_nodes"].iloc[0]["assays"] == 2
+    nodes = frames["get_endpoint_nodes"]
+    assert len(nodes) == 1
+    assert "assays" not in nodes.columns
+    # The per-build figure is still answered, in the report, which describes
+    # one build and is not overwritten by the next.
+    report = endpoints.report_payload(
+        endpoints.BuildEndpoints.from_assay_data(
+            _frame([_row("1", *CLEARANCE), _row("2", *CLEARANCE)])
+        ),
+        None,
+    )
+    assert report["endpoints_with_several_assays"]
 
 
 def test_a_column_the_assay_data_does_not_describe_gets_the_sentinel(caplog):
@@ -465,7 +502,7 @@ def test_the_report_states_a_build_with_nothing_to_pool():
     data = _frame([_row("1", *CLEARANCE), _row("2", "LogD7.4", None, None)])
     build = endpoints.BuildEndpoints.from_assay_data(data)
     payload = endpoints.report_payload(
-        build, endpoints.comparability(data, build)
+        build, _compared(data, build)
     )
     assert payload["endpoints_with_several_assays"] == {}
     assert payload["candidate_pairs"] == 0
@@ -481,7 +518,7 @@ def test_the_report_carries_every_verdict():
     )
     build = endpoints.BuildEndpoints.from_assay_data(data)
     payload = endpoints.report_payload(
-        build, endpoints.comparability(data, build)
+        build, _compared(data, build)
     )
     assert payload["candidate_pairs"] == 3
     assert payload["verdicts"]["measured"] == 1
@@ -493,7 +530,7 @@ def test_the_report_is_written_beside_the_others(tmp_path):
     build = endpoints.BuildEndpoints.from_assay_data(data)
     settings = Settings(temp_dir=tmp_path)
     out = mmpdb_utils.write_endpoint_report(
-        build, endpoints.comparability(data, build), settings
+        build, _compared(data, build), settings
     )
     assert out.name == mmpdb_utils.ENDPOINT_FILENAME
     assert out.parent == tmp_path
@@ -509,9 +546,195 @@ def test_a_stale_report_is_removed_rather_than_left_to_stand(tmp_path):
     assert mmpdb_utils.discard_endpoint_report(settings) is None
 
 
+# ------------------------------------- resolving against exported nodes
+def test_a_comparison_points_at_a_node_this_export_wrote():
+    """The evidence names base columns; the graph holds a node per scale."""
+    frames, _ = _export([_row("1", *CLEARANCE, molregno=1),
+                         _row("2", *CLEARANCE, molregno=2)])
+    edges = frames["get_property_comparability_edges"]
+    exported = set(frames["get_property_nodes"]["name"])
+    assert len(edges) == 1
+    assert set(edges["start_id"]) <= exported
+    assert set(edges["end_id"]) <= exported
+
+
+def test_a_z_only_export_does_not_name_the_unsuffixed_column():
+    """``property_scales=('z',)`` writes no unsuffixed node.
+
+    The evidence is keyed on the base column either way, so attaching it
+    unchanged would point both ends of every ``COMPARABLE_WITH`` at a node that
+    does not exist -- and the loader raises ``RowsNotWritten`` only after
+    earlier elements have been committed.
+    """
+    data = _frame([_row("1", *CLEARANCE, molregno=1),
+                   _row("2", *CLEARANCE, molregno=2)])
+    build = endpoints.BuildEndpoints.from_assay_data(data)
+    names = sorted(build.columns)
+    properties = property_scaling.annotate_property_scale(
+        pd.DataFrame({"name": [f"{n}__z" for n in names]}), "name"
+    )
+    frames = endpoints.attach(
+        {"get_property_nodes": properties}, build, _compared(data, build)
+    )
+    edges = frames["get_property_comparability_edges"]
+    assert len(edges) == 1
+    assert set(edges["start_id"]) | set(edges["end_id"]) == {
+        f"{n}__z" for n in names
+    }
+
+
+def test_a_column_with_no_exported_node_stays_in_the_report_only(caplog):
+    """A column whose every measurement was censored never becomes a property.
+
+    ``write_properties_file`` drops it before the pivot, so there is no node to
+    attach to. Keeping the comparison in the report is right -- it is a true
+    statement about the build -- but putting it in the graph would either fail
+    the load or, worse, attach it to a stale node of the same name left by an
+    earlier build and state a comparison this build did not make.
+    """
+    data = _frame([_row("1", *CLEARANCE, molregno=1),
+                   _row("2", *CLEARANCE, molregno=2)])
+    build = endpoints.BuildEndpoints.from_assay_data(data)
+    kept = min(build.columns)
+    properties = property_scaling.annotate_property_scale(
+        pd.DataFrame({"name": [kept]}), "name"
+    )
+    evidence = _compared(data, build)
+    with caplog.at_level("WARNING"):
+        frames = endpoints.attach(
+            {"get_property_nodes": properties}, build, evidence
+        )
+    assert frames["get_property_comparability_edges"].empty
+    assert "not in the graph" in caplog.text
+    # Still in the evidence the report is written from.
+    assert len(evidence) == 1
+
+
+# ------------------------------------------ the build's own exact policy
+@pytest.mark.parametrize("relation", ["~", "!=", " < ", "<=", ">>"])
+def test_a_relation_the_build_excludes_is_not_compared(relation):
+    """Whatever the build leaves out of the properties file is not evidence.
+
+    ``~`` and ``!=`` are not bounds but they are not exact either, and
+    ``write_properties_file`` excludes them; a padded ``" < "`` is a bound that
+    a comparison on the unstripped string would keep. Either way the number
+    never reaches the graph, so a correlation drawn through it describes
+    measurements the graph does not hold.
+    """
+    data = _frame(
+        [_row("1", *CLEARANCE, molregno=m, value=float(m)) for m in range(1, 9)]
+        + [_row("2", *CLEARANCE, molregno=m, value=float(m), relation=relation)
+           for m in range(1, 9)]
+    )
+    row = _compared(data, endpoints.BuildEndpoints.from_assay_data(data)).iloc[0]
+    assert row["n_shared"] == 0
+    assert row["verdict"] == "no_overlap"
+
+
+def test_an_inexact_fifth_compound_does_not_make_a_pair_comparable():
+    """Four shared compounds is too few, and an excluded fifth is not a fifth.
+
+    The off-by-one that matters: counting an excluded measurement would carry
+    the pair over ``MIN_SHARED_FOR_STATISTICS`` and publish a correlation over
+    four points as though it were five.
+    """
+    exact = [_row("1", *CLEARANCE, molregno=m, value=float(m)) for m in range(1, 6)]
+    partner = [_row("2", *CLEARANCE, molregno=m, value=float(m)) for m in range(1, 5)]
+    partner.append(_row("2", *CLEARANCE, molregno=5, value=5.0, relation="~"))
+    row = _compared(
+        _frame(exact + partner),
+        endpoints.BuildEndpoints.from_assay_data(_frame(exact + partner)),
+    ).iloc[0]
+    assert row["n_shared"] == 4
+    assert row["verdict"] == "too_few_shared"
+    assert row["pearson_r"] == endpoints.UNKNOWN
+
+
+def test_raw_assay_data_is_refused_rather_than_filtered_again():
+    """The wiring fault that produced the wrong evidence, made loud.
+
+    Passing the raw frame is the mistake: a second copy of the exact-value
+    policy here is what kept ``~``, ``!=`` and a padded ``" < "`` as exact
+    values. Returning empty evidence would hide it; raising names it.
+    """
+    data = _frame([_row("1", *CLEARANCE, molregno=1),
+                   _row("2", *CLEARANCE, molregno=2)])
+    build = endpoints.BuildEndpoints.from_assay_data(data)
+    with pytest.raises(ValueError, match="raw assay data"):
+        endpoints.comparability(data, build)
+
+
+def test_the_evidence_a_build_produces_comes_from_its_retained_rows():
+    """The wiring, tested where the decision is made.
+
+    ``evidence_for`` is what the build calls, and it has to reach for the
+    censoring record's retained measurements rather than the assay data the
+    record was derived from.
+    """
+    data = _frame(
+        [_row("1", *CLEARANCE, molregno=m, value=float(m)) for m in range(1, 9)]
+        + [_row("2", *CLEARANCE, molregno=m, value=float(m), relation="~")
+           for m in range(1, 9)]
+    )
+    build = endpoints.BuildEndpoints.from_assay_data(data)
+    record = censoring.CensoredMeasurements.from_assay_data(data, Settings())
+    row = endpoints.evidence_for(record, build).iloc[0]
+    assert row["n_shared"] == 0
+    assert row["verdict"] == "no_overlap"
+
+
+def test_require_exact_relation_narrows_the_comparison_too():
+    """The setting governs the properties file, so it governs the evidence."""
+    rows = (
+        [_row("1", *CLEARANCE, molregno=m, value=float(m)) for m in range(1, 9)]
+        + [_row("2", *CLEARANCE, molregno=m, value=float(m), relation=None)
+           for m in range(1, 9)]
+    )
+    data = _frame(rows)
+    build = endpoints.BuildEndpoints.from_assay_data(data)
+    # A null relation normally means an exact value, so it is kept by default.
+    assert _compared(data, build).iloc[0]["verdict"] == "measured"
+    strict = Settings(require_exact_relation=True)
+    assert _compared(data, build, strict).iloc[0]["verdict"] == "no_overlap"
+
+
 # --------------------------------------------------------- against a server
+# Every value here is prefixed so that nothing this module writes, reads or
+# deletes can match a real build's data. The configured database is whatever
+# MMPKG_NEO4J_* points at, which may be a populated graph: an unscoped
+# ``MATCH (n:Endpoint) DETACH DELETE n`` would take every endpoint in it, and
+# the MEASURES relationships of every property reaching them, with it.
+LIVE_PREFIX = "mmpkg-test-endpoint-"
+LIVE_ASSAYS = (f"{LIVE_PREFIX}1", f"{LIVE_PREFIX}2")
+LIVE_CLEARANCE = (f"{LIVE_PREFIX}CL", f"{LIVE_PREFIX}mL.min-1.g-1",
+                  f"{LIVE_PREFIX}organism")
+LIVE_KEY = endpoints.endpoint_key(*LIVE_CLEARANCE)
+SENTINEL_ENDPOINT = f"{LIVE_PREFIX}sentinel-endpoint"
+SENTINEL_PROPERTY = f"{LIVE_PREFIX}sentinel-property"
+
+
+def _delete_test_records(session, names) -> None:
+    """Remove only what this module wrote.
+
+    Scoped to the exact property names of the export under test and the one
+    endpoint key built from the prefixed fields, so an endpoint belonging to
+    any other build -- or to the developer's own graph -- is not matched.
+    """
+    session.run("MATCH (p:Property) WHERE p.name IN $names DETACH DELETE p",
+                names=list(names))
+    session.run("MATCH (e:Endpoint {endpoint_key: $key}) DETACH DELETE e",
+                key=LIVE_KEY)
+
+
 @pytest.fixture
-def live_driver():
+def live_graph():
+    """A live driver, a seeded unrelated endpoint, and a scoped teardown.
+
+    The sentinel endpoint and its ``MEASURES`` relationship stand in for a
+    populated graph. The teardown runs whether the test passed or failed, which
+    is the point: a cleanup written at the end of a test body is skipped by the
+    assertion that fails, leaving its nodes behind for the next run to find.
+    """
     from mmp_kg.utils import neo4j_loader
 
     settings = Settings()
@@ -522,26 +745,86 @@ def live_driver():
         if os.environ.get("MMPKG_REQUIRE_NEO4J"):
             pytest.fail(f"{message} MMPKG_REQUIRE_NEO4J is set, so this is a failure.")
         pytest.skip(f"{message} Set MMPKG_NEO4J_* to run it.")
-    yield driver, settings
-    driver.close()
+
+    written: list[str] = []
+    with driver.session(database=settings.neo4j_database) as session:
+        _delete_test_records(session, [SENTINEL_PROPERTY])
+        session.run(
+            "MERGE (e:Endpoint {endpoint_key: $endpoint}) "
+            "MERGE (p:Property {name: $property}) "
+            "MERGE (p)-[:MEASURES]->(e)",
+            endpoint=SENTINEL_ENDPOINT, property=SENTINEL_PROPERTY,
+        )
+    try:
+        yield driver, settings, written
+    finally:
+        with driver.session(database=settings.neo4j_database) as session:
+            _delete_test_records(session, written)
+            surviving = session.run(
+                "MATCH (p:Property {name: $property})-[r:MEASURES]->"
+                "(e:Endpoint {endpoint_key: $endpoint}) RETURN count(r) AS n",
+                endpoint=SENTINEL_ENDPOINT, property=SENTINEL_PROPERTY,
+            ).single()["n"]
+            session.run("MATCH (e:Endpoint {endpoint_key: $endpoint}) "
+                        "DETACH DELETE e", endpoint=SENTINEL_ENDPOINT)
+            session.run("MATCH (p:Property {name: $property}) DETACH DELETE p",
+                        property=SENTINEL_PROPERTY)
+        driver.close()
+        assert surviving == 1, (
+            "the cleanup removed an endpoint this module did not write, or its "
+            "MEASURES relationship"
+        )
 
 
-def test_two_assays_reach_one_endpoint_without_merging(live_driver):
+def test_the_cleanup_leaves_an_unrelated_endpoint_alone(live_graph):
+    """The safety property on its own, so a failure names the cause.
+
+    The fixture's teardown asserts the same thing after every live test,
+    including one that failed part-way; this one shows it directly.
+    """
+    driver, settings, written = live_graph
+    frames, _ = _export([
+        _row(LIVE_ASSAYS[0], *LIVE_CLEARANCE, molregno=1),
+        _row(LIVE_ASSAYS[1], *LIVE_CLEARANCE, molregno=2),
+    ])
+    names = sorted(frames["get_property_nodes"]["name"])
+    written.extend(names)
+    with driver.session(database=settings.neo4j_database) as session:
+        session.run(
+            "UNWIND $names AS name MERGE (p:Property {name: name}) "
+            "MERGE (e:Endpoint {endpoint_key: $key}) MERGE (p)-[:MEASURES]->(e)",
+            names=names, key=LIVE_KEY,
+        )
+        _delete_test_records(session, names)
+        assert session.run(
+            "MATCH (p:Property) WHERE p.name IN $names RETURN count(p) AS n",
+            names=names,
+        ).single()["n"] == 0
+        assert session.run(
+            "MATCH (:Property {name: $property})-[r:MEASURES]->"
+            "(:Endpoint {endpoint_key: $endpoint}) RETURN count(r) AS n",
+            endpoint=SENTINEL_ENDPOINT, property=SENTINEL_PROPERTY,
+        ).single()["n"] == 1
+
+
+def test_two_assays_reach_one_endpoint_without_merging(live_graph):
     """The load has to keep the columns apart and still join them.
 
-    Two assays measuring human liver microsome clearance must stay two
-    ``Property`` nodes with two statistics, and both must reach one
-    ``Endpoint``. Merging them is the failure this whole design is shaped to
-    avoid, and only a server can show that ``MERGE`` did not do it.
+    Two assays measuring one endpoint must stay two ``Property`` nodes with
+    two statistics, and both must reach one ``Endpoint``. Merging them is the
+    failure this whole design is shaped to avoid, and only a server can show
+    that ``MERGE`` did not do it.
     """
     from mmp_kg.utils import neo4j_loader
 
-    driver, settings = live_driver
+    driver, settings, written = live_graph
     # Distinct compounds, so the pair is the case the real data mostly shows:
     # two assays measuring one endpoint with nothing in common to compare.
     frames, _ = _export([
-        _row("1", *CLEARANCE, molregno=1), _row("2", *CLEARANCE, molregno=2),
+        _row(LIVE_ASSAYS[0], *LIVE_CLEARANCE, molregno=1),
+        _row(LIVE_ASSAYS[1], *LIVE_CLEARANCE, molregno=2),
     ])
+    written.extend(sorted(frames["get_property_nodes"]["name"]))
     # Only the Property nodes and what this module attaches to them: the
     # measurements and statistics in the synthetic export have no compounds or
     # fragments to hang from, and the loader is right to refuse an edge whose
@@ -550,26 +833,60 @@ def test_two_assays_reach_one_endpoint_without_merging(live_driver):
         item for item in mmpdb_utils.NODE_EDGE_SPEC
         if item["query"] == "get_property_nodes"
     ) + mmpdb_utils.ENDPOINT_SPEC
-    with driver.session(database=settings.neo4j_database) as session:
-        session.run("MATCH (n:Endpoint) DETACH DELETE n")
-        session.run("MATCH (n:Property) WHERE n.assay_id IN ['1', '2'] "
-                    "DETACH DELETE n")
     neo4j_loader.load_frames(frames, settings, driver=driver, spec=spec)
     with driver.session(database=settings.neo4j_database) as session:
         joined = session.run(
-            "MATCH (p:Property)-[:MEASURES]->(e:Endpoint) "
-            "WHERE p.assay_id IN ['1', '2'] "
+            "MATCH (p:Property)-[:MEASURES]->(e:Endpoint {endpoint_key: $key}) "
             "RETURN e.endpoint_key AS endpoint, count(DISTINCT p) AS properties, "
-            "count(DISTINCT p.assay_id) AS assays"
+            "count(DISTINCT p.assay_id) AS assays",
+            key=LIVE_KEY,
         ).single()
         assert joined["assays"] == 2
         assert joined["properties"] == 4          # two columns, two scales
         compared = session.run(
-            "MATCH (:Property)-[r:COMPARABLE_WITH]->(:Property) "
-            "RETURN r.verdict AS verdict, r.n_shared AS n_shared"
+            "MATCH (a:Property)-[r:COMPARABLE_WITH]->(b:Property) "
+            "WHERE r.endpoint_key = $key "
+            "RETURN count(r) AS pairs, collect(DISTINCT r.verdict) AS verdicts, "
+            "collect(DISTINCT r.n_shared) AS shared",
+            key=LIVE_KEY,
         ).single()
-        assert compared["verdict"] == "no_overlap"
-        assert compared["n_shared"] == 0
-        session.run("MATCH (n:Endpoint) DETACH DELETE n")
-        session.run("MATCH (n:Property) WHERE n.assay_id IN ['1', '2'] "
-                    "DETACH DELETE n")
+        assert compared["pairs"] == 1
+        assert compared["verdicts"] == ["no_overlap"]
+        assert compared["shared"] == [0]
+
+
+def test_the_assay_count_is_read_from_the_relationships_not_the_node(live_graph):
+    """An incremental load must not reduce an endpoint's apparent assays.
+
+    Loading two assays and then a build holding one of them would overwrite a
+    stored count with the smaller figure. Nothing is stored, so the figure
+    comes from the ``MEASURES`` relationships and is right either way.
+    """
+    from mmp_kg.utils import neo4j_loader
+
+    driver, settings, written = live_graph
+    both, _ = _export([
+        _row(LIVE_ASSAYS[0], *LIVE_CLEARANCE, molregno=1),
+        _row(LIVE_ASSAYS[1], *LIVE_CLEARANCE, molregno=2),
+    ])
+    one, _ = _export([_row(LIVE_ASSAYS[0], *LIVE_CLEARANCE, molregno=1)])
+    written.extend(sorted(set(both["get_property_nodes"]["name"])
+                          | set(one["get_property_nodes"]["name"])))
+    spec = tuple(
+        item for item in mmpdb_utils.NODE_EDGE_SPEC
+        if item["query"] == "get_property_nodes"
+    ) + mmpdb_utils.ENDPOINT_SPEC
+    neo4j_loader.load_frames(both, settings, driver=driver, spec=spec)
+    neo4j_loader.load_frames(one, settings, driver=driver, spec=spec)
+    with driver.session(database=settings.neo4j_database) as session:
+        record = session.run(
+            "MATCH (e:Endpoint {endpoint_key: $key}) "
+            "RETURN count { (e)<-[:MEASURES]-(:Property) } AS edges, "
+            "keys(e) AS stored",
+            key=LIVE_KEY,
+        ).single()
+        assert "assays" not in record["stored"]
+        assert session.run(
+            "MATCH (p:Property)-[:MEASURES]->(:Endpoint {endpoint_key: $key}) "
+            "RETURN count(DISTINCT p.assay_id) AS assays", key=LIVE_KEY,
+        ).single()["assays"] == 2

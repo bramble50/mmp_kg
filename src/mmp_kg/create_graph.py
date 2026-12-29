@@ -234,7 +234,7 @@ def build_graph(
             assay_data, settings
         )
         build_endpoints = endpoints.BuildEndpoints.from_assay_data(assay_data)
-        endpoint_evidence = endpoints.comparability(assay_data, build_endpoints)
+        endpoint_evidence = endpoints.evidence_for(censored, build_endpoints)
     else:
         _logger.warning(
             "Exporting %s without document provenance or a censoring report: "

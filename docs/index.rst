@@ -54,9 +54,10 @@ Property               node               ``name`` (key), ``base_property``, ``s
                                           `What a property column measures`_
 Document               node               ``chembl_id`` (key), the ChEMBL document
 Endpoint               node               ``endpoint_key`` (key), ``standard_type``,
-                                          ``standard_units``, ``assay_organism``,
-                                          ``assays``; one per endpoint, the assay left
-                                          out; see `What a property column measures`_
+                                          ``standard_units``, ``assay_organism``; one per
+                                          endpoint, the assay left out. No count of its
+                                          assays is stored; see
+                                          `What a property column measures`_
 IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds; read it
                                           undirected, ``-[:IS_MMP_OF]-``. Carries
                                           ``context_count``; see `Matched pairs`_
@@ -533,11 +534,40 @@ as though pooling were generally supported. The same evidence is written to
 a build whose assays share no endpoint at all is itself the answer to "may these
 be pooled?", and an absent report cannot be told from a question never asked.
 
-Correlations are over the compounds the two assays share, on exact measurements
-only -- a bounded value is not a number, see `Censored measurements`_ -- with
+Correlations are over the compounds the two assays share, on **the measurements
+the build kept** -- :attr:`~mmp_kg.utils.censoring.CensoredMeasurements.exact`,
+the rows that survived the same exact-value policy and the same settings that
+decide what reaches the properties file, see `Censored measurements`_ -- with
 replicates averaged as the properties file averages them, and are omitted below
 five shared compounds, where a perfect correlation is as likely to be chance as
-agreement.
+agreement. Drawing a correlation through a measurement the build excluded would
+describe numbers the graph does not hold, and would be read as describing the
+numbers it does.
+
+A ``COMPARABLE_WITH`` relationship is written only between ``Property`` nodes
+this export actually wrote. The evidence names columns by their base property,
+and a column can have no node: an export of ``--property-scale z`` alone writes
+only ``<base>__z``, and a column whose every measurement was censored is dropped
+before the properties file is pivoted. Those comparisons stay in
+``endpoint_pooling.json``, where naming a column that was not exported is a true
+statement about the build, and are left out of the graph, where the row would
+either fail the load or attach itself to a node left by an earlier build.
+
+Nothing counts the assays reaching an endpoint, because an ``Endpoint`` is shared
+by key across every build and ``node_query`` assigns each incoming node property
+unconditionally: a stored count would be overwritten by whichever document was
+loaded last, so loading two assays and then one document holding one of them
+would leave ``assays = 1`` with two reaching the endpoint. The ``MEASURES``
+relationships are the record:
+
+.. code-block:: cypher
+
+    MATCH (p:Property)-[:MEASURES]->(e:Endpoint)
+    WHERE e.endpoint_key = 'cl|ml.min-1.g-1|homo sapiens'
+    RETURN count(DISTINCT p.assay_id) AS assays
+
+The per-build figure is in ``endpoint_pooling.json``, which describes one build
+and is not overwritten by the next.
 
 What the key does not separate
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

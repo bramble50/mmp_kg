@@ -294,38 +294,57 @@ class BuildEndpoints:
         }
 
 
-def _exact_values(assay_data: pd.DataFrame) -> pd.DataFrame:
-    """One value per (column, compound), bounded measurements left out.
+def _exact_values(retained: pd.DataFrame | None) -> pd.DataFrame:
+    """One value per (column, compound) from the build's retained measurements.
 
-    A bounded measurement is not a number, so it cannot enter a correlation;
-    replicates are averaged, which is what ``write_properties_file`` does with
-    them, so the comparison is of the values the build actually used.
+    ``retained`` is :attr:`mmp_kg.utils.censoring.CensoredMeasurements.exact`,
+    the rows the build's own exact-value policy kept -- which is the point.
+    Re-deriving the policy here got it wrong in three ways at once: it dropped
+    only ``<`` and ``>``, keeping the ``~`` and ``!=`` rows that
+    ``write_properties_file`` excludes; it compared the relation without
+    stripping whitespace, so ``" < "`` passed; and it ignored
+    ``require_exact_relation`` entirely. Each inflated ``n_shared`` with
+    measurements the graph does not hold, and a verdict of ``measured`` on
+    numbers the build never used is worse than no verdict.
+
+    Replicates are averaged, as ``write_properties_file`` averages them, so the
+    comparison is of the values the build actually indexed.
     """
-    frame = assay_data
-    wanted = {"assay_concat", "molregno", "standard_value"}
-    if frame is None or frame.empty or not wanted <= set(frame.columns):
-        return pd.DataFrame(columns=["base_property", "molregno", "value"])
+    columns = ["base_property", "molregno", "value"]
+    if retained is None or retained.empty:
+        return pd.DataFrame(columns=columns)
+    wanted = {censoring.COMPOUND, censoring.BASE_PROPERTY, censoring.VALUE}
+    if not wanted <= set(retained.columns):
+        missing = ", ".join(sorted(wanted - set(retained.columns)))
+        if "assay_concat" in retained.columns:
+            # Raw assay data, not the retained measurements. Loud rather than
+            # quiet: a second copy of the exact-value policy here is what put
+            # '~', '!=' and a padded ' < ' into the evidence as exact values,
+            # and a correlation drawn through measurements the build excluded
+            # is worse than no correlation at all.
+            raise ValueError(
+                "comparability() was given raw assay data (missing "
+                f"{missing}). Pass CensoredMeasurements.exact, so the "
+                "comparison uses the measurements this build kept."
+            )
+        _logger.warning(
+            "The retained-measurement frame is missing %s, so no pair of "
+            "columns can be compared.", missing,
+        )
+        return pd.DataFrame(columns=columns)
 
-    rows = frame[sorted(wanted | ({"standard_relation"} & set(frame.columns)))].copy()
-    if "standard_relation" in rows.columns:
-        bounded = rows["standard_relation"].isin(censoring.BELOW | censoring.ABOVE)
-        rows = rows.loc[~bounded]
-    rows["value"] = pd.to_numeric(rows["standard_value"], errors="coerce")
-    rows = rows.dropna(subset=["value"])
+    rows = pd.DataFrame({
+        "base_property": retained[censoring.BASE_PROPERTY].astype(str),
+        "molregno": retained[censoring.COMPOUND].astype(str),
+        "value": pd.to_numeric(retained[censoring.VALUE], errors="coerce"),
+    }).dropna(subset=["value"])
     if rows.empty:
-        return pd.DataFrame(columns=["base_property", "molregno", "value"])
-    rows["base_property"] = rows["assay_concat"].map(
-        property_scaling.sanitise_property_name
-    )
-    rows["molregno"] = rows["molregno"].astype(str)
-    return (
-        rows.groupby(["base_property", "molregno"], as_index=False)["value"]
-        .mean()
-    )
+        return pd.DataFrame(columns=columns)
+    return rows.groupby(["base_property", "molregno"], as_index=False)["value"].mean()
 
 
 def comparability(
-    assay_data: pd.DataFrame | None, endpoints: BuildEndpoints
+    retained: pd.DataFrame | None, endpoints: BuildEndpoints
 ) -> pd.DataFrame:
     """The evidence for or against pooling each pair of columns in an endpoint.
 
@@ -337,6 +356,12 @@ def comparability(
 
     ``verdict`` is one of ``no_overlap``, ``too_few_shared`` or ``measured``.
     It says what kind of evidence there is, never what to do with it.
+
+    ``retained`` is
+    :attr:`mmp_kg.utils.censoring.CensoredMeasurements.exact` -- the
+    measurements this build kept, not the raw assay data. Drawing a
+    correlation through a measurement the build excluded would describe
+    numbers the graph does not hold.
     """
     pairs = endpoints.shared_endpoints()
     columns = ["start_id", "end_id", ENDPOINT_KEY, "n_shared", "verdict",
@@ -345,7 +370,7 @@ def comparability(
     if not pairs:
         return pd.DataFrame(columns=columns)
 
-    values = _exact_values(assay_data)
+    values = _exact_values(retained)
     per_column = {
         name: group.set_index("molregno")["value"]
         for name, group in values.groupby("base_property")
@@ -379,6 +404,20 @@ def comparability(
         if column not in frame.columns:
             frame[column] = UNKNOWN
     return frame[columns].fillna(UNKNOWN)
+
+
+def evidence_for(
+    censored: censoring.CensoredMeasurements, endpoints: BuildEndpoints
+) -> pd.DataFrame:
+    """The pooling evidence for a build, from its censoring record.
+
+    The one place that decides which measurements the comparison may draw on.
+    It is a function rather than two lines in
+    :func:`mmp_kg.create_graph.build_graph` so that the decision is tested
+    where it is made: ``censored.exact`` is the build's retained rows, and
+    reaching past it to the raw assay data is the fault this exists to prevent.
+    """
+    return comparability(censored.exact, endpoints)
 
 
 def _statistics(left: pd.Series, right: pd.Series) -> dict[str, float]:
@@ -433,12 +472,10 @@ def attach(
                 STANDARD_TYPE: endpoints.columns[names[0]].standard_type,
                 STANDARD_UNITS: endpoints.columns[names[0]].standard_units,
                 ASSAY_ORGANISM: endpoints.columns[names[0]].assay_organism,
-                "assays": len(names),
             }
             for endpoint, names in sorted(grouped.items())
         ],
-        columns=[ENDPOINT_KEY, STANDARD_TYPE, STANDARD_UNITS, ASSAY_ORGANISM,
-                 "assays"],
+        columns=[ENDPOINT_KEY, STANDARD_TYPE, STANDARD_UNITS, ASSAY_ORGANISM],
     )
 
     properties = frames.get("get_property_nodes")
@@ -466,7 +503,9 @@ def attach(
         ]
 
     if evidence is not None and not evidence.empty:
-        frames["get_property_comparability_edges"] = evidence
+        frames["get_property_comparability_edges"] = _resolved_comparability(
+            evidence, frames.get("get_property_nodes")
+        )
 
     _logger.info(
         "Attached %d endpoint(s) over %d property column(s); %d endpoint(s) "
@@ -474,6 +513,68 @@ def attach(
         len(grouped), len(endpoints.columns), len(endpoints.shared_endpoints()),
     )
     return frames
+
+
+def _representatives(properties: pd.DataFrame | None) -> dict[str, str]:
+    """One exported ``Property`` node name per base property column.
+
+    The evidence names columns by their base property, but the graph holds a
+    node per *scale* -- ``<base>``, ``<base>__log``, ``<base>__z`` -- and which
+    of those exist is a build setting. A column can also have no node at all:
+    one whose every measurement was censored is dropped before
+    ``write_properties_file`` pivots the data, so it never becomes a property.
+
+    Picking the first scale this export actually wrote, in the order the scales
+    are written, keeps the choice deterministic across runs.
+    """
+    if properties is None or properties.empty:
+        return {}
+    if not {"name", "base_property"} <= set(properties.columns):
+        return {}
+    out: dict[str, str] = {}
+    for base, group in properties.groupby("base_property", sort=True):
+        names = sorted(str(name) for name in group["name"])
+        # The unsuffixed name is the raw scale and the natural representative;
+        # sorted order puts it first anyway, since a suffix only lengthens it.
+        out[str(base)] = names[0]
+    return out
+
+
+def _resolved_comparability(
+    evidence: pd.DataFrame, properties: pd.DataFrame | None
+) -> pd.DataFrame:
+    """The evidence as graph rows, pointing at nodes this export wrote.
+
+    A ``COMPARABLE_WITH`` row naming a column with no ``Property`` node has no
+    endpoints to attach to. The loader is right to refuse it --
+    ``RowsNotWritten`` after earlier elements have already been committed -- and
+    worse, a graph holding an earlier build could silently attach it to a stale
+    node of the same name, which would state a comparison this build did not
+    make. Those rows are dropped from the graph and kept in the report, where
+    naming a column that was not exported is a true statement about the build.
+    """
+    representatives = _representatives(properties)
+    start = evidence["start_id"].map(representatives)
+    end = evidence["end_id"].map(representatives)
+    keep = start.notna() & end.notna()
+    if not keep.all():
+        dropped = sorted(
+            set(evidence.loc[~keep, "start_id"]).union(
+                evidence.loc[~keep, "end_id"]
+            )
+            - set(representatives)
+        )
+        _logger.warning(
+            "%d comparability row(s) name a property column this export did "
+            "not write, so they are in the report but not in the graph: %s. A "
+            "column whose every measurement was censored has no Property node "
+            "to attach to.",
+            int((~keep).sum()), ", ".join(dropped),
+        )
+    out = evidence.loc[keep].copy()
+    out["start_id"] = start.loc[keep]
+    out["end_id"] = end.loc[keep]
+    return out.reset_index(drop=True)
 
 
 def _annotate_properties(
@@ -519,7 +620,7 @@ def _annotate_properties(
 #: earlier export's CSVs sitting beside this one's would be read as this one's.
 ENDPOINT_FRAME_COLUMNS: dict[str, tuple[str, ...]] = {
     "get_endpoint_nodes": (
-        ENDPOINT_KEY, STANDARD_TYPE, STANDARD_UNITS, ASSAY_ORGANISM, "assays",
+        ENDPOINT_KEY, STANDARD_TYPE, STANDARD_UNITS, ASSAY_ORGANISM,
     ),
     "get_property_endpoint_edges": ("start_id", "end_id"),
     "get_property_comparability_edges": (
