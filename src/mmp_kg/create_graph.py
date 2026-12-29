@@ -18,7 +18,13 @@ import pandas as pd
 from mmp_kg import __version__
 from mmp_kg.connectors import get_dbase
 from mmp_kg.settings import Settings, get_settings, set_settings
-from mmp_kg.utils import censoring, mmpdb_utils, neo4j_loader, provenance
+from mmp_kg.utils import (
+    censoring,
+    endpoints,
+    mmpdb_utils,
+    neo4j_loader,
+    provenance,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -210,8 +216,16 @@ def build_graph(
     # those measurements against the *database's* pairs. Where the database is
     # not this request's, that join relates two different datasets, so no
     # report is written rather than a wrong one.
+    #
+    # The endpoint decomposition is gated the same way and for the same
+    # reason. What each property column measures is read from this run's assay
+    # data, and the pooling evidence is measured from it; where the database is
+    # not this request's, the evidence would describe a dataset the graph does
+    # not hold, which is worse than carrying no endpoint fields at all.
     build_documents = None
     censored = None
+    build_endpoints = None
+    endpoint_evidence = None
     if provenance_verified:
         build_documents = provenance.BuildDocuments.from_assay_data(
             documents, assay_data
@@ -219,6 +233,8 @@ def build_graph(
         censored = censoring.CensoredMeasurements.from_assay_data(
             assay_data, settings
         )
+        build_endpoints = endpoints.BuildEndpoints.from_assay_data(assay_data)
+        endpoint_evidence = endpoints.comparability(assay_data, build_endpoints)
     else:
         _logger.warning(
             "Exporting %s without document provenance or a censoring report: "
@@ -230,7 +246,8 @@ def build_graph(
         )
     frames = mmpdb_utils.export_graph_elements(
         mmpdb_path, settings, write_csv=write_csv, documents=build_documents,
-        censored=censored,
+        censored=censored, build_endpoints=build_endpoints,
+        endpoint_evidence=endpoint_evidence,
     )
     summary = {
         "documents": documents if provenance_verified else [],
@@ -239,6 +256,17 @@ def build_graph(
         "requested_documents": documents,
         "mmpdb_file": str(mmpdb_path),
         "exported": {name: len(df) for name, df in frames.items()},
+        "endpoints": (
+            {
+                "columns": len(build_endpoints.columns),
+                "endpoints": len(build_endpoints.by_endpoint()),
+                "shared_endpoints": len(build_endpoints.shared_endpoints()),
+                "candidate_pairs": (
+                    0 if endpoint_evidence is None else len(endpoint_evidence)
+                ),
+            }
+            if build_endpoints is not None else None
+        ),
     }
 
     if load:

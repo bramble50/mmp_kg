@@ -42,9 +42,13 @@ def test_keys_are_stable_values_not_mmpdb_row_ids():
         "Constant": "smiles",
         "Property": "name",
         "Document": "chembl_id",
+        # Composed from the assay's standardised type, units and organism, so
+        # it is a stable value like the rest and not a per-database row id.
+        "Endpoint": "endpoint_key",
     }
     keyed = {prop for _, _, prop in neo4j_loader.CONSTRAINTS}
-    assert keyed == {"public_id", "smiles", "smarts", "name", "chembl_id"}
+    assert keyed == {"public_id", "smiles", "smarts", "name", "chembl_id",
+                     "endpoint_key"}
     # A Fragment and a Constant are both keyed on a SMILES and are different
     # kinds of thing, so they are separate labels with separate constraints.
     labels = {label for _, label, _ in neo4j_loader.CONSTRAINTS}

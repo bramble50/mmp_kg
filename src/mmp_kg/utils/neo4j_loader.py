@@ -21,7 +21,7 @@ import pandas as pd
 from neo4j import Driver, GraphDatabase
 
 from mmp_kg.settings import Settings, get_settings
-from mmp_kg.utils import provenance
+from mmp_kg.utils import endpoints, provenance
 from mmp_kg.utils.mmpdb_utils import GRAPH_SPEC
 
 _logger = logging.getLogger(__name__)
@@ -40,6 +40,11 @@ CONSTRAINTS = (
     ("property_name_unique", "Property", "name"),
     ("document_chembl_id_unique", provenance.DOCUMENT_LABEL,
      provenance.DOCUMENT_KEY_PROPERTY),
+    # One node per (standard_type, standard_units, assay_organism). Keyed on
+    # the composed key rather than the three fields, because an index on one
+    # scalar is what a query filtering by endpoint actually uses; the three are
+    # carried as properties beside it.
+    ("endpoint_key_unique", endpoints.ENDPOINT_LABEL, endpoints.ENDPOINT_KEY),
 )
 
 _KEY_PROPERTY = {
@@ -54,6 +59,7 @@ _KEY_PROPERTY = {
     "Constant": "smiles",
     "Property": "name",
     provenance.DOCUMENT_LABEL: provenance.DOCUMENT_KEY_PROPERTY,
+    endpoints.ENDPOINT_LABEL: endpoints.ENDPOINT_KEY,
 }
 
 #: Relationship properties that form a relationship's identity, in the order

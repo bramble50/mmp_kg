@@ -5,6 +5,84 @@ Changelog
 Unreleased
 ==========
 
+What each property column measures, and the evidence for pooling two of them
+----------------------------------------------------------------------------
+
+- **Every** ``Property`` **node now carries** ``assay_id``, ``assay_type``,
+  ``standard_type``, ``standard_units``, ``assay_organism`` **and**
+  ``endpoint_key``, and there is an ``Endpoint`` node per distinct
+  ``(standard_type, standard_units, assay_organism)`` with a ``MEASURES``
+  relationship from each column to it. ``endpoint_key`` also rides beside
+  ``property_name`` on ``HAS_PROPERTY``, ``PROPERTY_DELTA`` and
+  ``MMP_RULE_ENVIRONMENT``. A property column's name is built from the assay id
+  and those three fields together, and an assay belongs to exactly one
+  document, so the endpoint used to be a substring of a name and nothing else --
+  which is why the graph could not be asked for "every human liver microsome
+  clearance delta".
+- **Nothing is pooled.** Nothing is merged, averaged or renamed.
+  ``endpoint_key`` is **never part of a merge key**: the per-assay column stays
+  the identity of every measurement, delta and statistic, two assays measuring
+  one endpoint remain two columns with two sets of statistics, and a graph
+  loaded before this gains the fields without a single value changing. A test
+  asserts it of the spec itself
+  (:func:`~mmp_kg.utils.endpoints.merge_keys_unchanged`), because merging two
+  assays' statistics is something ``MERGE`` would do silently.
+- That is deliberate rather than cautious. A model can treat each column as its
+  own task and ignore the endpoint, or treat the endpoint as the task and the
+  column as a calibration covariate, and **the same graph supports both**, which
+  is what lets the two be compared on one dataset. Merging the columns would
+  settle that question by discarding the losing option, and would take the
+  per-assay calibration with it.
+- **The evidence for pooling any two columns is recorded rather than acted on.**
+  ``COMPARABLE_WITH`` carries, for every unordered pair of columns measuring one
+  endpoint, ``n_shared``, ``pearson_r``, ``spearman_rho``,
+  ``mean_difference``, ``sd_difference``, ``median_abs_difference`` and a
+  ``verdict`` of ``no_overlap``, ``too_few_shared`` or ``measured``. **Pairs
+  with no compounds in common are written too**: across ChEMBL they are the
+  usual case, and a record of only the comparable pairs would read as though
+  pooling were generally supported. The same figures go to
+  ``endpoint_pooling.json`` beside the scaling and censoring reports, whatever
+  they are -- a build whose assays share no endpoint is itself the answer to
+  "may these be pooled?", and an absent report cannot be told from a question
+  never asked.
+- Correlations are over the compounds two assays share, on **exact measurements
+  only** -- a bounded value is not a number -- with replicates averaged as the
+  properties file averages them, and are omitted below five shared compounds,
+  where a perfect correlation is as likely to be chance as agreement. Where a
+  figure cannot be computed it is written as ``(unknown)`` rather than left
+  null, because a null cell removes a stored property rather than leaving it.
+- Measured on the ``CHEMBL3301361`` build: **15 columns, 15 endpoints, no two
+  of them sharing one**, so within that document there is nothing to pool and
+  grouping on the endpoint alone would change nothing. On a five-document build
+  of assay types ``A``, ``P``, ``B`` and ``F``: 51 columns, 36 endpoints, **9
+  measured by more than one assay, giving 27 candidate pairs -- 19 with no
+  compounds in common, 2 with too few to compare, 6 measured**.
+- **The key does not separate potency assays by target**, and the evidence shows
+  it. An ``IC50`` in nM against human is one endpoint whatever protein it was
+  measured against. Every one of those 6 measurable pairs was a potency pair and
+  five of them disagreed, Pearson *r* from -0.49 to 0.28 -- the expected result
+  for assays against different targets, not a finding about pooling. The target
+  is not in the key and is not claimed to be; the ChEMBL query does not fetch
+  it. ``assay_type`` on each ``Property`` is what lets a query leave ``B`` and
+  ``F`` out of an endpoint grouping without parsing names.
+- ``standard_units`` **is free text**, so the key normalises whitespace and case
+  and nothing else. ``Papp`` is in ChEMBL 37 as ``10^-6 cm/s``, ``10'-6 cm/s``,
+  ``10-6 cm/s`` and ``nm/s`` -- four keys for one endpoint, one of them a
+  different unit. Deciding two spellings mean the same unit is a chemistry
+  judgement, and guessing it would pool assays on a typo.
+- **The supervision table is unchanged**, which is the check that nothing was
+  pooled. Every one of the 15 columns the ``CHEMBL3301361`` build holds keeps
+  exactly the usable-delta count it had -- LogD7.4 13,421, Solubility 4,221,
+  PPB human 2,433, human liver microsome clearance 693, down to pKa_B3 at
+  nought, 22,495 in all -- and the five-document build adds 36 entirely new
+  columns beside them for 57,316, **without changing a single one of the 15**.
+  More documents still add no supervision to a property already loaded.
+- The decomposition is derived from the run's own assay data, as the document
+  provenance and the censoring record are, and is gated the same way: a
+  ``--force-reuse`` export of a database that could not be verified as this
+  request's carries no endpoint fields, because the evidence would then describe
+  a dataset the graph does not hold.
+
 Censored pairs reach the graph
 ------------------------------
 

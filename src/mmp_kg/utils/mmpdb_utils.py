@@ -29,6 +29,7 @@ from mmp_kg.settings import Settings, get_settings
 from mmp_kg.utils import (
     censored_edges,
     censoring,
+    endpoints,
     property_scaling,
     provenance,
 )
@@ -46,6 +47,9 @@ SCALING_FILENAME = "property_scaling.json"
 #: beside the scaling report, which is the established place for a report about
 #: the properties this build indexed. See :mod:`mmp_kg.utils.censoring`.
 CENSORING_FILENAME = "property_censoring.json"
+#: Where :func:`write_endpoint_report` records what each property column
+#: measures and what evidence there is for pooling any two of them.
+ENDPOINT_FILENAME = "endpoint_pooling.json"
 FRAGDB_FILENAME = "fragments.fragdb"
 MMPDB_FILENAME = "mmp.mmpdb"
 
@@ -171,9 +175,36 @@ DOCUMENT_SPEC: tuple[dict, ...] = (
      "start": "Environment", "end": provenance.DOCUMENT_LABEL},
 )
 
+# What each property column measures, and the evidence for pooling any two of
+# them. Like the document provenance above, none of this is exported from
+# mmpdb -- mmpdb knows nothing about ChEMBL assays -- but derived from the
+# run's own assay data by mmp_kg.utils.endpoints.
+#
+# Nothing here declares a ``merge_keys``, and that is the point: the per-assay
+# property name stays the identity of every measurement, delta and statistic,
+# and the endpoint rides beside it. Adding ``endpoint_key`` to a merge key
+# would fold two assays' statistics into one relationship, which is the
+# decision this is deliberately not making. See
+# :func:`mmp_kg.utils.endpoints.merge_keys_unchanged`, which a test asserts.
+ENDPOINT_SPEC: tuple[dict, ...] = (
+    {"kind": "nodes", "label": endpoints.ENDPOINT_LABEL,
+     "query": "get_endpoint_nodes", "key": endpoints.ENDPOINT_KEY},
+    {"kind": "edges", "type": "MEASURES", "query": "get_property_endpoint_edges",
+     "start": "Property", "end": endpoints.ENDPOINT_LABEL},
+    # One per unordered pair of property columns measuring one endpoint,
+    # including the pairs that share no compounds at all. Directed in the graph
+    # because a relationship has to point somewhere; read it undirected --
+    # "these two were compared" is symmetric, and one row is written per pair.
+    {"kind": "edges", "type": "COMPARABLE_WITH",
+     "query": "get_property_comparability_edges",
+     "start": "Property", "end": "Property"},
+)
+
 #: Every element the loader writes, being what mmpdb exports followed by the
-#: document provenance attached to it.
-GRAPH_SPEC: tuple[dict, ...] = NODE_EDGE_SPEC + CENSORED_SPEC + DOCUMENT_SPEC
+#: document provenance and the endpoint decomposition attached to it.
+GRAPH_SPEC: tuple[dict, ...] = (
+    NODE_EDGE_SPEC + CENSORED_SPEC + DOCUMENT_SPEC + ENDPOINT_SPEC
+)
 
 
 def _require_mmpdb() -> list[str]:
@@ -598,6 +629,96 @@ def discard_censoring_report(
         "report means nothing was counted; a stale one would be read as this "
         "export's figures.", out,
     )
+    return out
+
+
+def write_endpoint_report(
+    build_endpoints: endpoints.BuildEndpoints,
+    evidence: pd.DataFrame | None,
+    settings: Settings | None = None,
+    protected: tuple[Path, ...] = (),
+) -> Path:
+    """Record what each property column measures, beside the other reports.
+
+    Written whatever the figures are, an empty evidence table included. A
+    single-document build normally has no two assays measuring one endpoint at
+    all, and that *is* the answer to "may these be pooled?" -- stating it is
+    not the same as leaving the question unasked.
+
+    ``protected`` is passed through for the reason
+    :func:`write_censoring_report` passes it.
+    """
+    settings = settings or get_settings()
+    out = guard_output_path(
+        settings.ensure_temp_dir() / ENDPOINT_FILENAME, settings, extra=protected
+    )
+    payload = endpoints.report_payload(build_endpoints, evidence)
+    atomic_write(
+        out,
+        lambda target: Path(target).write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        ),
+    )
+    return out
+
+
+def discard_endpoint_report(
+    settings: Settings | None = None, protected: tuple[Path, ...] = ()
+) -> Path | None:
+    """Remove a pooling report this export is not in a position to replace.
+
+    The same contract as :func:`discard_censoring_report`, for the same reason:
+    an absent report means this export decomposed nothing, and a report left by
+    an earlier one would be read as this export's evidence about this export's
+    columns.
+    """
+    settings = settings or get_settings()
+    out = guard_output_path(
+        settings.ensure_temp_dir() / ENDPOINT_FILENAME, settings, extra=protected
+    )
+    if not out.exists():
+        return None
+    out.unlink()
+    _logger.warning(
+        "Removed the endpoint pooling report at %s: this export decomposed no "
+        "property columns, and the report it found describes an earlier "
+        "export's.", out,
+    )
+    return out
+
+
+def report_endpoints(
+    build_endpoints: endpoints.BuildEndpoints,
+    evidence: pd.DataFrame | None,
+    settings: Settings | None = None,
+    protected: tuple[Path, ...] = (),
+) -> Path:
+    """Log what the pooling evidence says and write the report."""
+    shared = build_endpoints.shared_endpoints()
+    if not shared:
+        _logger.info(
+            "Endpoint pooling: no two of this build's %d property column(s) "
+            "measure the same (standard_type, standard_units, assay_organism), "
+            "so there is nothing to pool.",
+            len(build_endpoints.columns),
+        )
+    else:
+        counts: dict[str, int] = {}
+        if evidence is not None and not evidence.empty:
+            counts = evidence["verdict"].value_counts().to_dict()
+        _logger.warning(
+            "Endpoint pooling: %d endpoint(s) are measured by more than one "
+            "assay, giving %d candidate pair(s) -- %d with no compounds in "
+            "common, %d with too few to compare, %d measured. Nothing is "
+            "pooled; the per-assay columns are unchanged and the evidence is "
+            "recorded for the decision.",
+            len(shared), 0 if evidence is None else len(evidence),
+            int(counts.get("no_overlap", 0)),
+            int(counts.get("too_few_shared", 0)),
+            int(counts.get("measured", 0)),
+        )
+    out = write_endpoint_report(build_endpoints, evidence, settings, protected)
+    _logger.info("  wrote %s", out)
     return out
 
 
@@ -1380,6 +1501,8 @@ def export_graph_elements(
     write_csv: bool = False,
     documents: provenance.BuildDocuments | None = None,
     censored: censoring.CensoredMeasurements | None = None,
+    build_endpoints: endpoints.BuildEndpoints | None = None,
+    endpoint_evidence: pd.DataFrame | None = None,
 ) -> dict[str, pd.DataFrame]:
     """Run every export query against the mmpdb database.
 
@@ -1398,6 +1521,13 @@ def export_graph_elements(
     report of no censoring and a report made without the record are not the
     same statement, and an earlier export's figures must not pass for this
     one's. See :mod:`mmp_kg.utils.censoring`.
+
+    ``build_endpoints`` carries what each property column measures, and
+    ``endpoint_evidence`` what the comparison of any two columns sharing an
+    endpoint found. Given, the endpoint fields are attached and the pooling
+    report is written beside the other two; left out, the export carries no
+    endpoint fields and any earlier report is removed, on the same terms as the
+    censoring report. See :mod:`mmp_kg.utils.endpoints`.
     """
     settings = settings or get_settings()
     mmpdb = get_dbase("mmpdb", db_path=mmpdb_file)
@@ -1455,6 +1585,23 @@ def export_graph_elements(
     if documents is not None:
         provenance.attach(frames, documents)
 
+    # After the provenance, because the Property frame has to carry
+    # ``base_property`` before the endpoint fields can be matched to it, and
+    # the two annotations are independent. Before the CSVs, so the CSVs and the
+    # Neo4j load hold the same elements.
+    if build_endpoints is not None:
+        endpoints.attach(frames, build_endpoints, endpoint_evidence)
+        report_endpoints(
+            build_endpoints, endpoint_evidence, settings, protected=(mmpdb_file,)
+        )
+    else:
+        # The frames themselves are not written empty into the export, as the
+        # censored ones are: an export without endpoints is exactly what mmpdb
+        # holds, which is the contract the provenance frames keep too. The
+        # empty CSVs are written below, where a stale file on disk is the
+        # hazard.
+        discard_endpoint_report(settings, protected=(mmpdb_file,))
+
     if write_csv:
         # Any provenance frame this export did not produce is written empty
         # rather than skipped. Skipping it would leave an earlier attributed
@@ -1462,7 +1609,11 @@ def export_graph_elements(
         # of the directory would associate this graph with documents it was
         # never attributed to. Covers both an export without ``documents``
         # and one whose documents turned out to be empty.
-        outputs = {**provenance.empty_document_frames(), **frames}
+        outputs = {
+            **provenance.empty_document_frames(),
+            **endpoints.empty_endpoint_frames(),
+            **frames,
+        }
         for query, df in outputs.items():
             # The database being read is passed as a protected input: by now
             # it exists, so filesystem identity catches a CSV path that names
