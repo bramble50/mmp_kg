@@ -83,7 +83,14 @@ What each property column measures, and the evidence for pooling two of them
   it and leaves the graph as it was. Consuming the removals up front, in their
   own auto-commit transactions, lost the previous comparisons for every pair in
   the frame including the batches that were never attempted; a graph could be
-  left holding neither the old comparison nor the new one.
+  left holding neither the old comparison nor the new one. ``RowsNotWritten``
+  says which of the two happened, because what an operator retries differs: an
+  ordinary batch keeps whatever landed, a comparison batch leaves no trace and
+  the retry starts from it.
+- ``endpoint_pooling.json`` **is in the preflight path check**, beside the
+  scaling and censoring reports. ``--mmpdb-file`` pointed at it was accepted by
+  ``validate_paths`` and refused only later by the report's own guard, after
+  fragmenting and indexing had already run.
 - **Nothing counts the assays reaching an endpoint.** An ``Endpoint`` is shared
   by key across every build and ``node_query`` assigns each incoming node
   property unconditionally, so a stored count would be overwritten by whichever

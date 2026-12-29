@@ -857,6 +857,7 @@ def planned_output_paths(
         "the properties file": temp_dir / PROPERTIES_FILENAME,
         "the property scaling report": temp_dir / SCALING_FILENAME,
         "the censoring report": temp_dir / CENSORING_FILENAME,
+        "the endpoint pooling report": temp_dir / ENDPOINT_FILENAME,
         "the fragment database": temp_dir / FRAGDB_FILENAME,
         "the mmpdb database": Path(mmpdb_file) if mmpdb_file else temp_dir / MMPDB_FILENAME,
     }

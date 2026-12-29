@@ -480,6 +480,13 @@ class RowsNotWritten(RuntimeError):
     edge frame but not in the node frame it refers to, or the two frames
     disagreeing on the key's *type*, which a CSV round trip does when one is
     read with a default ``pd.read_csv``.
+
+    ``rolled_back`` says which of the two write paths raised it, because the
+    answer to "what do I retry?" differs. An ordinary batch is written in its
+    own auto-commit transaction and whatever landed stays. A comparison batch is
+    written with the removal of what it replaces in one transaction, raised from
+    inside it, so that batch leaves no trace at all -- see
+    :func:`fold_comparison_scales`.
     """
 
     def __init__(
@@ -489,11 +496,13 @@ class RowsNotWritten(RuntimeError):
         expected: int,
         written: int,
         batch: list[dict],
+        rolled_back: bool = False,
     ) -> None:
         self.name = name
         self.query = query
         self.expected = expected
         self.written = written
+        self.rolled_back = rolled_back
         missing = expected - written
         example = ""
         if batch:
@@ -501,12 +510,22 @@ class RowsNotWritten(RuntimeError):
             keys = [k for k in ("start_id", "end_id") if k in row] or list(row)[:1]
             shown = ", ".join(f"{k}={row[k]!r} ({type(row[k]).__name__})" for k in keys)
             example = f" The batch's first row is {shown}."
+        # What an operator has to know is what to retry, and that differs
+        # between the two write paths. Saying "nothing is rolled back" of a
+        # batch that *was* rolled back would send them looking for rows the
+        # graph never took.
+        outcome = (
+            "This batch was rolled back, so neither its rows nor the removal of "
+            "what they replace is in the graph; batches before it are "
+            "committed, so retry from this one."
+            if rolled_back else
+            "Nothing is rolled back: the rows that did land are written."
+        )
         super().__init__(
             f"{name}: {written} of {expected} rows reached the graph from "
             f"{query}, so {missing} did not. An endpoint is missing from the "
             f"graph, or the node frame and this frame disagree on the key's "
-            f"type.{example} Nothing is rolled back: the rows that did land are "
-            f"written."
+            f"type.{example} {outcome}"
         )
 
 
@@ -1327,7 +1346,9 @@ def _write_then_fold(
     record = tx.run(counting, rows=batch).single()
     landed = 0 if record is None else record["written"]
     if landed != len(batch):
-        raise RowsNotWritten(name, query, len(batch), landed, batch)
+        raise RowsNotWritten(
+            name, query, len(batch), landed, batch, rolled_back=True
+        )
     fold_comparison_scales(tx, batch)
     return landed
 

@@ -8,6 +8,7 @@ what anything is keyed on.
 from __future__ import annotations
 
 import os
+import pathlib
 
 import pandas as pd
 import pytest
@@ -754,6 +755,42 @@ def test_the_fold_is_issued_on_the_transaction_that_wrote_the_rows():
     ]
 
 
+def test_the_pooling_report_is_in_the_preflight_with_the_other_reports():
+    """A path collision has to be refused before the expensive build.
+
+    ``--mmpdb-file <temp_dir>/endpoint_pooling.json`` was accepted by
+    ``validate_paths`` and only refused later, by the report's own guard --
+    after fragmenting and indexing. The scaling and censoring reports were
+    already in the planned outputs; this one was not.
+    """
+    settings = Settings(temp_dir=pathlib.Path("/nonexistent-for-this-test"))
+    planned = mmpdb_utils.planned_output_paths(settings)
+    assert planned["the endpoint pooling report"].name == \
+        mmpdb_utils.ENDPOINT_FILENAME
+    for name in (mmpdb_utils.ENDPOINT_FILENAME, mmpdb_utils.CENSORING_FILENAME,
+                 mmpdb_utils.SCALING_FILENAME):
+        with pytest.raises(ValueError, match="overwrite each other"):
+            mmpdb_utils.validate_paths(
+                settings, mmpdb_file=settings.temp_dir / name
+            )
+
+
+def test_a_rolled_back_batch_says_so_rather_than_the_opposite():
+    """What an operator retries differs between the two write paths."""
+    from mmp_kg.utils import neo4j_loader
+
+    batch = [{"start_id": "a", "end_id": "b"}]
+    ordinary = neo4j_loader.RowsNotWritten("X", "q", 1, 0, batch)
+    assert "Nothing is rolled back" in str(ordinary)
+    assert not ordinary.rolled_back
+
+    folded = neo4j_loader.RowsNotWritten("X", "q", 1, 0, batch, rolled_back=True)
+    assert "Nothing is rolled back" not in str(folded)
+    assert "rolled back" in str(folded)
+    assert "retry from this one" in str(folded)
+    assert folded.rolled_back
+
+
 def test_a_short_write_raises_before_anything_is_removed():
     """The shortfall is raised inside the transaction, before the fold runs."""
     from mmp_kg.utils import neo4j_loader
@@ -763,10 +800,14 @@ def test_a_short_write_raises_before_anything_is_removed():
         {"start_id": "a__z", "end_id": "b__z", "base_start": "a", "base_end": "b"},
         {"start_id": "a__z", "end_id": "c__z", "base_start": "a", "base_end": "c"},
     ]
-    with pytest.raises(neo4j_loader.RowsNotWritten):
+    with pytest.raises(neo4j_loader.RowsNotWritten) as raised:
         neo4j_loader._write_then_fold(tx, "WRITE", batch, "COMPARABLE_WITH",
                                       "get_property_comparability_edges")
     assert [query for query, _ in tx.queries] == ["WRITE"]
+    # And it says so, because this batch really is rolled back: the message an
+    # operator reads decides what they retry.
+    assert raised.value.rolled_back
+    assert "retry from this one" in str(raised.value)
 
 
 # --------------------------------------------------------- against a server
