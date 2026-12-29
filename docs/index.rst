@@ -722,6 +722,157 @@ The unit of comparison is the column the build would make, keyed on the assay
 two columns, and comparing it as one assay would average two different
 quantities under whichever label came first.
 
+What a build costs
+==================
+
+Loading more than one document needs **no new command line**. ``--doc-id`` is
+already repeatable and :func:`~mmp_kg.create_graph.fetch_assay_data` already
+takes a list of document ids, so five documents are five ``--doc-id`` flags:
+
+.. code-block:: console
+
+    $ create_graph --doc-id CHEMBL3301361 --doc-id CHEMBL3431459 \
+        --doc-id CHEMBL5050861 --doc-id CHEMBL1151935 --doc-id CHEMBL4364343 \
+        --assay-type A --assay-type P --assay-type B --assay-type F
+
+What a larger build costs is not in the loader's report, and two of the figures
+that decide whether it is possible at all are not reported anywhere: the store's
+size on disk, and whether a GDS projection still fits in the configured heap.
+``tools/measure_build_scale.py`` reads them from the server.
+
+.. code-block:: console
+
+    $ python tools/measure_build_scale.py graph --label five-documents -o graph.json
+    $ python tools/measure_build_scale.py watch --seconds 1800 -o heap.json &
+    $ python tools/measure_build_scale.py projection -o projection.json
+
+Every count it reports is read **from Neo4j by Cypher**, never from the loader.
+That is no longer because the loader cannot be trusted -- it counts the input
+rows its query matched and raises
+:class:`~mmp_kg.utils.neo4j_loader.RowsNotWritten` on a shortfall, so a missing
+endpoint stops the load rather than passing unnoticed. The reason is that the
+two count different things: several input rows can merge into one relationship,
+so the rows written and the relationships standing in the graph differ
+legitimately, and sizing a build needs the second.
+
+Measured growth
+---------------
+
+Three builds on one machine -- Neo4j 5.26.0 Community with GDS 2.13.2, a 2.00
+GiB heap and a 1.00 GiB page cache, each from a store recreated from scratch
+rather than a graph emptied, because Neo4j does not return store space on
+delete.
+
+=================================== ========== =========== ============
+Measurement                         1 doc, A+P 5 docs, A+P 5 docs, +B+F
+=================================== ========== =========== ============
+Documents                           1          5           5
+Assays                              15         30          51
+Activities offered                  11,649     14,401      18,510
+Compounds offered                   5,794      6,808       7,060
+Property columns                    39         80          142
+Compound nodes                      4,190      5,001       5,294
+Fragment nodes                      8,696      9,506       9,638
+Nodes in all                        35,145     40,465      41,795
+MMP_RULE_ENVIRONMENT, measured      674,873    992,470     1,576,011
+MMP_RULE_ENVIRONMENT, ``count = 0`` 45,792     211,838     474,886
+PROPERTY_DELTA                      53,599     87,945      156,014
+MEASURED_PAIR                       264,432    343,170     392,448
+Relationships in all                1,251,229  1,920,545   2,911,262
+Highest ``Document`` degree         28,084     29,916      30,347
+``mmpdb fragment``                  72 s       80 s        83 s
+``mmpdb index``                     37 s       63 s        99 s
+Export, deltas and censoring        32 s       49 s        69 s
+Neo4j load                          257 s      531 s       1,370 s
+Wall clock in all                   399 s      725 s       1,624 s
+Peak RSS, the build process         2,123 MiB  3,063 MiB   4,620 MiB
+Peak Neo4j heap, of 2.00 GiB        1,493 MiB  1,637 MiB   1,631 MiB
+``.mmpdb`` on disk                  103 MiB    141 MiB     198 MiB
+Neo4j store on disk                 1.83 GiB   3.08 GiB    5.62 GiB
+GDS projection, memory              20 MiB     22 MiB      25 MiB
+GDS projection, wall clock          2.6 s      3.2 s       6.0 s
+=================================== ========== =========== ============
+
+The store figure is the ``neo4j`` database alone. The ``system`` database's own
+store is 1.2 MiB, but its **transaction logs are not small** and live under the
+same directory, which is why ``store_size`` breaks both down per database. The
+graph's own logs reached 3.32 GiB on the third build -- the same order as the
+store, and not pruned while a load is running. **Budget for roughly twice the
+store size.**
+
+What grows, and what does not
+-----------------------------
+
+**The relationship count follows the property columns, not the compounds.**
+Across these three builds the compound nodes grew 1.26 times while
+``MMP_RULE_ENVIRONMENT`` grew 2.85 times, tracking the property columns, which
+grew 3.64 times. A rule-environment statistic is one row per (rule environment,
+property), so every column multiplies the whole transformation set again. This
+is the term that decides how large a build can be, and it grows with the number
+of *assays* loaded, not with the number of compounds.
+
+**The censored relationships grow faster still** -- 45,792 to 474,886, 10.4
+times. They too are per (rule environment, property), but what drives the extra
+growth is which compounds a column *censored*, not which it never measured: a
+compound the column never tested is in neither ``measured`` nor
+``censored_only``, so :func:`~mmp_kg.utils.censored_edges.blocked_pairs`
+excludes its pairs entirely. What that function counts is matched pairs in which
+neither member is untested and at least one was bounded, the case of *both*
+members bounded included.
+
+The build's own censoring report gives the measured figures. Columns holding at
+least one censored-only compound went 15, 41, 80 across the three builds; the
+censored-only compounds in them 2,183, 4,167, 7,188; and the pair rows blocked
+by censoring 52,356, 234,330, 552,564 -- a 10.6-fold rise that tracks the
+10.4-fold rise in the relationships. The largest single contributors are columns
+where the censored-only compounds *outnumber* the measured ones: a solubility
+assay with 169 against 92 blocked 31,218 pair rows, and a rat half-life assay
+with 178 against 90 blocked 28,206. Those are the observed counts, not a
+formula: what a column costs depends on which of its compounds form matched
+pairs at all, so it cannot be predicted from the two totals.
+
+**The Neo4j load is the cost**, 84% of the third build's wall clock, and its
+cost per relationship worsens as the store grows: 205 microseconds per
+relationship on the first build, 276 on the second, 471 on the third.
+``mmpdb fragment`` barely moves (72 to 83 seconds) because the compound count
+barely moves; ``mmpdb index`` grows with the properties it indexes.
+
+**Heap and the GDS projection are not the constraint.** Peak heap plateaued at
+about 1.6 GiB of the 2.00 GiB configured, the load being batched, and the
+projection of 1,576,011 relationships took 25 MiB and six seconds.
+
+.. warning::
+
+   ``gds.graph.project.cypher.estimate`` is not a usable feasibility check here.
+   It does not run the queries: on the third build it predicted 307,634
+   relationships where the projection built 1,576,011, a 5.1-fold undercount,
+   and its memory estimate was 4,684 KiB against the 25 MiB the projection took.
+   Project it and measure it.
+
+**``Document`` degree is not a problem.** The highest went from 28,084 to 30,347
+across the three builds. A document is attached to the compounds and fragments
+it yielded, not to pairs or statistics, so its degree follows the compound
+count; and spreading a build over more documents spreads the degree, the four
+added documents sitting at 6,959 to 10,241.
+
+Is ten documents feasible?
+--------------------------
+
+Yes on this machine, and the next doubling is not. Extrapolating the measured
+near-linearity in property columns, ten documents of this kind at ``A``, ``P``,
+``B`` and ``F`` come to roughly 280 columns, about four million
+``MMP_RULE_ENVIRONMENT`` relationships, an hour or more of load, and some 12 GiB
+of store with as much again in transaction logs. *That is an estimate from three
+points, not a measurement.*
+
+What would have to change beyond that is the **per-assay property key** itself.
+Pooling measurements onto an endpoint key *alongside* the per-assay key, which
+is what the graph needs for modelling, does not reduce the relationship count:
+it adds a field, not a column. Cutting the count means computing the statistics
+per endpoint **instead of** per assay, which is a different change and loses the
+per-assay calibration that document provenance exists to preserve. Whole-ChEMBL
+is a statement about property columns, not about compounds.
+
 Configuration
 =============
 

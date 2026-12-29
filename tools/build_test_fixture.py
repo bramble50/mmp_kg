@@ -9,8 +9,16 @@ document, so the SQL in ``mmp_kg.connectors.chembl_sql`` is exercised for real.
 Column names and types follow the ChEMBL 37 schema documentation:
 https://ftp.ebi.ac.uk/pub/databases/chembl/ChEMBLdb/latest/schema_documentation.txt
 
+``--document`` is repeatable, so one fixture can hold several documents. That
+is what makes a multi-document load measurable without the dump: a compound
+measured in two of them is one ``compound_structures`` row under one molregno,
+as it is in real ChEMBL, so the overlap the graph has to merge on is real
+rather than manufactured.
+
 Usage:
     python tools/build_test_fixture.py --document CHEMBL3301361 -o tests/data/chembl_fixture.db
+    python tools/build_test_fixture.py --document CHEMBL3301361 \\
+        --document CHEMBL3431459 -o tests/data/two_documents.db
 """
 
 from __future__ import annotations
@@ -27,6 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from typing import NamedTuple
 
 API = "https://www.ebi.ac.uk/chembl/api/data"
 
@@ -110,6 +119,29 @@ CREATE INDEX idx_act_assay ON activities(assay_id);
 CREATE INDEX idx_act_molregno ON activities(molregno);
 CREATE INDEX idx_assays_doc ON assays(doc_id);
 """
+
+
+class DocumentRecord(NamedTuple):
+    """One document's payload, with the integer key it takes in the fixture.
+
+    The dump's ``doc_id`` is local to that dump, so the fixture assigns its
+    own. Numbering them from ``--doc-id`` keeps a single-document build what it
+    was before this took more than one.
+
+    A ``NamedTuple`` rather than a dataclass because the tests load this file
+    by path without registering it in ``sys.modules``, and ``dataclasses``
+    cannot resolve a field's annotation under ``from __future__ import
+    annotations`` when the defining module is not there to look it up in.
+    """
+
+    doc_id: int
+    document: dict
+    assays: list
+    activities: list
+
+    @property
+    def chembl_id(self) -> str:
+        return self.document["document_chembl_id"]
 
 
 def fetch(path: str, retries: int = DEFAULT_RETRIES, **params) -> dict:
@@ -236,11 +268,13 @@ def chembl_pk(chembl_id: str) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--document", default="CHEMBL3301361",
-                    help="ChEMBL document id to materialise (default: the AstraZeneca DMPK set)")
+    ap.add_argument("--document", dest="documents", action="append", default=None,
+                    help="ChEMBL document id to materialise; repeatable "
+                         "(default: the AstraZeneca DMPK set)")
     ap.add_argument("-o", "--output", type=Path, required=True)
     ap.add_argument("--doc-id", type=int, default=1,
-                    help="Synthetic numeric doc_id to assign in the fixture")
+                    help="Synthetic numeric doc_id for the first document; "
+                         "later ones count up from it")
     ap.add_argument("--page-size", type=int, default=DEFAULT_PAGE_SIZE,
                     help=f"Rows per request (default: {DEFAULT_PAGE_SIZE}). The API allows "
                          f"up to 1000, but large pages are routinely truncated in transit.")
@@ -252,19 +286,29 @@ def main() -> int:
         ap.error("--page-size must be between 1 and 1000")
     if args.retries < 1:
         ap.error("--retries must be at least 1")
+    documents = args.documents or ["CHEMBL3301361"]
+    if len(set(documents)) != len(documents):
+        ap.error("--document was given the same id twice")
 
     paging = {"page_size": args.page_size, "retries": args.retries}
-    print(f"Fetching document {args.document} ...", file=sys.stderr)
-    doc = fetch(f"document/{args.document}.json", retries=args.retries)
-    assays = fetch_all("assay.json", "assays", id_field="assay_chembl_id",
-                       document_chembl_id=args.document, **paging)
-    acts = fetch_all("activity.json", "activities", id_field="activity_id",
-                     document_chembl_id=args.document, **paging)
+    records = []
+    for offset, chembl_id in enumerate(documents):
+        print(f"Fetching document {chembl_id} ...", file=sys.stderr)
+        doc = fetch(f"document/{chembl_id}.json", retries=args.retries)
+        assays = fetch_all("assay.json", "assays", id_field="assay_chembl_id",
+                           document_chembl_id=chembl_id, **paging)
+        acts = fetch_all("activity.json", "activities", id_field="activity_id",
+                         document_chembl_id=chembl_id, **paging)
+        records.append(DocumentRecord(args.doc_id + offset, doc, assays, acts))
 
     # ChEMBL's REST API exposes CHEMBL ids, not the dump's internal integer keys.
     # Assign stable synthetic integers so the fixture mirrors the dump's shape.
-    assay_pk = {cid: chembl_pk(cid) for cid in sorted(a["assay_chembl_id"] for a in assays)}
-    mols = sorted({a["molecule_chembl_id"] for a in acts if a.get("molecule_chembl_id")})
+    # Derived from the CHEMBL id, so a compound measured in two of the requested
+    # documents takes one key in both, as it does in the dump.
+    assay_pk = {cid: chembl_pk(cid) for cid in sorted(
+        a["assay_chembl_id"] for r in records for a in r.assays)}
+    mols = sorted({a["molecule_chembl_id"] for r in records for a in r.activities
+                   if a.get("molecule_chembl_id")})
     mol_pk = {m: chembl_pk(m) for m in mols}
 
     # Build into a temporary file beside the destination and move it into place
@@ -277,7 +321,7 @@ def main() -> int:
     os.close(handle)
     temp_path = Path(temp_name)
     try:
-        return _write_fixture(temp_path, args, doc, assays, acts, assay_pk, mol_pk)
+        return _write_fixture(temp_path, args, records, assay_pk, mol_pk)
     finally:
         for leftover in args.output.parent.glob(f"{temp_path.name}*"):
             leftover.unlink(missing_ok=True)
@@ -286,9 +330,7 @@ def main() -> int:
 def _write_fixture(
     temp_path: Path,
     args: argparse.Namespace,
-    doc: dict,
-    assays: list[dict],
-    acts: list[dict],
+    records: list[DocumentRecord],
     assay_pk: dict[str, int],
     mol_pk: dict[str, int],
 ) -> int:
@@ -296,7 +338,7 @@ def _write_fixture(
     con = sqlite3.connect(temp_path)
     try:
         assays_a, compounds, measurements = _populate(
-            con, args, doc, assays, acts, assay_pk, mol_pk
+            con, records, assay_pk, mol_pk
         )
     finally:
         # Closing discards the rollback journal, which would otherwise be left
@@ -304,47 +346,32 @@ def _write_fixture(
         con.close()
 
     os.replace(temp_path, args.output)
+    total_assays = sum(len(r.assays) for r in records)
     print(f"\nWrote {args.output}", file=sys.stderr)
-    print(f"  docs={1} assays={len(assays)} (assay_type='A': {assays_a})"
+    print(f"  docs={len(records)} assays={total_assays} (assay_type='A': {assays_a})"
           f" compounds={compounds} activities={measurements}", file=sys.stderr)
+    if len(records) > 1:
+        for record in records:
+            print(f"    {record.chembl_id}: doc_id={record.doc_id} "
+                  f"assays={len(record.assays)} "
+                  f"activities={len(record.activities)}", file=sys.stderr)
     return 0
 
 
 def _populate(
     con: sqlite3.Connection,
-    args: argparse.Namespace,
-    doc: dict,
-    assays: list[dict],
-    acts: list[dict],
+    records: list[DocumentRecord],
     assay_pk: dict[str, int],
     mol_pk: dict[str, int],
 ) -> tuple[int, int, int]:
     """Fill an open connection, and report what went in."""
     con.executescript(DDL)
 
-    con.execute(
-        "INSERT INTO docs (doc_id, document_chembl_id, journal, year, title, doc_type) VALUES (?,?,?,?,?,?)",
-        (args.doc_id, doc["document_chembl_id"], doc.get("journal"), doc.get("year"),
-         doc.get("title"), doc.get("doc_type")),
-    )
-
-    con.executemany(
-        "INSERT INTO assays (assay_id, assay_chembl_id, doc_id, description, assay_type,"
-        " assay_organism, assay_strain, assay_cell_type, tid, tissue_id, variant_id)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        [(assay_pk[a["assay_chembl_id"]], a["assay_chembl_id"], args.doc_id,
-          a.get("description"), a.get("assay_type"), a.get("assay_organism"),
-          a.get("assay_strain"), a.get("assay_cell_type"), None, None, None)
-         for a in assays],
-    )
-
-    # Structures: the activity payload carries canonical_smiles for each molecule.
-    smiles = {}
-    for a in acts:
-        mid = a.get("molecule_chembl_id")
-        smi = a.get("canonical_smiles")
-        if mid and smi and mid not in smiles:
-            smiles[mid] = smi
+    # Structures first, and once for the whole build: a compound measured in
+    # two of the requested documents is one row under one molregno, as it is in
+    # the dump. That overlap is the thing a multi-document load has to merge
+    # on, so the fixture must not duplicate it into two compounds.
+    smiles = _structures(records)
     con.executemany(
         "INSERT INTO compound_structures (molregno, canonical_smiles) VALUES (?,?)",
         [(mol_pk[m], s) for m, s in smiles.items()],
@@ -354,45 +381,152 @@ def _populate(
         [(mol_pk[m], m) for m in smiles],
     )
 
-    # Prefer ChEMBL's own activity_id, so that a row carries the same key
-    # whatever order the API paged it in, and two fixtures cannot give the same
-    # key to different measurements. Fall back to numbering only if the payload
-    # has no activity_id at all -- never a mixture, which could collide.
+    # Decided once, for the whole build, because activity_id is one key space.
+    have_ids = _identifiers_available(records)
+
+    measurements = 0
+    for record in records:
+        doc = record.document
+        con.execute(
+            "INSERT INTO docs (doc_id, document_chembl_id, journal, year, title, doc_type) VALUES (?,?,?,?,?,?)",
+            (record.doc_id, doc["document_chembl_id"], doc.get("journal"),
+             doc.get("year"), doc.get("title"), doc.get("doc_type")),
+        )
+        con.executemany(
+            "INSERT INTO assays (assay_id, assay_chembl_id, doc_id, description, assay_type,"
+            " assay_organism, assay_strain, assay_cell_type, tid, tissue_id, variant_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [(assay_pk[a["assay_chembl_id"]], a["assay_chembl_id"], record.doc_id,
+              a.get("description"), a.get("assay_type"), a.get("assay_organism"),
+              a.get("assay_strain"), a.get("assay_cell_type"), None, None, None)
+             for a in record.assays],
+        )
+        rows = _activity_rows(record, smiles, assay_pk, mol_pk, have_ids)
+        con.executemany(
+            "INSERT INTO activities (activity_id, assay_id, doc_id, molregno, standard_relation,"
+            " standard_value, standard_units, standard_type, standard_flag, pchembl_value)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?)", rows,
+        )
+        measurements += len(rows)
+    con.commit()
+
+    n_a = con.execute("SELECT COUNT(*) FROM assays WHERE assay_type='A'").fetchone()[0]
+    return n_a, len(smiles), measurements
+
+
+def _structures(records: list[DocumentRecord]) -> dict[str, str]:
+    """The canonical SMILES of every molecule in the build, keyed by CHEMBL id.
+
+    ChEMBL holds one structure per molregno, so two documents reporting
+    different SMILES for one molecule means the payload is not what it claims.
+    Silently keeping the first would put a structure in the fixture that one of
+    the documents does not agree with, and every matched pair derived from it
+    would inherit that.
+    """
+    smiles: dict[str, str] = {}
+    source: dict[str, str] = {}
+    for record in records:
+        for activity in record.activities:
+            mid = activity.get("molecule_chembl_id")
+            smi = activity.get("canonical_smiles")
+            if not mid or not smi:
+                continue
+            if mid not in smiles:
+                smiles[mid] = smi
+                source[mid] = record.chembl_id
+            elif smiles[mid] != smi:
+                raise RuntimeError(
+                    f"{mid} has one structure in {source[mid]} and another in "
+                    f"{record.chembl_id}: {smiles[mid]!r} against {smi!r}. "
+                    f"ChEMBL holds one structure per molregno, so this payload "
+                    f"is not what this builder expects."
+                )
+    return smiles
+
+
+def _identifiers_available(records: list[DocumentRecord]) -> bool:
+    """Whether every activity in the *build* carries ChEMBL's own activity_id.
+
+    The question has to be asked of the whole build, not of one document at a
+    time. ``activity_id`` is the primary key of a single table, so a build that
+    numbered one document's rows from 1 and took another's real identifiers
+    would collide the moment a real identifier happened to be small: an
+    unnumbered first document generating 1, and a second document carrying the
+    real activity 1, failed the insert with a UNIQUE constraint. Numbering is
+    therefore all or nothing across the build, for the same reason it is all or
+    nothing within a document.
+    """
+    acts = [a for record in records for a in record.activities]
     with_ids = sum(a.get("activity_id") is not None for a in acts)
-    have_ids = with_ids == len(acts)
     if acts and 0 < with_ids < len(acts):
         raise RuntimeError(
-            f"{with_ids} of {len(acts)} activities carry an activity_id. "
-            f"Numbering the rows would replace the real identifiers on the "
-            f"rest, and keeping both would risk a collision, so neither is "
-            f"safe; the payload is not what this builder expects."
+            f"{with_ids} of {len(acts)} activities across this build carry an "
+            f"activity_id. Numbering the rows would replace the real "
+            f"identifiers on the rest, and keeping both would risk a "
+            f"collision, so neither is safe; the payload is not what this "
+            f"builder expects."
         )
-    if not have_ids:
+    have_ids = bool(acts) and with_ids == len(acts)
+    if acts and not have_ids:
         print("  note: no activity_id in the payload; numbering rows instead",
               file=sys.stderr)
+    return have_ids
+
+
+def _activity_rows(
+    record: DocumentRecord,
+    smiles: dict[str, str],
+    assay_pk: dict[str, int],
+    mol_pk: dict[str, int],
+    have_ids: bool,
+) -> list[tuple]:
+    """One document's activity rows, keyed as the dump keys them.
+
+    ``have_ids`` is decided for the whole build by
+    :func:`_identifiers_available`, because the fallback numbering and a real
+    identifier share one key space.
+    """
+    acts = record.activities
+    own_assays = {a["assay_chembl_id"] for a in record.assays}
     rows = []
     for i, a in enumerate(acts, start=1):
         mid = a.get("molecule_chembl_id")
-        if mid not in smiles or a["assay_chembl_id"] not in assay_pk:
+        assay = a["assay_chembl_id"]
+        # The assay has to be one of *this document's*. assay_pk spans every
+        # requested document, so an activity naming an assay that belongs to
+        # another document passed this check and was inserted with
+        # activities.doc_id and assays.doc_id disagreeing. The pipeline reads a
+        # measurement's provenance from its assay's document, so the
+        # measurement would change documents depending on which documents
+        # happened to be fetched together -- silently, and only in a
+        # multi-document build.
+        if assay not in own_assays:
+            raise RuntimeError(
+                f"Activity {a.get('activity_id', '(unnumbered)')} in document "
+                f"{record.document['document_chembl_id']} names assay {assay}, "
+                f"which is not one of that document's assays. The measurement "
+                f"would be stored against another document's assay, so its "
+                f"provenance would depend on which documents were fetched "
+                f"together; the payload is not what this builder expects."
+            )
+        if mid not in smiles:
             continue
         val = a.get("standard_value")
         rows.append((
-            int(a["activity_id"]) if have_ids else i,
-            assay_pk[a["assay_chembl_id"]], args.doc_id, mol_pk[mid],
+            # Numbering is per document, so two documents in one build would
+            # collide on it. Offsetting by the document's own key keeps the
+            # fallback usable for more than one document at a time; the first
+            # document's offset is nought, so a single-document build numbers
+            # from 1 exactly as it did before this took more than one.
+            int(a["activity_id"]) if have_ids
+            else (record.doc_id - 1) * 10**9 + i,
+            assay_pk[a["assay_chembl_id"]], record.doc_id, mol_pk[mid],
             a.get("standard_relation"), float(val) if val is not None else None,
             a.get("standard_units"), a.get("standard_type"),
             a.get("standard_flag"),
             float(a["pchembl_value"]) if a.get("pchembl_value") else None,
         ))
-    con.executemany(
-        "INSERT INTO activities (activity_id, assay_id, doc_id, molregno, standard_relation,"
-        " standard_value, standard_units, standard_type, standard_flag, pchembl_value)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?)", rows,
-    )
-    con.commit()
-
-    n_a = con.execute("SELECT COUNT(*) FROM assays WHERE assay_type='A'").fetchone()[0]
-    return n_a, len(smiles), len(rows)
+    return rows
 
 
 if __name__ == "__main__":
