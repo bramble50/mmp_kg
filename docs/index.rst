@@ -47,8 +47,17 @@ Environment            node               ``smarts`` (key), ``pseudosmiles``, ``
 Constant               node               ``smiles`` (key), the scaffold a matched pair holds
                                           constant; see `Scaffolds`_
 Property               node               ``name`` (key), ``base_property``, ``scale``; one per
-                                          property mmpdb indexed
+                                          property mmpdb indexed. Also ``assay_id``,
+                                          ``assay_type``, ``standard_type``,
+                                          ``standard_units``, ``assay_organism`` and
+                                          ``endpoint_key``; see
+                                          `What a property column measures`_
 Document               node               ``chembl_id`` (key), the ChEMBL document
+Endpoint               node               ``endpoint_key`` (key), ``standard_type``,
+                                          ``standard_units``, ``assay_organism``; one per
+                                          endpoint, the assay left out. No count of its
+                                          assays is stored; see
+                                          `What a property column measures`_
 IS_MMP_OF              Compound--Compound one per *unordered* pair of compounds; read it
                                           undirected, ``-[:IS_MMP_OF]-``. Carries
                                           ``context_count``; see `Matched pairs`_
@@ -75,13 +84,24 @@ MMP_RULE_ENVIRONMENT   Fragment->Fragment one per rule statistic *per document s
 MEASURED_IN            Compound->Document the documents a compound was measured in
 DERIVED_FROM           Fragment->Document the documents a fragment or environment came
                        Environment->Doc   from
+MEASURES               Property->Endpoint which endpoint a property column measures. Both
+                                          scales of one column point at one endpoint
+COMPARABLE_WITH        Property->Property one per *unordered* pair of columns measuring one
+                                          endpoint, pairs sharing no compounds included:
+                                          ``verdict``, ``n_shared``, ``pearson_r``,
+                                          ``spearman_rho``, ``mean_difference``,
+                                          ``sd_difference``, ``median_abs_difference``;
+                                          read it undirected
 ====================== ================== =====================================================
 
 Every relationship derived from measurements also carries ``documents``, the
-list of ChEMBL document ids it came from. Three carry none: the two provenance
-relationships, whose endpoint is the document itself, and
+list of ChEMBL document ids it came from. Five carry none: the two provenance
+relationships, whose endpoint is the document itself;
 ``HAS_PARENT_ENVIRONMENT``, which records mmpdb's containment hierarchy and
-holds whatever document the build covered. See `Document provenance`_.
+holds whatever document the build covered; and ``MEASURES`` and
+``COMPARABLE_WITH``, which say what a property column measures rather than what
+was measured, and whose provenance is the column's own. See
+`Document provenance`_.
 
 Matched pairs
 -------------
@@ -459,6 +479,148 @@ Because one transformation now has a relationship per scale, a query that
 ranks, weights or counts rule relationships should say which scale it means
 (``WHERE r.scale = 'z'``); one that does not compares standardised effect sizes
 with raw concentrations, and counts each transformation two or three times.
+
+What a property column measures
+-------------------------------
+
+A property column's name is built from ``assay_id``, ``standard_type``,
+``standard_units`` and ``assay_organism`` together
+(:mod:`mmp_kg.connectors.chembl_sql`), and an assay belongs to exactly one
+ChEMBL document. ``3301370_CL_mL.min-1.g-1_Homo_sapiens`` is therefore unique to
+one assay in one document, which is what keeps two depositors' calibrations
+separable -- and also what stopped the graph from being asked a question as
+ordinary as "every human liver microsome clearance delta", the endpoint being a
+substring of a name and nothing else.
+
+:mod:`mmp_kg.utils.endpoints` puts the decomposition in the graph as data: an
+``Endpoint`` node per distinct ``(standard_type, standard_units,
+assay_organism)``, a ``MEASURES`` relationship from each ``Property`` to it, the
+three fields on the ``Property`` itself, and ``endpoint_key`` beside
+``property_name`` on the measurements, the deltas and the rule statistics, so a
+query can filter on the endpoint without matching substrings.
+
+.. code-block:: cypher
+
+    MATCH (a:Compound)-[d:PROPERTY_DELTA]->(b:Compound)
+    WHERE d.endpoint_key STARTS WITH 'cl|ml.min-1.g-1|homo sapiens'
+      AND d.scale = 'z'
+    RETURN d.property_name AS assay, count(*) AS deltas
+    ORDER BY deltas DESC
+
+Nothing is pooled
+~~~~~~~~~~~~~~~~~
+
+Nothing is merged, averaged or renamed. The per-assay property column is
+unchanged and stays the identity of every measurement, delta and statistic:
+``endpoint_key`` is **never part of a merge key**, two assays measuring one
+endpoint remain two columns with two sets of statistics, and a graph loaded
+before this existed gains the endpoint fields without a single value changing.
+
+That is deliberate. A model can treat each column as its own task and ignore the
+endpoint, or treat the endpoint as the task and the column as a calibration
+covariate, and the same graph supports both -- which is what lets the two be
+compared on one dataset. Merging the columns would settle that question by
+discarding the losing option, and would discard with it the per-assay
+calibration that `Document provenance`_ exists to preserve.
+
+Pooling two columns is a decision, and this records the evidence for it rather
+than taking it. ``COMPARABLE_WITH`` carries, for every pair of columns measuring
+one endpoint, how many compounds the two have in common and how well they agree
+on them, with a ``verdict`` of ``no_overlap``, ``too_few_shared`` or
+``measured``. **Pairs with no compounds in common are recorded too**, and across
+ChEMBL they are the usual case: a report of only the comparable pairs would read
+as though pooling were generally supported. The same evidence is written to
+``endpoint_pooling.json`` in the working directory, whatever the figures are --
+a build whose assays share no endpoint at all is itself the answer to "may these
+be pooled?", and an absent report cannot be told from a question never asked.
+
+Correlations are over the compounds the two assays share, on **the measurements
+the build kept** -- :attr:`~mmp_kg.utils.censoring.CensoredMeasurements.exact`,
+the rows that survived the same exact-value policy and the same settings that
+decide what reaches the properties file, see `Censored measurements`_ -- with
+replicates averaged as the properties file averages them, and are omitted below
+five shared compounds, where a perfect correlation is as likely to be chance as
+agreement. Drawing a correlation through a measurement the build excluded would
+describe numbers the graph does not hold, and would be read as describing the
+numbers it does.
+
+A ``COMPARABLE_WITH`` relationship is written only between ``Property`` nodes
+this export actually wrote. The evidence names columns by their base property,
+and a column can have no node: an export of ``--property-scale z`` alone writes
+only ``<base>__z``, and a column whose every measurement was censored is dropped
+before the properties file is pivoted. Those comparisons stay in
+``endpoint_pooling.json``, where naming a column that was not exported is a true
+statement about the build, and are left out of the graph, where the row would
+either fail the load or attach itself to a node left by an earlier build.
+
+Nothing counts the assays reaching an endpoint, because an ``Endpoint`` is shared
+by key across every build and ``node_query`` assigns each incoming node property
+unconditionally: a stored count would be overwritten by whichever document was
+loaded last, so loading two assays and then one document holding one of them
+would leave ``assays = 1`` with two reaching the endpoint. The ``MEASURES``
+relationships are the record:
+
+.. code-block:: cypher
+
+    MATCH (p:Property)-[:MEASURES]->(e:Endpoint)
+    WHERE e.endpoint_key = 'cl|ml.min-1.g-1|homo sapiens'
+    RETURN count(DISTINCT p.assay_id) AS assays
+
+The per-build figure is in ``endpoint_pooling.json``, which describes one build
+rather than an accumulating graph.
+
+That report, like ``property_scaling.json`` and ``property_censoring.json``, is
+written to ``MMPKG_TEMP_DIR`` and **replaced by the next build that uses the
+same working directory**. Where the per-build figures are to be kept -- which is
+the point of them, since the graph deliberately holds no per-build count -- give
+each build its own ``MMPKG_TEMP_DIR``, or copy the report out before the next
+run. Nothing in the pipeline archives it.
+
+What the key does not separate
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+An endpoint is ``(standard_type, standard_units, assay_organism)`` and nothing
+else, so it does **not** separate potency assays by target. An ``IC50`` in nM
+against human is one endpoint whether it was measured against a kinase or a
+protease. Potency is target-specific in a way that logD and clearance are not,
+so two such columns have no reason to agree, and a poor ``COMPARABLE_WITH``
+verdict between them says nothing about whether ADME assays may be pooled.
+
+On a five-document build of assay types ``A``, ``P``, ``B`` and ``F`` -- 51
+columns, 36 endpoints, 9 of them measured by more than one assay, 27 candidate
+pairs -- every pair with enough overlap to compare was a potency pair, and five
+of the six disagreed, Pearson *r* running from -0.49 to 0.28. That is the
+expected result for assays against different targets, not a finding about
+pooling.
+
+The target is therefore not in the key and is not claimed to be: the ChEMBL
+query this is derived from does not fetch it. What is carried instead is
+``assay_type`` on each ``Property``, so a query grouping columns by endpoint can
+leave ``B`` and ``F`` out of the grouping in one clause:
+
+.. code-block:: cypher
+
+    MATCH (p:Property)-[:MEASURES]->(e:Endpoint)
+    WHERE NOT p.assay_type IN ['b', 'f']
+    RETURN e.endpoint_key AS endpoint,
+           count(DISTINCT p.assay_id) AS assays
+    ORDER BY assays DESC
+
+Why the units are a problem
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``standard_units`` is free text. ``Papp`` appears in ChEMBL 37 as
+``10^-6 cm/s``, ``10'-6 cm/s``, ``10-6 cm/s`` and ``nm/s`` -- four endpoint keys
+for one endpoint, one of them a different unit. The key normalises whitespace
+and case and nothing else, deliberately: deciding that two spellings mean the
+same unit is a chemistry judgement, and guessing it would quietly pool assays on
+a typo. The spellings stay distinct, and the evidence says what overlap they
+have.
+
+A field the assay data does not give -- an organism on a physicochemical
+measurement, say -- is written as ``(unknown)`` rather than left absent, because
+a null cell in an export frame removes a stored property rather than leaving it
+alone.
 
 Censored measurements
 ---------------------

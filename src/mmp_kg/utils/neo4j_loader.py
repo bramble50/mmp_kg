@@ -21,7 +21,7 @@ import pandas as pd
 from neo4j import Driver, GraphDatabase
 
 from mmp_kg.settings import Settings, get_settings
-from mmp_kg.utils import provenance
+from mmp_kg.utils import endpoints, provenance
 from mmp_kg.utils.mmpdb_utils import GRAPH_SPEC
 
 _logger = logging.getLogger(__name__)
@@ -40,6 +40,11 @@ CONSTRAINTS = (
     ("property_name_unique", "Property", "name"),
     ("document_chembl_id_unique", provenance.DOCUMENT_LABEL,
      provenance.DOCUMENT_KEY_PROPERTY),
+    # One node per (standard_type, standard_units, assay_organism). Keyed on
+    # the composed key rather than the three fields, because an index on one
+    # scalar is what a query filtering by endpoint actually uses; the three are
+    # carried as properties beside it.
+    ("endpoint_key_unique", endpoints.ENDPOINT_LABEL, endpoints.ENDPOINT_KEY),
 )
 
 _KEY_PROPERTY = {
@@ -54,6 +59,7 @@ _KEY_PROPERTY = {
     "Constant": "smiles",
     "Property": "name",
     provenance.DOCUMENT_LABEL: provenance.DOCUMENT_KEY_PROPERTY,
+    endpoints.ENDPOINT_LABEL: endpoints.ENDPOINT_KEY,
 }
 
 #: Relationship properties that form a relationship's identity, in the order
@@ -158,6 +164,43 @@ SET c += properties(r)
 SET c.{provenance.DOCUMENTS} = merged
 DELETE r
 RETURN count(*) AS normalised
+"""
+
+#: The relationship carrying the evidence for pooling two property columns. It
+#: is attached between ``Property`` nodes, and a ``Property`` is per *scale*, so
+#: which node a comparison hangs from depends on which scales an export wrote.
+COMPARISON_RELATIONSHIP = "COMPARABLE_WITH"
+
+#: Remove any ``COMPARABLE_WITH`` for a base pair this load is writing that is
+#: not between the nodes this load attaches it to.
+#:
+#: Needed because ``MERGE`` matches a pattern between two *named* nodes, and the
+#: names differ between builds: a default build resolves the comparison of two
+#: columns onto their unsuffixed ``Property`` nodes, while a
+#: ``--property-scale z`` build of the same columns resolves it onto their
+#: ``__z`` nodes. Loaded into one graph, the second ``MERGE`` finds no
+#: relationship to match and writes a second one, so a query counting
+#: comparisons double-counts the pair and the two can carry contradictory
+#: verdicts once the exact-value policy or the data has moved on.
+#:
+#: The base pair is the identity that does not move -- see
+#: :data:`mmp_kg.utils.endpoints.BASE_START` -- so it is what this matches on.
+#: Scoped to the pairs in the frame, like
+#: :data:`_NORMALISE_PAIR_DIRECTION`: a load folds no comparison it is not
+#: itself writing.
+#:
+#: Only relationships are deleted. Both scales' ``Property`` nodes stay exactly
+#: as they were, which is why the surviving comparison carries the latest
+#: evidence rather than a merge of two builds' figures -- averaging a
+#: correlation with a stale one would describe no dataset at all.
+_FOLD_COMPARISON_SCALES = f"""
+UNWIND $pairs AS pair
+MATCH (a:Property)-[r:{COMPARISON_RELATIONSHIP}]->(b:Property)
+WHERE r.{endpoints.BASE_START} = pair.{endpoints.BASE_START}
+  AND r.{endpoints.BASE_END} = pair.{endpoints.BASE_END}
+  AND NOT (a.name = pair.start_id AND b.name = pair.end_id)
+DELETE r
+RETURN count(r) AS folded
 """
 
 #: Properties that both relationships of a reciprocal pair carry with different
@@ -437,6 +480,13 @@ class RowsNotWritten(RuntimeError):
     edge frame but not in the node frame it refers to, or the two frames
     disagreeing on the key's *type*, which a CSV round trip does when one is
     read with a default ``pd.read_csv``.
+
+    ``rolled_back`` says which of the two write paths raised it, because the
+    answer to "what do I retry?" differs. An ordinary batch is written in its
+    own auto-commit transaction and whatever landed stays. A comparison batch is
+    written with the removal of what it replaces in one transaction, raised from
+    inside it, so that batch leaves no trace at all -- see
+    :func:`fold_comparison_scales`.
     """
 
     def __init__(
@@ -446,11 +496,13 @@ class RowsNotWritten(RuntimeError):
         expected: int,
         written: int,
         batch: list[dict],
+        rolled_back: bool = False,
     ) -> None:
         self.name = name
         self.query = query
         self.expected = expected
         self.written = written
+        self.rolled_back = rolled_back
         missing = expected - written
         example = ""
         if batch:
@@ -458,12 +510,22 @@ class RowsNotWritten(RuntimeError):
             keys = [k for k in ("start_id", "end_id") if k in row] or list(row)[:1]
             shown = ", ".join(f"{k}={row[k]!r} ({type(row[k]).__name__})" for k in keys)
             example = f" The batch's first row is {shown}."
+        # What an operator has to know is what to retry, and that differs
+        # between the two write paths. Saying "nothing is rolled back" of a
+        # batch that *was* rolled back would send them looking for rows the
+        # graph never took.
+        outcome = (
+            "This batch was rolled back, so neither its rows nor the removal of "
+            "what they replace is in the graph; batches before it are "
+            "committed, so retry from this one."
+            if rolled_back else
+            "Nothing is rolled back: the rows that did land are written."
+        )
         super().__init__(
             f"{name}: {written} of {expected} rows reached the graph from "
             f"{query}, so {missing} did not. An endpoint is missing from the "
             f"graph, or the node frame and this frame disagree on the key's "
-            f"type.{example} Nothing is rolled back: the rows that did land are "
-            f"written."
+            f"type.{example} {outcome}"
         )
 
 
@@ -973,6 +1035,58 @@ def normalise_pair_direction(
     return normalised
 
 
+def comparison_pairs(rows: list[dict]) -> list[dict]:
+    """The base pairs and resolved endpoints of one batch of comparison rows."""
+    wanted = ("start_id", "end_id", endpoints.BASE_START, endpoints.BASE_END)
+    seen: dict[tuple, dict] = {}
+    for row in rows:
+        if any(row.get(key) is None for key in wanted):
+            continue
+        pair = {key: str(row[key]) for key in wanted}
+        seen[tuple(pair.values())] = pair
+    return list(seen.values())
+
+
+def fold_comparison_scales(tx, rows: list[dict]) -> int:
+    """Leave one ``COMPARABLE_WITH`` per base pair in ``rows``.
+
+    Returns how many stale relationships were removed. Takes a transaction
+    rather than a driver, and **must** run in the same transaction that writes
+    the replacement, after that write: the old evidence is then removed only if
+    its replacement has landed, and a write that fails -- a missing endpoint, a
+    server error, a later batch that never ran -- rolls the deletion back with
+    it. Consuming the deletes first, in their own auto-commit transactions, lost
+    the previous comparisons for every pair in the frame including the batches
+    that were never attempted. This module's ``_FOLD_COMPARISON_SCALES`` says
+    why ``MERGE`` cannot do the folding itself, and why it is scoped to the rows
+    in hand.
+
+    Idempotent: a second run of the same rows finds only the relationship they
+    wrote, which it does not match.
+
+    The surviving comparison is the one this batch wrote, carrying this build's
+    evidence. Both scales' ``Property`` nodes are untouched.
+    """
+    pairs = comparison_pairs(rows)
+    if not pairs:
+        return 0
+    result = tx.run(_FOLD_COMPARISON_SCALES, pairs=pairs)
+    folded = result.single()["folded"]
+    result.consume()
+    if folded:
+        _logger.warning(
+            "Endpoint pooling: removed %d stale %s relationship(s) attached to "
+            "another scale's Property nodes for %d base pair(s) this load "
+            "writes. A graph built with different --property-scale settings "
+            "holds the same comparison between differently named nodes, and "
+            "loading over it would otherwise have left two relationships for "
+            "one pair of columns. The surviving one carries this build's "
+            "evidence; both scales' Property nodes are unchanged.",
+            folded, COMPARISON_RELATIONSHIP, len(pairs),
+        )
+    return folded
+
+
 def _with_document_fallback(item: dict, frame: pd.DataFrame) -> pd.DataFrame:
     """Give an unattributed edge frame the reserved document key.
 
@@ -1178,17 +1292,32 @@ def load_frames(
 
             count = 0
             counting = _counting_query(query, "n" if item["kind"] == "nodes" else "r")
+            # A comparison replaces whatever the graph holds for its base pair,
+            # so its write and that removal have to succeed or fail together.
+            folds = (item["kind"] == "edges"
+                     and item["type"] == COMPARISON_RELATIONSHIP)
             with driver.session(database=settings.neo4j_database) as session:
                 for batch in _batches(frame, settings.batch_size):
-                    # The query returns its own count, so this is what the
-                    # server wrote rather than what was sent, at no extra round
-                    # trip. Reading the value also consumes the result:
-                    # session.run() can return before the implicit transaction
-                    # has committed, and a failure on an unprocessed result is
-                    # suppressed when the session closes, which would report a
-                    # successful load that never happened.
-                    record = session.run(counting, rows=batch).single()
-                    landed = 0 if record is None else record["written"]
+                    if folds:
+                        # One explicit write transaction per batch: the count is
+                        # checked and the shortfall raised inside it, so the
+                        # fold rolls back with the write that did not land, and
+                        # a batch that is never reached leaves the graph as it
+                        # was. See fold_comparison_scales.
+                        landed = session.execute_write(
+                            _write_then_fold, counting, batch, name, item["query"]
+                        )
+                    else:
+                        # The query returns its own count, so this is what the
+                        # server wrote rather than what was sent, at no extra
+                        # round trip. Reading the value also consumes the
+                        # result: session.run() can return before the implicit
+                        # transaction has committed, and a failure on an
+                        # unprocessed result is suppressed when the session
+                        # closes, which would report a successful load that
+                        # never happened.
+                        record = session.run(counting, rows=batch).single()
+                        landed = 0 if record is None else record["written"]
                     if landed != len(batch):
                         raise RowsNotWritten(
                             name, item["query"], len(batch), landed, batch
@@ -1202,6 +1331,26 @@ def load_frames(
             driver.close()
 
     return written
+
+
+def _write_then_fold(
+    tx, counting: str, batch: list[dict], name: str, query: str
+) -> int:
+    """Write one batch of comparisons, then remove what it replaces.
+
+    The transaction function behind the comparison path of :func:`load_frames`.
+    The shortfall is raised **here**, inside the transaction, rather than by the
+    caller: raising after the transaction committed would leave the fold's
+    deletions in the graph with nothing written in their place.
+    """
+    record = tx.run(counting, rows=batch).single()
+    landed = 0 if record is None else record["written"]
+    if landed != len(batch):
+        raise RowsNotWritten(
+            name, query, len(batch), landed, batch, rolled_back=True
+        )
+    fold_comparison_scales(tx, batch)
+    return landed
 
 
 def graph_summary(

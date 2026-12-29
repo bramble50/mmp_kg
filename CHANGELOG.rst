@@ -165,6 +165,131 @@ Loading several documents, and measuring what it costs
   excludes its pairs; the measured rise tracks the censored-only compounds and
   the columns holding them, which the build's censoring report records.
 
+What each property column measures, and the evidence for pooling two of them
+----------------------------------------------------------------------------
+
+- **Every** ``Property`` **node now carries** ``assay_id``, ``assay_type``,
+  ``standard_type``, ``standard_units``, ``assay_organism`` **and**
+  ``endpoint_key``, and there is an ``Endpoint`` node per distinct
+  ``(standard_type, standard_units, assay_organism)`` with a ``MEASURES``
+  relationship from each column to it. ``endpoint_key`` also rides beside
+  ``property_name`` on ``HAS_PROPERTY``, ``PROPERTY_DELTA`` and
+  ``MMP_RULE_ENVIRONMENT``. A property column's name is built from the assay id
+  and those three fields together, and an assay belongs to exactly one
+  document, so the endpoint used to be a substring of a name and nothing else --
+  which is why the graph could not be asked for "every human liver microsome
+  clearance delta".
+- **Nothing is pooled.** Nothing is merged, averaged or renamed.
+  ``endpoint_key`` is **never part of a merge key**: the per-assay column stays
+  the identity of every measurement, delta and statistic, two assays measuring
+  one endpoint remain two columns with two sets of statistics, and a graph
+  loaded before this gains the fields without a single value changing. A test
+  asserts it of the spec itself
+  (:func:`~mmp_kg.utils.endpoints.merge_keys_unchanged`), because merging two
+  assays' statistics is something ``MERGE`` would do silently.
+- That is deliberate rather than cautious. A model can treat each column as its
+  own task and ignore the endpoint, or treat the endpoint as the task and the
+  column as a calibration covariate, and **the same graph supports both**, which
+  is what lets the two be compared on one dataset. Merging the columns would
+  settle that question by discarding the losing option, and would take the
+  per-assay calibration with it.
+- **The evidence for pooling any two columns is recorded rather than acted on.**
+  ``COMPARABLE_WITH`` carries, for every unordered pair of columns measuring one
+  endpoint, ``n_shared``, ``pearson_r``, ``spearman_rho``,
+  ``mean_difference``, ``sd_difference``, ``median_abs_difference`` and a
+  ``verdict`` of ``no_overlap``, ``too_few_shared`` or ``measured``. **Pairs
+  with no compounds in common are written too**: across ChEMBL they are the
+  usual case, and a record of only the comparable pairs would read as though
+  pooling were generally supported. The same figures go to
+  ``endpoint_pooling.json`` beside the scaling and censoring reports, whatever
+  they are -- a build whose assays share no endpoint is itself the answer to
+  "may these be pooled?", and an absent report cannot be told from a question
+  never asked.
+- Correlations are over the compounds two assays share, on **the measurements
+  the build kept** -- ``CensoredMeasurements.exact``, the rows that survived the
+  same exact-value policy and the same settings that decide what reaches the
+  properties file -- with replicates averaged as the properties file averages
+  them, and are omitted below five shared compounds, where a perfect correlation
+  is as likely to be chance as agreement. Where a figure cannot be computed it
+  is written as ``(unknown)`` rather than left null, because a null cell removes
+  a stored property rather than leaving it.
+- A ``COMPARABLE_WITH`` relationship is written **only between ``Property`` nodes
+  this export actually wrote**. The evidence names columns by their base
+  property, and a column can have no node: ``--property-scale z`` alone writes
+  only ``<base>__z``, and a column whose every measurement was censored is
+  dropped before the properties file is pivoted. Those comparisons stay in
+  ``endpoint_pooling.json`` and are left out of the graph, where the row would
+  either fail the load or attach itself to a node left by an earlier build and
+  state a comparison this build did not make.
+- **One** ``COMPARABLE_WITH`` **per pair of columns, whatever scales a build
+  wrote.** The relationship carries ``base_start`` and ``base_end``, the pair of
+  property columns it compares, because which ``Property`` node a comparison
+  hangs from depends on which scales the export wrote -- a default build
+  attaches it to the unsuffixed nodes and a ``--property-scale z`` build of the
+  same columns to the ``__z`` nodes. ``MERGE`` matches between *named* nodes, so
+  loading both into one graph would otherwise leave two relationships for one
+  pair of columns, double-counted by any query and able to carry contradictory
+  verdicts. ``neo4j_loader.fold_comparison_scales`` removes the stale one,
+  scoped to the base pairs in the batch being written as the matched-pair
+  direction fix is scoped to its own rows: a load folds no comparison it is not
+  itself writing. Only relationships are removed, so every scale's ``Property``
+  node stays and the surviving comparison carries the latest build's evidence
+  rather than an average of two.
+- **The old evidence is removed only once its replacement has landed.** The
+  write of each batch of comparisons and the removal of what it replaces share
+  one explicit write transaction, and the shortfall between rows sent and rows
+  written is raised *inside* it. A failed write -- a missing endpoint, a server
+  error, a batch the load never reached -- therefore rolls the removal back with
+  it and leaves the graph as it was. Consuming the removals up front, in their
+  own auto-commit transactions, lost the previous comparisons for every pair in
+  the frame including the batches that were never attempted; a graph could be
+  left holding neither the old comparison nor the new one. ``RowsNotWritten``
+  says which of the two happened, because what an operator retries differs: an
+  ordinary batch keeps whatever landed, a comparison batch leaves no trace and
+  the retry starts from it.
+- ``endpoint_pooling.json`` **is in the preflight path check**, beside the
+  scaling and censoring reports. ``--mmpdb-file`` pointed at it was accepted by
+  ``validate_paths`` and refused only later by the report's own guard, after
+  fragmenting and indexing had already run.
+- **Nothing counts the assays reaching an endpoint.** An ``Endpoint`` is shared
+  by key across every build and ``node_query`` assigns each incoming node
+  property unconditionally, so a stored count would be overwritten by whichever
+  document was loaded last -- two assays, then one document holding one of them,
+  would leave ``assays = 1``. The ``MEASURES`` relationships are the record and
+  ``count(DISTINCT p.assay_id)`` over them is right whatever the load order; the
+  per-build figure stays in the report, which describes one build.
+- Measured on the ``CHEMBL3301361`` build: **15 columns, 15 endpoints, no two
+  of them sharing one**, so within that document there is nothing to pool and
+  grouping on the endpoint alone would change nothing. On a five-document build
+  of assay types ``A``, ``P``, ``B`` and ``F``: 51 columns, 36 endpoints, **9
+  measured by more than one assay, giving 27 candidate pairs -- 19 with no
+  compounds in common, 2 with too few to compare, 6 measured**.
+- **The key does not separate potency assays by target**, and the evidence shows
+  it. An ``IC50`` in nM against human is one endpoint whatever protein it was
+  measured against. Every one of those 6 measurable pairs was a potency pair and
+  five of them disagreed, Pearson *r* from -0.49 to 0.28 -- the expected result
+  for assays against different targets, not a finding about pooling. The target
+  is not in the key and is not claimed to be; the ChEMBL query does not fetch
+  it. ``assay_type`` on each ``Property`` is what lets a query leave ``B`` and
+  ``F`` out of an endpoint grouping without parsing names.
+- ``standard_units`` **is free text**, so the key normalises whitespace and case
+  and nothing else. ``Papp`` is in ChEMBL 37 as ``10^-6 cm/s``, ``10'-6 cm/s``,
+  ``10-6 cm/s`` and ``nm/s`` -- four keys for one endpoint, one of them a
+  different unit. Deciding two spellings mean the same unit is a chemistry
+  judgement, and guessing it would pool assays on a typo.
+- **The supervision table is unchanged**, which is the check that nothing was
+  pooled. Every one of the 15 columns the ``CHEMBL3301361`` build holds keeps
+  exactly the usable-delta count it had -- LogD7.4 13,421, Solubility 4,221,
+  PPB human 2,433, human liver microsome clearance 693, down to pKa_B3 at
+  nought, 22,495 in all -- and the five-document build adds 36 entirely new
+  columns beside them for 57,316, **without changing a single one of the 15**.
+  More documents still add no supervision to a property already loaded.
+- The decomposition is derived from the run's own assay data, as the document
+  provenance and the censoring record are, and is gated the same way: a
+  ``--force-reuse`` export of a database that could not be verified as this
+  request's carries no endpoint fields, because the evidence would then describe
+  a dataset the graph does not hold.
+
 Censored pairs reach the graph
 ------------------------------
 
