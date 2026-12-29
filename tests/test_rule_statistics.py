@@ -654,6 +654,48 @@ def test_skewness_on_a_flat_group_is_rounding_noise_not_zero():
     assert result["unverifiable"] == 1
 
 
+def test_a_flat_group_is_unverifiable_even_where_both_sides_say_nought():
+    """The exclusion may not rest on the two summations agreeing.
+
+    For five deltas of ``0.2`` both mmpdb's ``sum(values) / n`` and the
+    recomputation's pairwise sum divide exactly, so both report ``skewness =
+    0.0`` and the row would compare as checked. That agreement is a property of
+    two independent roundings, not of the definition: ``recompute`` returns a
+    number here and a NaN for eleven deltas of ``0.7``, and mmpdb returns
+    ``0.0`` for both. A comparison that only excluded the NaN rows would be
+    right by coincidence, and would report a rounding artefact as a finding the
+    first time the coincidence broke. So every flat group of more than two
+    deltas is counted unverifiable, whatever either side computed.
+    """
+    from mmpdblib.index_algorithm import aggregate_value_names, compute_aggregate_values
+
+    def statistics(values):
+        return dict(zip(aggregate_value_names,
+                        compute_aggregate_values(list(values)), strict=True))
+
+    def recomputed_for(value, repeats):
+        return rule_statistics.recompute(pd.DataFrame([
+            {"rule_environment_id": 1, "property_name": "p", "delta": value}
+        ] * repeats))
+
+    # The two cases that make the point, confirmed against the installed mmpdb.
+    assert statistics([0.2] * 5)["skewness"] == 0.0
+    assert recomputed_for(0.2, 5)["skewness"].iloc[0] == 0.0     # a number
+    assert statistics([0.7] * 11)["skewness"] == 0.0
+    assert recomputed_for(0.7, 11)["skewness"].isna().all()      # a NaN
+
+    agreeing = statistics([0.2] * 5)
+    recomputed = recomputed_for(0.2, 5)
+    stored = pd.DataFrame([{
+        "rule_environment_id": 1, "property_name": "p",
+        **{name: agreeing[name] for name in rule_statistics.RECOMPUTED_STATISTICS},
+    }])
+    result = rule_statistics.compare(stored, recomputed)
+    assert result["disagreeing"] == 0
+    assert result["unverifiable"] == 1
+    assert result["statistics"] == 1
+
+
 def test_deltas_within_rounding_of_identical_pass_a_significance_filter(
     spread_statistics, delta_lists
 ):

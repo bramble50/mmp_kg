@@ -86,6 +86,12 @@ representable in binary. :func:`recompute` reports such a value as
 unverifiable rather than pretending to predict it, and
 :func:`compare` counts those rows separately.
 
+It does so for **every** flat group of more than two deltas, not only those
+where the recomputation itself produced a NaN. A recomputation over NumPy's
+pairwise sum and mmpdb's over CPython's left-to-right sum round the mean
+independently; the comparison must not depend on the two agreeing, even though
+on the builds measured here they do.
+
 **The ceiling in the other tail.** mmpdb clips a computed ``paired_t`` to the
 same ceiling when it exceeds it, but only in the positive tail (line 1601): a
 large negative t is stored unclipped. The recomputation mirrors that
@@ -418,12 +424,18 @@ def compare(
     #     affected.
     #   * ``noise``: no spread at all, and ``skewness`` is then the ratio of
     #     two rounding errors. The other statistics are exact in this case.
+    #
+    # ``noise`` deliberately does not ask what the recomputation returned.
+    # Whether it returns a number or a NaN for a flat group turns on whether
+    # NumPy's pairwise sum of identical values divides exactly by their count,
+    # and mmpdb's stored value turns on whether CPython's left-to-right sum
+    # does. Those are two independent roundings: the pair happens to agree on
+    # every flat group tried here, but nothing makes them agree, and a
+    # comparison resting on that coincidence would one day report a rounding
+    # artefact as a finding. A flat group's skewness is not determined by the
+    # definition at double precision, whatever either side computed.
     rounding = present[ROUNDING_SPREAD].fillna(False)
-    noise = (
-        present[ZERO_SPREAD].fillna(False)
-        & (present["count"] > 2)
-        & present["skewness_expected"].isna()
-    )
+    noise = present[ZERO_SPREAD].fillna(False) & (present["count"] > 2)
     unchecked = {
         name: rounding | noise if name == "skewness" else rounding
         for name in ("std", "kurtosis", "skewness", "paired_t", "p_value")

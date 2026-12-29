@@ -308,7 +308,7 @@ Statistic               Definition
                         ``count - 1``; NULL at ``count = 1``
 ``kurtosis``            the **excess** form, ``n*M4/(M2*M2) - 3``; NULL at
                         ``count <= 2``
-``skewness``            ``(sum(d - avg)**3 / n) / ((sum(d - avg)**2 /
+``skewness``            ``(sum((d - avg)**3) / n) / ((sum((d - avg)**2) /
                         (n - 1))**1.5)``, which is neither of scipy's two
                         conventions; NULL at ``count <= 2``
 ``min``, ``max``        the extremes of the sorted deltas
