@@ -5,6 +5,66 @@ Changelog
 Unreleased
 ==========
 
+Testing the rule statistics against mmpdb's own definitions
+-----------------------------------------------------------
+
+- **Every statistic on** ``MMP_RULE_ENVIRONMENT`` **is now checked numerically.**
+  ``paired_t`` and ``p_value`` are the two an analyst filters and ranks on and
+  nothing checked either; ``std``, ``kurtosis``, ``skewness`` and the quartiles
+  were likewise unchecked. ``mmp_kg.utils.rule_statistics`` recomputes all ten
+  from mmpdb's definitions over the deltas the same database holds and reports
+  any that disagree, in the pattern established for ``count`` and ``avg``:
+  nothing is recomputed into the graph and a disagreement is a finding, not
+  something reconciled. All 674,873 statistics of the CHEMBL3301361 build
+  match, to within 1e-9 relative (largest difference 2e-09).
+- **The definitions are pinned where they are read from**, so a later mmpdb
+  computing a population standard deviation, a one-tailed p-value or a
+  non-excess kurtosis fails a test instead of changing what a column means.
+  ``std`` is the case worth naming: the population form differs by
+  sqrt(n/(n-1)), which at ``count = 20`` is 2.6% -- small enough to read as
+  rounding, large enough to move a t statistic across a threshold.
+- **The** ``paired_t`` **ceiling carries no sign, and 1,121 relationships
+  contradict their own** ``avg``. Where every pair moved by exactly the same
+  amount mmpdb writes ``paired_t = 100000000`` and a NULL ``p_value``; the
+  branch is taken before ``avg / std``, so the ceiling is positive whatever the
+  direction. ``ORDER BY r.paired_t DESC`` therefore returns transformations
+  that lowered the property in every measured pair ahead of every genuine
+  measurement. Pinned as the documented behaviour it is; the stored value is
+  unchanged, and whether to handle it is the owner's call.
+- **A t statistic can be a rounding error.** Where a rule environment's deltas
+  differ only in their final bit, the standard deviation is of order 1e-17 and
+  the t statistic of order 1e16: 46 relationships on this build, 35 of them
+  with a ``p_value`` under 0.05 and 22 with the largest ``paired_t`` magnitudes
+  in the table. So significance filtering admits them and any ranking on
+  ``paired_t`` meets them first.
+- **A transformation with no spread can carry** ``skewness = 0.544``. Unlike
+  ``std`` and ``kurtosis``, skewness is computed from ``sum(deltas) / count``,
+  which for a delta of -0.4 is not that value, so mmpdb divides one rounding
+  error by another; three deltas of -0.5, exactly representable, give 0.0
+  instead. 27 of the 292 relationships with ``count > 2`` and ``std = 0`` carry
+  a value above 0.5 in magnitude.
+- **Statistics are enforced not to move between builds.** Over three real
+  builds, every statistic on a shared ``rule_key`` is identical between a
+  single-document build and a joint one, ``num_pairs`` excepted -- that being
+  ``rule_environment``'s own column, which counts a rule environment's pairs
+  whatever was measured on them (376 against 381 on one key; 1,206 of 674,873
+  keys differ). A statistic that moved would mean document provenance had
+  leaked into a measurement.
+- **mmp_kg never negates a statistic**, and that is now tested, end to end and
+  including the round trip through Neo4j. mmpdb's own reverse-direction
+  queries negate ``avg``, ``median`` and the swapped quartiles while carrying
+  ``paired_t`` and ``skewness`` through unchanged, so a reversed row
+  contradicts its own mean; mmp_kg reads ``rule_environment_statistics``
+  directly and is unaffected. Recorded for an upstream report, with a test that
+  will say so if mmpdb changes it.
+- ``count = 1`` and ``count = 0`` are covered: the first carries five NULL
+  statistics -- 93.4% of this build's relationships, so a filter on ``r.std``
+  drops them silently -- and the second, mmp_kg's own censored marker, carries
+  no statistic at all, ``avg`` included.
+- ``docs/index.rst`` gains "What the rule statistics mean": the twelve
+  definitions, the three stored values that are not measurements, where a
+  statistic is NULL, and the cross-build invariant.
+
 Ranking candidate documents, and testing whether their assays may be pooled
 ---------------------------------------------------------------------------
 
