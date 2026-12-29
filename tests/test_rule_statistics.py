@@ -657,43 +657,44 @@ def test_skewness_on_a_flat_group_is_rounding_noise_not_zero():
 def test_a_flat_group_is_unverifiable_even_where_both_sides_say_nought():
     """The exclusion may not rest on the two summations agreeing.
 
-    For five deltas of ``0.2`` both mmpdb's ``sum(values) / n`` and the
-    recomputation's pairwise sum divide exactly, so both report ``skewness =
-    0.0`` and the row would compare as checked. That agreement is a property of
-    two independent roundings, not of the definition: ``recompute`` returns a
-    number here and a NaN for eleven deltas of ``0.7``, and mmpdb returns
-    ``0.0`` for both. A comparison that only excluded the NaN rows would be
-    right by coincidence, and would report a rounding artefact as a finding the
-    first time the coincidence broke. So every flat group of more than two
-    deltas is counted unverifiable, whatever either side computed.
+    For five deltas of ``0.5`` -- exactly representable, so no sum rounds
+    anywhere -- both mmpdb's ``sum(values) / n`` and the recomputation's
+    pairwise sum give the value itself, both report ``skewness = 0.0``, and the
+    row would compare as checked and agreeing. Under
+    ``test_skewness_on_a_flat_group_is_rounding_noise_not_zero``'s three deltas
+    of ``-0.4`` the two diverge instead, and nothing about the data decides
+    which of the two a group falls into: it is whether each of two independent
+    summations happens to divide exactly. A comparison that excluded only the
+    rows where the recomputation returned a NaN would therefore be right by
+    coincidence, and would report a rounding artefact as a finding the first
+    time the coincidence broke. So every flat group of more than two deltas is
+    counted unverifiable, whatever either side computed.
+
+    The ``0.5`` case is used because it is exact on any interpreter: which
+    inexact values round which way is not stable across versions, as the
+    ``avg`` bound in ``test_mmp_kg_never_negates_a_statistic`` found out.
     """
     from mmpdblib.index_algorithm import aggregate_value_names, compute_aggregate_values
 
-    def statistics(values):
-        return dict(zip(aggregate_value_names,
-                        compute_aggregate_values(list(values)), strict=True))
+    stored_values = dict(zip(aggregate_value_names,
+                             compute_aggregate_values([0.5] * 5), strict=True))
+    recomputed = rule_statistics.recompute(pd.DataFrame([
+        {"rule_environment_id": 1, "property_name": "p", "delta": 0.5}
+    ] * 5))
+    # Both sides a number, and the same number: nothing here is a disagreement.
+    assert stored_values["skewness"] == 0.0
+    assert recomputed["skewness"].iloc[0] == 0.0
+    assert recomputed[rule_statistics.ZERO_SPREAD].all()
 
-    def recomputed_for(value, repeats):
-        return rule_statistics.recompute(pd.DataFrame([
-            {"rule_environment_id": 1, "property_name": "p", "delta": value}
-        ] * repeats))
-
-    # The two cases that make the point, confirmed against the installed mmpdb.
-    assert statistics([0.2] * 5)["skewness"] == 0.0
-    assert recomputed_for(0.2, 5)["skewness"].iloc[0] == 0.0     # a number
-    assert statistics([0.7] * 11)["skewness"] == 0.0
-    assert recomputed_for(0.7, 11)["skewness"].isna().all()      # a NaN
-
-    agreeing = statistics([0.2] * 5)
-    recomputed = recomputed_for(0.2, 5)
     stored = pd.DataFrame([{
         "rule_environment_id": 1, "property_name": "p",
-        **{name: agreeing[name] for name in rule_statistics.RECOMPUTED_STATISTICS},
+        **{name: stored_values[name] for name in rule_statistics.RECOMPUTED_STATISTICS},
     }])
     result = rule_statistics.compare(stored, recomputed)
     assert result["disagreeing"] == 0
-    assert result["unverifiable"] == 1
     assert result["statistics"] == 1
+    # The point of the test: counted as not checked, although it agrees.
+    assert result["unverifiable"] == 1
 
 
 def test_deltas_within_rounding_of_identical_pass_a_significance_filter(
@@ -834,12 +835,23 @@ def test_mmp_kg_never_negates_a_statistic(statistics_mmpdb, stored_statistics):
         same = (stored == carried) | (stored.isna() & carried.isna())
         assert same.all(), f"{name} is not carried through unchanged"
 
-    # The shape a negation would leave: a mean whose sign disagrees with its
-    # own quartiles, or extremes the wrong way round. Neither occurs, and the
-    # build has rows of both signs for the assertion to bite on.
+    # The shape a negation would leave: a mean outside the range of its own
+    # extremes. Neither occurs, and the build has rows of both signs for the
+    # assertion to bite on.
+    #
+    # The bound is relative and not exact, because mmpdb's ``avg = sum / n``
+    # can land one ulp outside the range it describes: three deltas of ``-0.4``
+    # sum and divide to ``-0.4000000000000001``, which is below their own
+    # minimum, and three of ``0.1`` to ``0.10000000000000002``, above their own
+    # maximum. Which groups show it depends on the build's fragmentation, so an
+    # exact bound passes on one interpreter and fails on another -- it did,
+    # between Python 3.13 and 3.11. A negated mean would sit outside the range
+    # by about the magnitude of the values, not by 1e-16, so 1e-9 relative
+    # still catches every negation this is looking for.
+    slack = merged[["min", "max"]].abs().max(axis=1).clip(lower=1.0) * 1e-9
     assert (merged["min"] <= merged["max"]).all()
-    assert (merged["avg"] >= merged["min"]).all()
-    assert (merged["avg"] <= merged["max"]).all()
+    assert (merged["avg"] >= merged["min"] - slack).all()
+    assert (merged["avg"] <= merged["max"] + slack).all()
     assert (merged["avg"] < 0).any() and (merged["avg"] > 0).any()
     # And no export query asks mmpdb for a negated statistic.
     for query in QUERIES.values():
