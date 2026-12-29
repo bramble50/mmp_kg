@@ -5,6 +5,166 @@ Changelog
 Unreleased
 ==========
 
+Ranking candidate documents, and testing whether their assays may be pooled
+---------------------------------------------------------------------------
+
+- **New tool** ``tools/rank_candidate_documents.py``, which ranks the documents
+  of a ChEMBL SQLite dump as candidates for expanding a build. Analysis only:
+  it writes CSV and changes nothing about the graph or the pipeline. Three
+  stages, separate because their costs differ by orders of magnitude.
+  ``rank`` is one grouped pass over ``docs``/``assays``/``activities``, giving
+  compounds per assay, ``doc_type``, distinct property types, the censoring
+  rate and the compound overlap with the documents already loaded. ``compare``
+  pairs up assays that measure the same quantity and reports whether they
+  agree. ``pairs`` fragments and indexes a document's compounds with mmpdb and
+  counts the matched pairs that actually form.
+- **The censoring rate is counted by the repository's own definition**, not a
+  second one: the tool imports ``BELOW`` and ``ABOVE`` from
+  ``mmp_kg.utils.censoring``, so ``<<`` and ``>>`` count and ``~`` and ``!=``
+  do not. A ranking that drew its own line would report a rate the build does
+  not recognise.
+- **The** ``docs`` **identifier column is read from the database rather than
+  assumed.** The published ChEMBL 37 schema documentation names it
+  ``chembl_id``; ``tools/build_test_fixture.py`` names it
+  ``document_chembl_id``, after the REST API field it is built from. ``source``
+  and ``assays.src_id`` exist only in the full dump, so the depositor columns
+  report empty against the fixture instead of failing the query.
+- **An assay pair with no shared compounds still gets a row** in the
+  comparability table, carrying ``n_shared = 0`` and no statistics. Those rows
+  are what says whether pooling-on-evidence is possible at all; dropping them
+  would make a thin overlap look like no candidate pairs, which is a different
+  and far more encouraging statement.
+- Bounded measurements are left out of the comparison. A ``<3`` and a ``3`` are
+  not two measurements that can be compared, and letting the limit stand in for
+  a value is the imputation this repository refuses to perform.
+- Replicates are averaged per ``(column, compound)`` before any statistic, so a
+  compound measured twice in one assay does not weigh twice. The column, not
+  the assay, is the unit: an assay recording two ``standard_type`` values makes
+  two columns, as it does in the build, rather than one average of two
+  different quantities under whichever label came first.
+- **A report is never written over the tool's input.** ``--output`` naming
+  ``--chembl-db`` truncated the ChEMBL dump and replaced it with CSV while
+  reporting success; a read-only connection does not protect the file from a
+  separate write to the same name. The output is checked against the input's
+  device and inode, so a symlink, a hard link or a second spelling of the file
+  is caught, and it is checked before the run reads anything rather than after
+  ``pairs`` has fragmented for hours.
+- ``compounds_per_assay`` **is the mean distinct-compound count of an assay in
+  the document**, not the document's distinct compounds over its assay count.
+  The old figure fell as assays shared compounds, so two assays measuring the
+  same 100 compounds scored 50 and read as thin coverage when coverage was
+  complete. The ratio is kept beside it as
+  ``compounds_per_document_assay_ratio``, which is what it always measured:
+  how much the panel overlaps.
+- **The comparability statistics apply the build's exactness policy**, keeping
+  ``=``, NULL and empty and failing closed on anything else. They previously
+  excluded bounds only, so ``~`` and ``!=`` were averaged in as measurements --
+  which is the right rule for the censoring *rate* and the wrong one for a
+  correlation that claims to describe what the build indexed.
+- **Candidate columns are enumerated before the exactness filter.** A column
+  whose values are all censored is a real column with no usable measurement,
+  and is now reported with ``n_shared = 0``; filtering first dropped it and its
+  pairs, raising the apparent share of candidate pairs that can be tested.
+- **The uninstalled fallback is as strict as the installed guard.**
+  ``path_identity`` is imported from the package; its fallback, for running the
+  tool from a checkout, compared resolved path strings, which is not an
+  identity. Two hard links to one database resolved to different names, so the
+  output guard accepted the input under another name and the write truncated
+  it -- the guard was weakest exactly where the package was not available. The
+  fallback now stats the file for device and inode, as the real one does.
+- **The two paths strip one shared set of characters**, derived from the
+  Unicode tables. SQLite's ``TRIM`` strips only what it is handed, so a set
+  naming the ASCII controls left a relation padded with U+00A0 looking like
+  neither an exact value nor a bound in SQL, while ``.str.strip()`` read it as
+  exact -- the same tool giving two answers.
+- **Relations are stripped before they are classified**, as
+  ``split_censored_measurements`` strips. A relation recorded as ``" = "`` is
+  an exact measurement to the build; it was read as inexact here, so an assay's
+  measurements silently vanished from the comparison, and a padded bound was
+  not counted as censored.
+- ``--chembl-db``, ``--assay-type`` and ``-o`` are **declared on each
+  subcommand**, so the documented commands run. They were on the root parser
+  only, while every usage example put them after the subcommand, so each
+  exited with ``unrecognized arguments``.
+
+Loading several documents, and measuring what it costs
+------------------------------------------------------
+
+- **Loading more than one document needs no new command line.** ``--doc-id`` was
+  already repeatable and :func:`~mmp_kg.create_graph.fetch_assay_data` already
+  took a list, so five documents are five ``--doc-id`` flags and nothing in the
+  pipeline changed. Verified end to end on a five-document build.
+- ``tools/build_test_fixture.py`` **takes** ``--document`` **more than once**,
+  so a multi-document build can be tested without the 5.4 GiB dump. A compound
+  measured in two of the requested documents is **one** ``compound_structures``
+  row under one ``molregno``, as it is in the dump -- that overlap is the thing
+  a multi-document load has to merge on, so the fixture must not duplicate it
+  into two compounds. Two documents reporting different SMILES for one molecule
+  are refused rather than silently resolved to the first. Where the payload
+  carries no ``activity_id`` and rows have to be numbered, the numbering is
+  offset by the document's own key so two documents cannot collide; the first
+  document's offset is nought, so a single-document build numbers from 1 exactly
+  as it did before.
+- ``tools/measure_build_scale.py`` **reports what a build cost**, every count
+  read from Neo4j by Cypher rather than from the loader: node and relationship
+  counts by label and type, the degree of each ``Document``, the store's size on
+  disk broken down per database, the configured heap and page cache, peak heap
+  sampled through a load, and whether a GDS projection of the matched-pair graph
+  fits. See "What a build costs" in the documentation for the measured figures.
+- The headline from those measurements: **the relationship count follows the
+  property columns, not the compounds.** From one document at ``A``/``P`` to
+  five at ``A``/``P``/``B``/``F``, compound nodes grew 1.26 times and
+  ``MMP_RULE_ENVIRONMENT`` grew 2.85 times, tracking the property columns, which
+  grew 3.64 times -- 39 to 142. A rule-environment statistic is one row per
+  (rule environment, property), so each column multiplies the whole
+  transformation set again. Relationships in all: 1,251,229, 1,920,545,
+  2,911,262.
+- **The Neo4j load is where the time goes**, 84% of the largest build's 1,624
+  seconds, and its cost per relationship worsens as the store grows: 205
+  microseconds, then 276, then 471. ``mmpdb fragment`` barely moved, 72 to 83
+  seconds, the compound count barely moving with it.
+- **Heap, the GDS projection and** ``Document`` **degree are not the
+  constraint.** Peak heap plateaued near 1.6 GiB of the 2.00 GiB configured; the
+  projection of 1,576,011 relationships took 25 MiB and six seconds; the highest
+  ``Document`` degree went from 28,084 to 30,347, a document being attached to
+  compounds and fragments rather than to pairs or statistics.
+- ``gds.graph.project.cypher.estimate`` **cannot be used as the feasibility
+  check**: it does not run the queries. On the largest build it predicted
+  307,634 relationships where the projection built 1,576,011, and 4,684 KiB
+  against the 25 MiB the projection took.
+- **Disk is what decides a larger build.** Store on disk went 1.83, 3.08, 5.62
+  GiB, and the graph's transaction logs reached 3.32 GiB on the largest -- the
+  same order as the store, not pruned while a load runs, and under the same
+  directory as the ``system`` database's own logs, which is why ``store_size``
+  reports both per database.
+- **Identifier availability is decided for the whole build**, not per document.
+  ``activity_id`` is one table's primary key, so an unnumbered first document
+  numbering from 1, beside a second document carrying the real activity 1,
+  failed the insert with a UNIQUE constraint. A build mixing the two is now
+  refused, with the same reasoning that already refused a mixture inside a
+  single document.
+- **A projection this tool did not create is left alone.** ``projection``
+  dropped its ``--name`` before projecting, which destroyed whatever already
+  held that name -- on a successful run too, and across concurrent runs, since
+  the default name was a constant. A collision is now reported and nothing is
+  touched, the default name is unique to the invocation -- from a random
+  suffix, since two calls in one second share a clock and two containers can
+  share a process id -- and only a graph the run created is dropped. The drop also moved into a nested ``finally``, so a
+  failing heap reading, which is a JMX call that can fail by itself, can no
+  longer leave the run's own projection behind.
+- **An activity is validated against its own document's assays.** ``assay_pk``
+  spans every requested document, so an activity naming another document's
+  assay was inserted with ``activities.doc_id`` and ``assays.doc_id``
+  disagreeing. The pipeline reads a measurement's provenance from its assay's
+  document, so the measurement changed documents depending on which documents
+  were fetched together. Such a payload is now refused, naming both
+  identifiers, and the previous output is left untouched.
+- The growth in censored relationships is **attributed to what the columns
+  censored, not to what they never measured**. A compound a column never tested
+  is in neither ``measured`` nor ``censored_only``, so ``blocked_pairs``
+  excludes its pairs; the measured rise tracks the censored-only compounds and
+  the columns holding them, which the build's censoring report records.
+
 What each property column measures, and the evidence for pooling two of them
 ----------------------------------------------------------------------------
 
