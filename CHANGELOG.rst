@@ -69,12 +69,21 @@ What each property column measures, and the evidence for pooling two of them
   same columns to the ``__z`` nodes. ``MERGE`` matches between *named* nodes, so
   loading both into one graph would otherwise leave two relationships for one
   pair of columns, double-counted by any query and able to carry contradictory
-  verdicts. ``neo4j_loader.fold_comparison_scales`` removes the stale one
-  immediately before the frame is written, scoped to the base pairs in that
-  frame as the matched-pair direction fix is scoped to its own rows: a load
-  folds no comparison it is not itself writing. Only relationships are removed,
-  so every scale's ``Property`` node stays and the surviving comparison carries
-  the latest build's evidence rather than an average of two.
+  verdicts. ``neo4j_loader.fold_comparison_scales`` removes the stale one,
+  scoped to the base pairs in the batch being written as the matched-pair
+  direction fix is scoped to its own rows: a load folds no comparison it is not
+  itself writing. Only relationships are removed, so every scale's ``Property``
+  node stays and the surviving comparison carries the latest build's evidence
+  rather than an average of two.
+- **The old evidence is removed only once its replacement has landed.** The
+  write of each batch of comparisons and the removal of what it replaces share
+  one explicit write transaction, and the shortfall between rows sent and rows
+  written is raised *inside* it. A failed write -- a missing endpoint, a server
+  error, a batch the load never reached -- therefore rolls the removal back with
+  it and leaves the graph as it was. Consuming the removals up front, in their
+  own auto-commit transactions, lost the previous comparisons for every pair in
+  the frame including the batches that were never attempted; a graph could be
+  left holding neither the old comparison nor the new one.
 - **Nothing counts the assays reaching an endpoint.** An ``Endpoint`` is shared
   by key across every build and ``node_query`` assigns each incoming node
   property unconditionally, so a stored count would be overwritten by whichever

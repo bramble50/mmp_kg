@@ -1016,45 +1016,44 @@ def normalise_pair_direction(
     return normalised
 
 
-def fold_comparison_scales(
-    driver: Driver,
-    frame: pd.DataFrame,
-    settings: Settings | None = None,
-) -> int:
-    """Leave one ``COMPARABLE_WITH`` per base pair this load is about to write.
+def comparison_pairs(rows: list[dict]) -> list[dict]:
+    """The base pairs and resolved endpoints of one batch of comparison rows."""
+    wanted = ("start_id", "end_id", endpoints.BASE_START, endpoints.BASE_END)
+    seen: dict[tuple, dict] = {}
+    for row in rows:
+        if any(row.get(key) is None for key in wanted):
+            continue
+        pair = {key: str(row[key]) for key in wanted}
+        seen[tuple(pair.values())] = pair
+    return list(seen.values())
 
-    Returns how many stale relationships were removed. Run immediately before
-    those rows are written, so a graph holding the same comparison attached to
-    another scale's ``Property`` nodes is brought to one relationship instead of
-    gaining a second beside it. This module's ``_FOLD_COMPARISON_SCALES`` says
-    why ``MERGE`` cannot do it itself, and why it is scoped to the frame.
 
-    Idempotent: a second run of the same frame finds nothing but the
-    relationship it wrote, which it does not match.
+def fold_comparison_scales(tx, rows: list[dict]) -> int:
+    """Leave one ``COMPARABLE_WITH`` per base pair in ``rows``.
 
-    The surviving comparison is the one this load writes, carrying this build's
+    Returns how many stale relationships were removed. Takes a transaction
+    rather than a driver, and **must** run in the same transaction that writes
+    the replacement, after that write: the old evidence is then removed only if
+    its replacement has landed, and a write that fails -- a missing endpoint, a
+    server error, a later batch that never ran -- rolls the deletion back with
+    it. Consuming the deletes first, in their own auto-commit transactions, lost
+    the previous comparisons for every pair in the frame including the batches
+    that were never attempted. This module's ``_FOLD_COMPARISON_SCALES`` says
+    why ``MERGE`` cannot do the folding itself, and why it is scoped to the rows
+    in hand.
+
+    Idempotent: a second run of the same rows finds only the relationship they
+    wrote, which it does not match.
+
+    The surviving comparison is the one this batch wrote, carrying this build's
     evidence. Both scales' ``Property`` nodes are untouched.
     """
-    settings = settings or get_settings()
-    required = {"start_id", "end_id", endpoints.BASE_START, endpoints.BASE_END}
-    if frame is None or frame.empty or not required <= set(frame.columns):
+    pairs = comparison_pairs(rows)
+    if not pairs:
         return 0
-
-    pairs = (
-        frame[sorted(required)]
-        .astype(str)
-        .drop_duplicates()
-        .to_dict("records")
-    )
-    folded = 0
-    with driver.session(database=settings.neo4j_database) as session:
-        for start in range(0, len(pairs), settings.batch_size):
-            result = session.run(
-                _FOLD_COMPARISON_SCALES,
-                pairs=pairs[start:start + settings.batch_size],
-            )
-            folded += result.single()["folded"]
-            result.consume()
+    result = tx.run(_FOLD_COMPARISON_SCALES, pairs=pairs)
+    folded = result.single()["folded"]
+    result.consume()
     if folded:
         _logger.warning(
             "Endpoint pooling: removed %d stale %s relationship(s) attached to "
@@ -1247,13 +1246,6 @@ def load_frames(
                 # not given and touches no pair it does not write.
                 normalise_pair_direction(driver, frame, settings)
 
-            if (item["kind"] == "edges"
-                    and item["type"] == COMPARISON_RELATIONSHIP):
-                # Also immediately before the frame is written, and also scoped
-                # to the rows in hand: a load folds no comparison it is not
-                # itself writing. See fold_comparison_scales.
-                fold_comparison_scales(driver, frame, settings)
-
             properties = list(frame.columns)
             if item["kind"] == "nodes":
                 label = item["label"]
@@ -1281,17 +1273,32 @@ def load_frames(
 
             count = 0
             counting = _counting_query(query, "n" if item["kind"] == "nodes" else "r")
+            # A comparison replaces whatever the graph holds for its base pair,
+            # so its write and that removal have to succeed or fail together.
+            folds = (item["kind"] == "edges"
+                     and item["type"] == COMPARISON_RELATIONSHIP)
             with driver.session(database=settings.neo4j_database) as session:
                 for batch in _batches(frame, settings.batch_size):
-                    # The query returns its own count, so this is what the
-                    # server wrote rather than what was sent, at no extra round
-                    # trip. Reading the value also consumes the result:
-                    # session.run() can return before the implicit transaction
-                    # has committed, and a failure on an unprocessed result is
-                    # suppressed when the session closes, which would report a
-                    # successful load that never happened.
-                    record = session.run(counting, rows=batch).single()
-                    landed = 0 if record is None else record["written"]
+                    if folds:
+                        # One explicit write transaction per batch: the count is
+                        # checked and the shortfall raised inside it, so the
+                        # fold rolls back with the write that did not land, and
+                        # a batch that is never reached leaves the graph as it
+                        # was. See fold_comparison_scales.
+                        landed = session.execute_write(
+                            _write_then_fold, counting, batch, name, item["query"]
+                        )
+                    else:
+                        # The query returns its own count, so this is what the
+                        # server wrote rather than what was sent, at no extra
+                        # round trip. Reading the value also consumes the
+                        # result: session.run() can return before the implicit
+                        # transaction has committed, and a failure on an
+                        # unprocessed result is suppressed when the session
+                        # closes, which would report a successful load that
+                        # never happened.
+                        record = session.run(counting, rows=batch).single()
+                        landed = 0 if record is None else record["written"]
                     if landed != len(batch):
                         raise RowsNotWritten(
                             name, item["query"], len(batch), landed, batch
@@ -1305,6 +1312,24 @@ def load_frames(
             driver.close()
 
     return written
+
+
+def _write_then_fold(
+    tx, counting: str, batch: list[dict], name: str, query: str
+) -> int:
+    """Write one batch of comparisons, then remove what it replaces.
+
+    The transaction function behind the comparison path of :func:`load_frames`.
+    The shortfall is raised **here**, inside the transaction, rather than by the
+    caller: raising after the transaction committed would leave the fold's
+    deletions in the graph with nothing written in their place.
+    """
+    record = tx.run(counting, rows=batch).single()
+    landed = 0 if record is None else record["written"]
+    if landed != len(batch):
+        raise RowsNotWritten(name, query, len(batch), landed, batch)
+    fold_comparison_scales(tx, batch)
+    return landed
 
 
 def graph_summary(

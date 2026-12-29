@@ -706,6 +706,69 @@ def test_require_exact_relation_narrows_the_comparison_too():
     assert _compared(data, build, strict).iloc[0]["verdict"] == "no_overlap"
 
 
+# ------------------------------------- the write and the fold as one unit
+class _FakeResult:
+    def __init__(self, record):
+        self._record = record
+
+    def single(self):
+        return self._record
+
+    def consume(self):
+        return None
+
+
+class _FakeTransaction:
+    """Records which statements were issued, and on what."""
+
+    def __init__(self, written):
+        self.written = written
+        self.queries = []
+
+    def run(self, query, **parameters):
+        self.queries.append((query, parameters))
+        if "DELETE r" in query:
+            return _FakeResult({"folded": 0})
+        return _FakeResult({"written": self.written})
+
+
+def test_the_fold_is_issued_on_the_transaction_that_wrote_the_rows():
+    """What makes the two roll back together is sharing one transaction."""
+    from mmp_kg.utils import neo4j_loader
+
+    tx = _FakeTransaction(written=2)
+    batch = [
+        {"start_id": "a__z", "end_id": "b__z", "base_start": "a", "base_end": "b"},
+        {"start_id": "a__z", "end_id": "c__z", "base_start": "a", "base_end": "c"},
+    ]
+    assert neo4j_loader._write_then_fold(tx, "WRITE", batch, "COMPARABLE_WITH",
+                                         "get_property_comparability_edges") == 2
+    issued = [query for query, _ in tx.queries]
+    assert issued[0] == "WRITE"
+    assert "DELETE r" in issued[1]
+    assert len(issued) == 2
+    # Both on this one transaction, and the fold scoped to this batch's pairs.
+    assert tx.queries[1][1]["pairs"] == [
+        {"start_id": "a__z", "end_id": "b__z", "base_start": "a", "base_end": "b"},
+        {"start_id": "a__z", "end_id": "c__z", "base_start": "a", "base_end": "c"},
+    ]
+
+
+def test_a_short_write_raises_before_anything_is_removed():
+    """The shortfall is raised inside the transaction, before the fold runs."""
+    from mmp_kg.utils import neo4j_loader
+
+    tx = _FakeTransaction(written=1)
+    batch = [
+        {"start_id": "a__z", "end_id": "b__z", "base_start": "a", "base_end": "b"},
+        {"start_id": "a__z", "end_id": "c__z", "base_start": "a", "base_end": "c"},
+    ]
+    with pytest.raises(neo4j_loader.RowsNotWritten):
+        neo4j_loader._write_then_fold(tx, "WRITE", batch, "COMPARABLE_WITH",
+                                      "get_property_comparability_edges")
+    assert [query for query, _ in tx.queries] == ["WRITE"]
+
+
 # --------------------------------------------------------- against a server
 # Every value here is prefixed so that nothing this module writes, reads or
 # deletes can match a real build's data. The configured database is whatever
@@ -925,7 +988,7 @@ def test_one_comparison_survives_a_build_that_wrote_other_scales(live_graph):
 
 
 def test_folding_a_comparison_leaves_another_pair_alone(live_graph):
-    """Scoped to the base pairs in the frame, like the pair-direction fix."""
+    """Scoped to the base pairs in the rows, like the pair-direction fix."""
     from mmp_kg.utils import neo4j_loader
 
     driver, settings, written = live_graph
@@ -943,14 +1006,84 @@ def test_folding_a_comparison_leaves_another_pair_alone(live_graph):
         _row(LIVE_ASSAYS[1], *LIVE_CLEARANCE, molregno=2),
     ])
     written.extend(sorted(frames["get_property_nodes"]["name"]))
-    assert neo4j_loader.fold_comparison_scales(
-        driver, frames["get_property_comparability_edges"], settings
-    ) == 0
+    rows = frames["get_property_comparability_edges"].to_dict("records")
     with driver.session(database=settings.neo4j_database) as session:
+        folded = session.execute_write(
+            lambda tx: neo4j_loader.fold_comparison_scales(tx, rows)
+        )
+        assert folded == 0
         assert session.run(
             "MATCH (:Property {name: $a})-[r:COMPARABLE_WITH]->(:Property) "
             "RETURN count(r) AS n", a=f"{other}-1",
         ).single()["n"] == 1
+
+
+def test_a_failed_replacement_leaves_the_previous_comparisons_standing(live_graph):
+    """Nothing is removed until what replaces it has landed.
+
+    The fold used to consume its deletes up front, in their own auto-commit
+    transactions, before the first replacement batch ran: a write that failed
+    -- a missing endpoint, a server error, a batch never reached -- then left
+    the graph with neither the old comparisons nor the new ones. The write and
+    the fold now share one transaction per batch, and the shortfall is raised
+    inside it.
+    """
+    from mmp_kg.utils import neo4j_loader
+
+    driver, settings, written = live_graph
+    three = (LIVE_ASSAYS[0], LIVE_ASSAYS[1], f"{LIVE_PREFIX}3")
+    rows = [_row(assay, *LIVE_CLEARANCE, molregno=i + 1)
+            for i, assay in enumerate(three)]
+    data = _frame(rows)
+    build = endpoints.BuildEndpoints.from_assay_data(data)
+    evidence = _compared(data, build)
+    assert len(evidence) == 3          # three columns, three unordered pairs
+
+    def frames_for(scales):
+        names = _scaled_names(build, scales)
+        written.extend(names)
+        return endpoints.attach(
+            {"get_property_nodes": property_scaling.annotate_property_scale(
+                pd.DataFrame({"name": names}), "name")},
+            build, evidence.copy(),
+        )
+
+    node_spec = tuple(
+        item for item in mmpdb_utils.NODE_EDGE_SPEC
+        if item["query"] == "get_property_nodes"
+    )
+    neo4j_loader.load_frames(
+        frames_for(("raw",)), settings, driver=driver,
+        spec=node_spec + mmpdb_utils.ENDPOINT_SPEC,
+    )
+    with driver.session(database=settings.neo4j_database) as session:
+        assert session.run(
+            "MATCH ()-[r:COMPARABLE_WITH]->() WHERE r.endpoint_key = $key "
+            "RETURN count(r) AS n", key=LIVE_KEY,
+        ).single()["n"] == 3
+
+    # The z-only comparisons, loaded without their Property nodes, so every
+    # batch's MERGE finds no endpoints and lands nothing. One row per batch, so
+    # the first batch fails with two never attempted.
+    comparisons_only = tuple(
+        item for item in mmpdb_utils.ENDPOINT_SPEC
+        if item["query"] == "get_property_comparability_edges"
+    )
+    with pytest.raises(neo4j_loader.RowsNotWritten):
+        neo4j_loader.load_frames(
+            frames_for(("z",)),
+            Settings(batch_size=1), driver=driver, spec=comparisons_only,
+        )
+
+    with driver.session(database=settings.neo4j_database) as session:
+        survived = session.run(
+            "MATCH (a:Property)-[r:COMPARABLE_WITH]->(b:Property) "
+            "WHERE r.endpoint_key = $key "
+            "RETURN count(r) AS n, collect(DISTINCT a.name) AS starts",
+            key=LIVE_KEY,
+        ).single()
+        assert survived["n"] == 3
+        assert all(not name.endswith("__z") for name in survived["starts"])
 
 
 def test_the_assay_count_is_read_from_the_relationships_not_the_node(live_graph):
