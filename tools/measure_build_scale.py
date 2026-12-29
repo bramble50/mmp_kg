@@ -44,6 +44,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from pathlib import Path
 
 from mmp_kg.settings import Settings
@@ -206,12 +207,18 @@ def _tree_bytes(target: Path) -> int:
 def _unique_name() -> str:
     """A projection name no concurrent run will be using.
 
-    The default used to be a constant, so two runs of this tool shared one
-    name and the second destroyed the first's graph. The process id and the
-    clock are enough: this only has to be unique among the runs that could
-    overlap, not globally.
+    The default used to be a constant, so two runs of this tool shared one name
+    and the second destroyed the first's graph. Neither the clock nor the
+    process id fixes that on its own: two calls in the same second produce one
+    name, and containers sharing a GDS server can share a process id. The
+    uniqueness therefore comes from the random part. The process id and the
+    date stay in the name because a leftover graph should say which run made
+    it, not because they make it unique.
     """
-    return f"mmpkg-scale-test-{os.getpid()}-{int(time.time())}"
+    return (
+        f"mmpkg-scale-test-{os.getpid()}-{int(time.time())}"
+        f"-{uuid.uuid4().hex[:12]}"
+    )
 
 
 def _graph_exists(session, name: str) -> bool:

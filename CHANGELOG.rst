@@ -65,8 +65,9 @@ Loading several documents, and measuring what it costs
   dropped its ``--name`` before projecting, which destroyed whatever already
   held that name -- on a successful run too, and across concurrent runs, since
   the default name was a constant. A collision is now reported and nothing is
-  touched, the default name is unique to the invocation, and only a graph the
-  run created is dropped. The drop also moved into a nested ``finally``, so a
+  touched, the default name is unique to the invocation -- from a random
+  suffix, since two calls in one second share a clock and two containers can
+  share a process id -- and only a graph the run created is dropped. The drop also moved into a nested ``finally``, so a
   failing heap reading, which is a JMX call that can fail by itself, can no
   longer leave the run's own projection behind.
 - **An activity is validated against its own document's assays.** ``assay_pk``

@@ -380,8 +380,22 @@ def test_a_failure_reading_the_heap_still_drops_this_run_s_projection(measurer):
     assert sum("gds.graph.drop" in q for q in session.queries) == 1
 
 
-def test_the_default_projection_name_is_unique_to_the_invocation(measurer):
-    """Two runs must not share a name, whatever order they overlap in."""
-    first = measurer._unique_name()
-    assert first.startswith("mmpkg-scale-test-")
-    assert str(os.getpid()) in first
+def test_the_default_projection_name_is_unique_to_the_invocation(
+    measurer, monkeypatch
+):
+    """Two names must differ even with the clock and the process id fixed.
+
+    A name built from the process id and the second collided whenever two
+    calls fell in the same second, and containers sharing a GDS server can
+    share a process id. The collision was then caught by the existence check
+    rather than destroying anything, but it failed a measurement for no
+    reason. So the test holds both of those constant: whatever remains has to
+    be what makes the name unique.
+    """
+    monkeypatch.setattr(measurer.os, "getpid", lambda: 4242)
+    monkeypatch.setattr(measurer.time, "time", lambda: 1_700_000_000.0)
+    names = {measurer._unique_name() for _ in range(50)}
+
+    assert len(names) == 50
+    for name in names:
+        assert name.startswith("mmpkg-scale-test-4242-1700000000-")
