@@ -50,6 +50,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -71,7 +72,18 @@ except ImportError:  # pragma: no cover - the tool still runs uninstalled
     EXACT_RELATIONS = frozenset({"="})
 
     def path_identity(path):
-        return ("path", Path(path).expanduser().resolve())
+        # Device and inode, exactly as mmp_kg.utils.mmpdb_utils does it. A
+        # resolved path is not an identity: hard links to one file resolve to
+        # different names, so a string comparison would accept a report path
+        # that is the input database under another name and truncate it. The
+        # fallback has to be as strict as the real thing, or the guard is
+        # weaker precisely when the package is not installed.
+        resolved = Path(path).expanduser().resolve()
+        try:
+            info = os.stat(resolved)
+        except (OSError, ValueError):
+            return ("path", resolved)
+        return ("file", info.st_dev, info.st_ino)
 
 #: Bounded relations, as the repository defines them. Note that ``~`` and
 #: ``!=`` are *not* here -- they are inexact but not bounds, and counting them as
@@ -87,6 +99,19 @@ CENSORING_RELATIONS = tuple(sorted(BELOW | ABOVE))
 #: row describes numbers the build never indexed, and the whole purpose of
 #: these statistics is to say whether the *build's* measurements agree.
 EXACT_SQL_RELATIONS = tuple(sorted(EXACT_RELATIONS)) + ("",)
+
+#: Trims a relation the way the build does before classifying it. pandas
+#: ``.str.strip()`` removes every kind of whitespace, so the SQL has to name
+#: them rather than rely on ``TRIM``, which strips spaces alone. A relation
+#: recorded as " = " is an exact measurement to
+#: ``split_censored_measurements`` and has to be one here.
+_TRIM_CHARS = " \t\n\r\f\v"
+
+
+def _trimmed(column: str) -> str:
+    """SQL that strips the whitespace ``str.strip()`` would."""
+    return f"TRIM({column}, '{_TRIM_CHARS}')"
+
 
 #: Joins the fields of a column's identity into one key. Any separator is a
 #: guess about what the fields cannot contain; this one only has to make the
@@ -230,7 +255,7 @@ def rank_documents(
                COUNT(DISTINCT act.molregno || '/' || a.assay_id)
                                                   AS assay_compound_pairs,
                COUNT(DISTINCT act.standard_type)  AS property_types,
-               SUM(CASE WHEN act.standard_relation
+               SUM(CASE WHEN {_trimmed('act.standard_relation')}
                              IN ({_relation_list(len(CENSORING_RELATIONS))})
                         THEN 1 ELSE 0 END)        AS censored
         FROM docs d
@@ -342,7 +367,8 @@ def measurement_frame(
         # null or empty relation are exact. Excluding the bounds alone kept
         # '~' and '!=' as though they were measurements.
         where.append(
-            f"(act.standard_relation IS NULL OR act.standard_relation "
+            f"(act.standard_relation IS NULL OR "
+            f"{_trimmed('act.standard_relation')} "
             f"IN ({_relation_list(len(EXACT_SQL_RELATIONS))}))"
         )
         params.extend(EXACT_SQL_RELATIONS)
@@ -425,7 +451,9 @@ def comparability(frame: pd.DataFrame, min_overlap: int = 5) -> pd.DataFrame:
     if relation is None:
         exact = filled
     else:
-        exact = filled[relation.isna() | relation.isin(EXACT_SQL_RELATIONS)]
+        # Stripped first, as the build strips: " = " is an exact measurement.
+        stripped = relation.astype("string").str.strip()
+        exact = filled[stripped.isna() | stripped.isin(EXACT_SQL_RELATIONS)]
     # One value per (column, compound): replicates are averaged, as the build
     # does, so a compound measured twice does not weigh twice here.
     per_compound = (

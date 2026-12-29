@@ -700,9 +700,17 @@ whose values are all censored is still reported as a candidate that cannot be
 tested; filtering first would delete exactly the pairs the table exists to
 count. And the statistics themselves use only what the build would index --
 ``=``, NULL and empty, as `Censored measurements`_ describes -- so ``~`` and
-``!=`` contribute to the censoring rate but never to a correlation. The two
-policies are deliberately different: one asks what censoring costs, the other
-what the build's own measurements say.
+``!=`` never reach a correlation. Nor do they raise the censoring rate: only a
+bound increments its numerator, and ``~`` and ``!=`` appear in the denominator
+alone, as measurements that were seen. They are therefore excluded twice over,
+for two different reasons -- not a bound, so not censoring; not exact, so not a
+measurement to compare. The two policies are deliberately different: one asks
+what censoring costs, the other what the build's own measurements say.
+
+A relation is stripped of whitespace before either question is asked, because
+``split_censored_measurements`` strips before classifying. A value recorded as
+``" = "`` is an exact measurement to the build, and a tool that read it as
+anything else would report a different dataset from the one that gets indexed.
 
 The unit of comparison is the column the build would make, keyed on the assay
 *and* the endpoint. An assay that records two ``standard_type`` values makes

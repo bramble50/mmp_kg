@@ -65,6 +65,18 @@ Ranking candidate documents, and testing whether their assays may be pooled
   whose values are all censored is a real column with no usable measurement,
   and is now reported with ``n_shared = 0``; filtering first dropped it and its
   pairs, raising the apparent share of candidate pairs that can be tested.
+- **The uninstalled fallback is as strict as the installed guard.**
+  ``path_identity`` is imported from the package; its fallback, for running the
+  tool from a checkout, compared resolved path strings, which is not an
+  identity. Two hard links to one database resolved to different names, so the
+  output guard accepted the input under another name and the write truncated
+  it -- the guard was weakest exactly where the package was not available. The
+  fallback now stats the file for device and inode, as the real one does.
+- **Relations are stripped before they are classified**, as
+  ``split_censored_measurements`` strips. A relation recorded as ``" = "`` is
+  an exact measurement to the build; it was read as inexact here, so an assay's
+  measurements silently vanished from the comparison, and a padded bound was
+  not counted as censored.
 - ``--chembl-db``, ``--assay-type`` and ``-o`` are **declared on each
   subcommand**, so the documented commands run. They were on the root parser
   only, while every usage example put them after the subcommand, so each

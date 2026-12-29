@@ -10,6 +10,7 @@ what says whether pooling-on-evidence is possible at all.
 
 from __future__ import annotations
 
+import builtins
 import importlib.util
 import os
 import sqlite3
@@ -750,3 +751,96 @@ def test_a_report_may_not_be_written_over_the_input_database(
                      "--min-compounds", "0"])
     assert path.read_bytes() == before
     assert path.read_bytes()[:15] == b"SQLite format 3"
+
+
+def test_the_uninstalled_fallback_is_as_strict_as_the_installed_guard(
+    ranker, tmp_path, monkeypatch
+):
+    """The tool must not be laxer about destroying its input when uninstalled.
+
+    ``path_identity`` is imported from the package, with a fallback for running
+    the tool from a checkout. The fallback compared resolved path strings,
+    which is not an identity: hard links to one file resolve to different
+    names, so the guard accepted a report path that *was* the input database
+    and the write truncated it.
+    """
+    # Load a second copy of the tool with the package import forced to fail,
+    # which is the only way to reach the fallback definition.
+    real_import = builtins.__import__
+
+    def refuse_mmp_kg(name, *args, **kwargs):
+        if name.startswith("mmp_kg"):
+            raise ImportError("forced for this test")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", refuse_mmp_kg)
+    spec = importlib.util.spec_from_file_location("ranker_uninstalled", TOOL)
+    uninstalled = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(uninstalled)
+    monkeypatch.undo()
+
+    path = _simple(tmp_path)
+    link = tmp_path / "another_name.db"
+    os.link(path, link)
+    assert path.samefile(link)
+    # The fallback really is in use in this copy.
+    assert uninstalled.EXACT_RELATIONS == frozenset({"="})
+
+    before = path.read_bytes()
+    with pytest.raises(SystemExit, match="Refusing to write the report"):
+        uninstalled.main(["rank", "--chembl-db", str(path), "-o", str(link),
+                          "--min-compounds", "0"])
+    assert path.read_bytes() == before
+    assert path.read_bytes()[:15] == b"SQLite format 3"
+
+
+def test_a_padded_relation_is_classified_as_the_build_classifies_it(
+    ranker, tmp_path
+):
+    """``" = "`` is exact, and a padded bound is still a bound.
+
+    ``split_censored_measurements`` strips before classifying, so a tool that
+    compared the raw string would report a different dataset from the one the
+    build indexes -- and silently: a padded equals simply vanished from the
+    comparison, taking its compounds with it.
+    """
+    path = tmp_path / "padded.db"
+    con = _build(path)
+    _insert_document(
+        con, 1, "CHEMBL1",
+        [{"assay_id": 10, "assay_type": "A", "standard_type": "CL",
+          "activities": [
+              {"molregno": m, "standard_relation": " = ",
+               "standard_value": float(m)} for m in range(1, 8)
+          ] + [{"molregno": 99, "standard_relation": "\t<\n",
+                "standard_value": 1.0},
+               {"molregno": 98, "standard_relation": "   ",
+                "standard_value": 2.0}]}],
+    )
+    _insert_document(
+        con, 2, "CHEMBL2",
+        [{"assay_id": 20, "assay_type": "A", "standard_type": "CL",
+          "activities": [{"molregno": m, "standard_value": float(m)}
+                         for m in range(1, 8)]}],
+    )
+    con.close()
+
+    con = sqlite3.connect(path)
+    schema = ranker.Schema(con)
+    # The padded equals and the whitespace-only relation are exact; the padded
+    # bound is not.
+    exact = ranker.measurement_frame(schema, ("A",), None, exact_only=True)
+    assert 99 not in set(exact["molregno"])
+    assert 98 in set(exact["molregno"])
+    assert sorted(exact[exact["assay_id"] == 10]["molregno"]) == [1, 2, 3, 4, 5, 6, 7, 98]
+    # And the censoring rate counts the padded bound.
+    ranking = ranker.rank_documents(schema, ("A",), 0, ())
+    assert ranking.set_index("document").loc["CHEMBL1", "censored"] == 1
+    # The comparison sees all seven shared compounds, not none of them.
+    frame = ranker.comparability(
+        ranker.measurement_frame(schema, ("A",), None, exact_only=False)
+    )
+    con.close()
+    assert len(frame) == 1
+    assert frame.iloc[0]["n_shared"] == 7
+    assert frame.iloc[0]["pearson_r"] == 1.0
