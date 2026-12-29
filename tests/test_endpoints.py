@@ -55,6 +55,14 @@ def _compared(data: pd.DataFrame, build, settings: Settings | None = None):
     return endpoints.comparability(_retained(data, settings), build)
 
 
+def _scaled_names(build, scales):
+    """The ``Property`` node names an export of ``scales`` would write."""
+    out = []
+    for base in sorted(build.columns):
+        out += [base if scale == "raw" else f"{base}__{scale}" for scale in scales]
+    return out
+
+
 # ----------------------------------------------------------- the key itself
 def test_the_key_leaves_the_assay_out():
     """That is the whole difference from a property column name."""
@@ -853,6 +861,96 @@ def test_two_assays_reach_one_endpoint_without_merging(live_graph):
         assert compared["pairs"] == 1
         assert compared["verdicts"] == ["no_overlap"]
         assert compared["shared"] == [0]
+
+
+def test_one_comparison_survives_a_build_that_wrote_other_scales(live_graph):
+    """Two builds, two sets of scales, one comparison of one pair of columns.
+
+    A default build resolves the comparison onto the unsuffixed ``Property``
+    nodes; a ``--property-scale z`` build of the same columns resolves it onto
+    the ``__z`` nodes. ``MERGE`` matches between *named* nodes, so without the
+    fold the second load writes a second relationship and a query counting
+    comparisons double-counts the pair -- with two verdicts that can disagree
+    once the data or the exact-value policy has moved on.
+    """
+    from mmp_kg.utils import neo4j_loader
+
+    driver, settings, written = live_graph
+    rows = [_row(LIVE_ASSAYS[0], *LIVE_CLEARANCE, molregno=1),
+            _row(LIVE_ASSAYS[1], *LIVE_CLEARANCE, molregno=2)]
+    data = _frame(rows)
+    build = endpoints.BuildEndpoints.from_assay_data(data)
+    evidence = _compared(data, build)
+    spec = tuple(
+        item for item in mmpdb_utils.NODE_EDGE_SPEC
+        if item["query"] == "get_property_nodes"
+    ) + mmpdb_utils.ENDPOINT_SPEC
+
+    def load(scales, verdict):
+        names = _scaled_names(build, scales)
+        written.extend(names)
+        properties = property_scaling.annotate_property_scale(
+            pd.DataFrame({"name": names}), "name"
+        )
+        marked = evidence.copy()
+        marked["verdict"] = verdict
+        frames = endpoints.attach(
+            {"get_property_nodes": properties}, build, marked
+        )
+        neo4j_loader.load_frames(frames, settings, driver=driver, spec=spec)
+
+    load(("raw", "log", "z"), "no_overlap")
+    load(("z",), "too_few_shared")
+
+    with driver.session(database=settings.neo4j_database) as session:
+        found = session.run(
+            "MATCH (a:Property)-[r:COMPARABLE_WITH]->(b:Property) "
+            "WHERE r.endpoint_key = $key "
+            "RETURN count(r) AS comparisons, "
+            "collect(DISTINCT r.verdict) AS verdicts, "
+            "collect(DISTINCT [a.name, b.name]) AS between",
+            key=LIVE_KEY,
+        ).single()
+        assert found["comparisons"] == 1
+        # The latest evidence, not the first load's.
+        assert found["verdicts"] == ["too_few_shared"]
+        # And it is the one the second load attached, between the __z nodes.
+        assert found["between"] == [sorted(_scaled_names(build, ("z",)))]
+        # Every scale's node is still there; only a relationship was removed.
+        surviving = session.run(
+            "MATCH (p:Property)-[:MEASURES]->(:Endpoint {endpoint_key: $key}) "
+            "RETURN count(p) AS properties", key=LIVE_KEY,
+        ).single()["properties"]
+        assert surviving == 6          # two columns, three scales
+
+
+def test_folding_a_comparison_leaves_another_pair_alone(live_graph):
+    """Scoped to the base pairs in the frame, like the pair-direction fix."""
+    from mmp_kg.utils import neo4j_loader
+
+    driver, settings, written = live_graph
+    other = f"{LIVE_PREFIX}other"
+    with driver.session(database=settings.neo4j_database) as session:
+        session.run(
+            "MERGE (a:Property {name: $a}) MERGE (b:Property {name: $b}) "
+            "MERGE (a)-[r:COMPARABLE_WITH]->(b) "
+            "SET r.base_start = $a, r.base_end = $b, r.endpoint_key = $key",
+            a=f"{other}-1", b=f"{other}-2", key=LIVE_KEY,
+        )
+    written.extend([f"{other}-1", f"{other}-2"])
+    frames, _ = _export([
+        _row(LIVE_ASSAYS[0], *LIVE_CLEARANCE, molregno=1),
+        _row(LIVE_ASSAYS[1], *LIVE_CLEARANCE, molregno=2),
+    ])
+    written.extend(sorted(frames["get_property_nodes"]["name"]))
+    assert neo4j_loader.fold_comparison_scales(
+        driver, frames["get_property_comparability_edges"], settings
+    ) == 0
+    with driver.session(database=settings.neo4j_database) as session:
+        assert session.run(
+            "MATCH (:Property {name: $a})-[r:COMPARABLE_WITH]->(:Property) "
+            "RETURN count(r) AS n", a=f"{other}-1",
+        ).single()["n"] == 1
 
 
 def test_the_assay_count_is_read_from_the_relationships_not_the_node(live_graph):

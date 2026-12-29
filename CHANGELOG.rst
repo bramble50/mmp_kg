@@ -61,6 +61,20 @@ What each property column measures, and the evidence for pooling two of them
   ``endpoint_pooling.json`` and are left out of the graph, where the row would
   either fail the load or attach itself to a node left by an earlier build and
   state a comparison this build did not make.
+- **One** ``COMPARABLE_WITH`` **per pair of columns, whatever scales a build
+  wrote.** The relationship carries ``base_start`` and ``base_end``, the pair of
+  property columns it compares, because which ``Property`` node a comparison
+  hangs from depends on which scales the export wrote -- a default build
+  attaches it to the unsuffixed nodes and a ``--property-scale z`` build of the
+  same columns to the ``__z`` nodes. ``MERGE`` matches between *named* nodes, so
+  loading both into one graph would otherwise leave two relationships for one
+  pair of columns, double-counted by any query and able to carry contradictory
+  verdicts. ``neo4j_loader.fold_comparison_scales`` removes the stale one
+  immediately before the frame is written, scoped to the base pairs in that
+  frame as the matched-pair direction fix is scoped to its own rows: a load
+  folds no comparison it is not itself writing. Only relationships are removed,
+  so every scale's ``Property`` node stays and the surviving comparison carries
+  the latest build's evidence rather than an average of two.
 - **Nothing counts the assays reaching an endpoint.** An ``Endpoint`` is shared
   by key across every build and ``node_query`` assigns each incoming node
   property unconditionally, so a stored count would be overwritten by whichever

@@ -567,7 +567,14 @@ relationships are the record:
     RETURN count(DISTINCT p.assay_id) AS assays
 
 The per-build figure is in ``endpoint_pooling.json``, which describes one build
-and is not overwritten by the next.
+rather than an accumulating graph.
+
+That report, like ``property_scaling.json`` and ``property_censoring.json``, is
+written to ``MMPKG_TEMP_DIR`` and **replaced by the next build that uses the
+same working directory**. Where the per-build figures are to be kept -- which is
+the point of them, since the graph deliberately holds no per-build count -- give
+each build its own ``MMPKG_TEMP_DIR``, or copy the report out before the next
+run. Nothing in the pipeline archives it.
 
 What the key does not separate
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

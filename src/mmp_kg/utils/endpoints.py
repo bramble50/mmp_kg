@@ -106,6 +106,16 @@ ASSAY_ORGANISM = "assay_organism"
 #: can group by assay without parsing the name.
 ASSAY_ID = "assay_id"
 
+#: The base property columns a ``COMPARABLE_WITH`` relationship compares, on
+#: the relationship itself. The graph holds a ``Property`` node per *scale*, so
+#: which node a comparison is attached to depends on which scales the export
+#: wrote -- and that differs between builds. These two carry the identity that
+#: does not: the pair of columns. See
+#: :func:`mmp_kg.utils.neo4j_loader.fold_comparison_scales`, which uses them to
+#: keep one comparison per base pair when builds disagree about scales.
+BASE_START = "base_start"
+BASE_END = "base_end"
+
 #: ChEMBL's assay type, on the ``Property`` node. Carried because the endpoint
 #: key does **not** separate potency assays by target -- an ``IC50`` in nM
 #: against human is one endpoint whatever protein it was measured against -- so
@@ -572,6 +582,11 @@ def _resolved_comparability(
             int((~keep).sum()), ", ".join(dropped),
         )
     out = evidence.loc[keep].copy()
+    # The base pair, kept beside the resolved endpoints rather than thrown away
+    # with them: it is the one identity of a comparison that does not move when
+    # a build writes a different set of scales.
+    out[BASE_START] = evidence.loc[keep, "start_id"]
+    out[BASE_END] = evidence.loc[keep, "end_id"]
     out["start_id"] = start.loc[keep]
     out["end_id"] = end.loc[keep]
     return out.reset_index(drop=True)
@@ -624,9 +639,9 @@ ENDPOINT_FRAME_COLUMNS: dict[str, tuple[str, ...]] = {
     ),
     "get_property_endpoint_edges": ("start_id", "end_id"),
     "get_property_comparability_edges": (
-        "start_id", "end_id", ENDPOINT_KEY, "n_shared", "verdict",
-        "pearson_r", "spearman_rho", "mean_difference", "sd_difference",
-        "median_abs_difference",
+        "start_id", "end_id", BASE_START, BASE_END, ENDPOINT_KEY, "n_shared",
+        "verdict", "pearson_r", "spearman_rho", "mean_difference",
+        "sd_difference", "median_abs_difference",
     ),
 }
 

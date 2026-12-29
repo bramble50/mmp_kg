@@ -166,6 +166,43 @@ DELETE r
 RETURN count(*) AS normalised
 """
 
+#: The relationship carrying the evidence for pooling two property columns. It
+#: is attached between ``Property`` nodes, and a ``Property`` is per *scale*, so
+#: which node a comparison hangs from depends on which scales an export wrote.
+COMPARISON_RELATIONSHIP = "COMPARABLE_WITH"
+
+#: Remove any ``COMPARABLE_WITH`` for a base pair this load is writing that is
+#: not between the nodes this load attaches it to.
+#:
+#: Needed because ``MERGE`` matches a pattern between two *named* nodes, and the
+#: names differ between builds: a default build resolves the comparison of two
+#: columns onto their unsuffixed ``Property`` nodes, while a
+#: ``--property-scale z`` build of the same columns resolves it onto their
+#: ``__z`` nodes. Loaded into one graph, the second ``MERGE`` finds no
+#: relationship to match and writes a second one, so a query counting
+#: comparisons double-counts the pair and the two can carry contradictory
+#: verdicts once the exact-value policy or the data has moved on.
+#:
+#: The base pair is the identity that does not move -- see
+#: :data:`mmp_kg.utils.endpoints.BASE_START` -- so it is what this matches on.
+#: Scoped to the pairs in the frame, like
+#: :data:`_NORMALISE_PAIR_DIRECTION`: a load folds no comparison it is not
+#: itself writing.
+#:
+#: Only relationships are deleted. Both scales' ``Property`` nodes stay exactly
+#: as they were, which is why the surviving comparison carries the latest
+#: evidence rather than a merge of two builds' figures -- averaging a
+#: correlation with a stale one would describe no dataset at all.
+_FOLD_COMPARISON_SCALES = f"""
+UNWIND $pairs AS pair
+MATCH (a:Property)-[r:{COMPARISON_RELATIONSHIP}]->(b:Property)
+WHERE r.{endpoints.BASE_START} = pair.{endpoints.BASE_START}
+  AND r.{endpoints.BASE_END} = pair.{endpoints.BASE_END}
+  AND NOT (a.name = pair.start_id AND b.name = pair.end_id)
+DELETE r
+RETURN count(r) AS folded
+"""
+
 #: Properties that both relationships of a reciprocal pair carry with different
 #: values, which is the one case where folding one into the other cannot keep
 #: both. Read-only, and run before any write, so a graph that would lose
@@ -979,6 +1016,59 @@ def normalise_pair_direction(
     return normalised
 
 
+def fold_comparison_scales(
+    driver: Driver,
+    frame: pd.DataFrame,
+    settings: Settings | None = None,
+) -> int:
+    """Leave one ``COMPARABLE_WITH`` per base pair this load is about to write.
+
+    Returns how many stale relationships were removed. Run immediately before
+    those rows are written, so a graph holding the same comparison attached to
+    another scale's ``Property`` nodes is brought to one relationship instead of
+    gaining a second beside it. This module's ``_FOLD_COMPARISON_SCALES`` says
+    why ``MERGE`` cannot do it itself, and why it is scoped to the frame.
+
+    Idempotent: a second run of the same frame finds nothing but the
+    relationship it wrote, which it does not match.
+
+    The surviving comparison is the one this load writes, carrying this build's
+    evidence. Both scales' ``Property`` nodes are untouched.
+    """
+    settings = settings or get_settings()
+    required = {"start_id", "end_id", endpoints.BASE_START, endpoints.BASE_END}
+    if frame is None or frame.empty or not required <= set(frame.columns):
+        return 0
+
+    pairs = (
+        frame[sorted(required)]
+        .astype(str)
+        .drop_duplicates()
+        .to_dict("records")
+    )
+    folded = 0
+    with driver.session(database=settings.neo4j_database) as session:
+        for start in range(0, len(pairs), settings.batch_size):
+            result = session.run(
+                _FOLD_COMPARISON_SCALES,
+                pairs=pairs[start:start + settings.batch_size],
+            )
+            folded += result.single()["folded"]
+            result.consume()
+    if folded:
+        _logger.warning(
+            "Endpoint pooling: removed %d stale %s relationship(s) attached to "
+            "another scale's Property nodes for %d base pair(s) this load "
+            "writes. A graph built with different --property-scale settings "
+            "holds the same comparison between differently named nodes, and "
+            "loading over it would otherwise have left two relationships for "
+            "one pair of columns. The surviving one carries this build's "
+            "evidence; both scales' Property nodes are unchanged.",
+            folded, COMPARISON_RELATIONSHIP, len(pairs),
+        )
+    return folded
+
+
 def _with_document_fallback(item: dict, frame: pd.DataFrame) -> pd.DataFrame:
     """Give an unattributed edge frame the reserved document key.
 
@@ -1156,6 +1246,13 @@ def load_frames(
                 # normalise_pair_direction -- so a load writes no pair it was
                 # not given and touches no pair it does not write.
                 normalise_pair_direction(driver, frame, settings)
+
+            if (item["kind"] == "edges"
+                    and item["type"] == COMPARISON_RELATIONSHIP):
+                # Also immediately before the frame is written, and also scoped
+                # to the rows in hand: a load folds no comparison it is not
+                # itself writing. See fold_comparison_scales.
+                fold_comparison_scales(driver, frame, settings)
 
             properties = list(frame.columns)
             if item["kind"] == "nodes":
