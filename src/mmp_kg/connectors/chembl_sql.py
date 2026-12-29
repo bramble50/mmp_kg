@@ -35,12 +35,21 @@ QUERIES: dict[str, str] = {
     # Assays belonging to one or more documents, restricted by assay_type.
     "assays_for_docid": """
         SELECT a.assay_id, a.doc_id, a.description, a.assay_type,
-               a.assay_organism, a.assay_strain, a.assay_cell_type
+               a.assay_organism, a.assay_strain, a.assay_cell_type,
+               a.tid, td.chembl_id AS target_chembl_id
         FROM assays a
+        LEFT JOIN target_dictionary td ON td.tid = a.tid
         WHERE a.doc_id IN :doc_ids
           AND a.assay_type IN :assay_types
     """,
     # Every measured compound for a set of assays, with its structure.
+    #
+    # The target is joined rather than taken as the raw ``tid`` alone, for the
+    # reason ``canonical_document_ids`` gives for documents: a dump's integer
+    # key is local to that dump, so ``target_chembl_id`` is what identifies a
+    # target between sources. The join is a LEFT JOIN because an assay need not
+    # name a target at all -- most ADME and physicochemical assays do not -- and
+    # an inner join would silently drop every one of their measurements.
     #
     # ``doc_id`` rides along so that each measurement knows which document it
     # came from. An assay belongs to exactly one document, so this is a plain
@@ -51,10 +60,12 @@ QUERIES: dict[str, str] = {
                act.standard_value, act.standard_units, act.standard_type,
                a.assay_id, a.doc_id, a.description, a.assay_organism,
                a.assay_strain, a.assay_cell_type, a.assay_type,
+               a.tid, td.chembl_id AS target_chembl_id,
                {_ASSAY_CONCAT}
         FROM activities act
         JOIN compound_structures cs ON act.molregno = cs.molregno
         JOIN assays a ON a.assay_id = act.assay_id
+        LEFT JOIN target_dictionary td ON td.tid = a.tid
         WHERE act.assay_id IN :assay_ids
           AND act.standard_value IS NOT NULL
           AND cs.canonical_smiles IS NOT NULL

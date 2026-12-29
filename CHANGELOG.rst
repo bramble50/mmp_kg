@@ -5,6 +5,29 @@ Changelog
 Unreleased
 ==========
 
+What the assays of an endpoint were measured against
+----------------------------------------------------
+
+- Each ``Property`` node carries the ``target_chembl_id`` of its assay, and each
+  ``Endpoint`` carries ``target_chembl_ids``, every target its assays name. The
+  canonical CHEMBL id rather than the dump's integer ``tid``, for the reason
+  ``canonical_document_ids`` gives for ``doc_id`` -- the integer key is local to
+  one dump. Empty where no assay names a target, which is the usual case for
+  ADME and physicochemical endpoints.
+- The endpoint's list **accumulates**, like a relationship's ``documents``.
+  ``node_query`` previously assigned every node property unconditionally, so a
+  build naming one target overwrote a build that had found two: verified
+  against a live server, an endpoint written with two targets and then with one
+  read back as having one. ``ACCUMULATING_NODE_PROPERTIES`` is the node-side
+  counterpart of the existing relationship list.
+- ``assays_for_docid`` and ``assay_compounds_for_assay_ids`` join
+  ``target_dictionary``. A LEFT JOIN, because most ADME and physicochemical
+  assays name no target and an inner join would silently drop every one of
+  their measurements.
+- The fixture builder populates ``tid`` and the ``target_dictionary`` table it
+  points into, from the REST assay payload's ``target_chembl_id``. The column
+  was previously written NULL on every row, so no test exercised a real target.
+
 Ranking candidate documents, and testing whether their assays may be pooled
 ---------------------------------------------------------------------------
 

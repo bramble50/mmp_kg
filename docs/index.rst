@@ -553,6 +553,44 @@ before the properties file is pivoted. Those comparisons stay in
 statement about the build, and are left out of the graph, where the row would
 either fail the load or attach itself to a node left by an earlier build.
 
+What the assays were measured against
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The three fields of an endpoint key can be read off any one of its columns,
+because every column under the key agrees on them by construction. The target
+cannot: the key says what was measured and in what units, and nothing about
+what it was measured *against*. Across the 23 candidate documents of ChEMBL 37,
+24 of 193 endpoints pool assays naming more than one target, and
+``ic50|nm|homo sapiens`` alone spans 44 of them. It is not only the potency
+assays -- 6 of those 24 are wholly ``assay_type`` ``A``.
+
+So each ``Property`` carries the ``target_chembl_id`` of its own assay, where
+there is exactly one and no ambiguity, and the ``Endpoint`` carries
+``target_chembl_ids``, the list of those its assays name. The canonical CHEMBL
+id rather than the dump's integer ``tid``, for the reason
+``canonical_document_ids`` gives for ``doc_id`` -- the integer key is local to
+one dump, so a graph built from two of them could not agree about a target.
+Empty where no assay names one, which is the usual case for ADME and
+physicochemical endpoints: ChEMBL points those at a placeholder target
+(``CHEMBL612558``, "ADMET") or at none.
+
+.. code-block:: cypher
+
+    MATCH (p:Property)-[:MEASURES]->(e:Endpoint)
+    WHERE size(e.target_chembl_ids) > 1
+    RETURN e.endpoint_key, e.target_chembl_ids,
+           collect(DISTINCT p.target_chembl_id) AS per_assay
+
+The list **accumulates**, like a relationship's ``documents`` and for the same
+reason. An ``Endpoint`` is keyed on its endpoint key alone, so every build
+measuring that endpoint writes the same node, while the targets belong to the
+assays. Stored flat it was overwritten: verified against a live server, an
+endpoint written by a build whose assays named two targets and then by one
+naming a single target read back as having that one, so the graph claimed a
+single-target endpoint where three assays across two documents named two. How
+many there are is ``size(e.target_chembl_ids)`` at read time rather than a
+stored count, for the same reason the assay count is not stored.
+
 Nothing counts the assays reaching an endpoint, because an ``Endpoint`` is shared
 by key across every build and ``node_query`` assigns each incoming node property
 unconditionally: a stored count would be overwritten by whichever document was

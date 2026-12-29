@@ -124,6 +124,38 @@ BASE_END = "base_end"
 #: on what the key does not do.
 ASSAY_TYPE = "assay_type"
 
+#: ChEMBL's target, on the ``Property`` node and -- conditionally -- on the
+#: ``Endpoint``. The canonical CHEMBL id rather than the dump's integer ``tid``,
+#: for the reason ``canonical_document_ids`` in
+#: :mod:`mmp_kg.connectors.chembl_sql` gives for documents -- the integer key is
+#: local to one dump, so it identifies nothing between sources.
+#:
+#: An assay names at most one target, so this is unambiguous on a ``Property``.
+#: An ``Endpoint`` pools assays and they need not agree, so see
+#: :func:`endpoint_targets` for what it means there.
+TARGET_CHEMBL_ID = "target_chembl_id"
+
+#: Every target the assays of one endpoint name, on the ``Endpoint`` node --
+#: a list, and an **accumulating** one, see
+#: :data:`mmp_kg.utils.neo4j_loader.ACCUMULATING_NODE_PROPERTIES`.
+#:
+#: A list rather than a scalar because an endpoint pools assays and they need
+#: not have been measured against the same thing. Measured on the 23 candidate
+#: documents of ChEMBL 37, 24 of 193 endpoints pool assays naming more than one
+#: target, and ``ic50|nm|homo sapiens`` alone spans 44 of them. It is not only
+#: the potency assays -- 6 of those 24 are wholly ``assay_type`` ``A``.
+#:
+#: Accumulating because the node is keyed on the endpoint key alone and so is
+#: shared by every build measuring it, while the targets belong to the assays.
+#: A flat value would let a build naming one target overwrite a build that
+#: found two. Empty where no assay names a target, which is the usual case for
+#: ADME and physicochemical endpoints -- an empty list, never a null, which
+#: would delete what the graph holds.
+#:
+#: How many there are is ``size(e.target_chembl_ids)`` at read time rather than
+#: a stored count, for the reason the assay count is not stored either.
+TARGET_CHEMBL_IDS = "target_chembl_ids"
+
 #: Separator between the three fields of :func:`endpoint_key`. Not a character
 #: :func:`mmp_kg.utils.property_scaling.sanitise_property_name` leaves in a
 #: property name, so an endpoint key cannot be confused with one, and not a
@@ -177,6 +209,38 @@ def normalise_field(value) -> str:
     return text.replace(KEY_SEPARATOR, "/").casefold()
 
 
+def _target_field(value) -> str:
+    """One assay's target, as the ``Property`` node spells it.
+
+    Like :func:`normalise_field` but without case folding, for the reason given
+    at :data:`TARGET_CHEMBL_ID` -- this is an identifier.
+    """
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return UNKNOWN
+    text = " ".join(str(value).split())
+    return text.replace(KEY_SEPARATOR, "/") if text else UNKNOWN
+
+
+def endpoint_targets(columns: Sequence[AssayColumn]) -> list[str]:
+    """Every target this build's assays for one endpoint name, sorted.
+
+    The value for :data:`TARGET_CHEMBL_IDS` on the ``Endpoint`` node.
+
+    An endpoint is a pool of assays, and the three fields of its key say nothing
+    about what the assays were measured *against*. So, unlike the type, units
+    and organism, the target cannot be read off any one of them -- there is no
+    representative column, and taking the first would label the endpoint with
+    one of its assays' targets and read exactly like an endpoint whose assays
+    agree.
+
+    Empty where no assay names a target. Assays that name none contribute
+    nothing rather than a sentinel -- an endpoint where one assay names a
+    target and another is silent names one target, not one target and an
+    unknown.
+    """
+    return sorted({c.target for c in columns if c.target != UNKNOWN})
+
+
 def endpoint_key(
     standard_type, standard_units, assay_organism
 ) -> str:
@@ -201,6 +265,7 @@ class AssayColumn:
     standard_units: str
     assay_organism: str
     assay_type: str
+    target: str
     endpoint: str
 
     def as_properties(self) -> dict[str, str]:
@@ -211,6 +276,7 @@ class AssayColumn:
             STANDARD_UNITS: self.standard_units,
             ASSAY_ORGANISM: self.assay_organism,
             ASSAY_TYPE: self.assay_type,
+            TARGET_CHEMBL_ID: self.target,
             ENDPOINT_KEY: self.endpoint,
         }
 
@@ -254,7 +320,8 @@ class BuildEndpoints:
         # sentinel where it does not, rather than being required: a caller that
         # built the frame itself, as several tests do, should still get the
         # decomposition it can have.
-        wanted = sorted(required | ({"assay_type"} & set(assay_data.columns)))
+        optional = {"assay_type", "target_chembl_id"} & set(assay_data.columns)
+        wanted = sorted(required | optional)
         seen = assay_data[wanted].drop_duplicates()
         for row in seen.itertuples(index=False):
             name = property_scaling.sanitise_property_name(row.assay_concat)
@@ -267,6 +334,10 @@ class BuildEndpoints:
                 standard_units=normalise_field(row.standard_units),
                 assay_organism=normalise_field(row.assay_organism),
                 assay_type=normalise_field(getattr(row, "assay_type", None)),
+                # Case is *not* folded -- a CHEMBL id is an identifier, not a
+                # free-text field that depositors spell several ways, and
+                # folding it would stop it matching ChEMBL's own spelling.
+                target=_target_field(getattr(row, "target_chembl_id", None)),
                 endpoint=endpoint_key(
                     row.standard_type, row.standard_units, row.assay_organism
                 ),
@@ -475,17 +546,25 @@ def attach(
         return frames
 
     grouped = endpoints.by_endpoint()
+    endpoint_rows = []
+    for endpoint, names in sorted(grouped.items()):
+        # The first column represents the endpoint for the three fields that
+        # *are* the key -- every column under it agrees on those by
+        # construction. The target is not one of them, so it is resolved over
+        # all of them: see :func:`endpoint_targets`.
+        endpoint_rows.append({
+            ENDPOINT_KEY: endpoint,
+            STANDARD_TYPE: endpoints.columns[names[0]].standard_type,
+            STANDARD_UNITS: endpoints.columns[names[0]].standard_units,
+            ASSAY_ORGANISM: endpoints.columns[names[0]].assay_organism,
+            TARGET_CHEMBL_IDS: endpoint_targets(
+                [endpoints.columns[name] for name in names]
+            ),
+        })
     frames["get_endpoint_nodes"] = pd.DataFrame(
-        [
-            {
-                ENDPOINT_KEY: endpoint,
-                STANDARD_TYPE: endpoints.columns[names[0]].standard_type,
-                STANDARD_UNITS: endpoints.columns[names[0]].standard_units,
-                ASSAY_ORGANISM: endpoints.columns[names[0]].assay_organism,
-            }
-            for endpoint, names in sorted(grouped.items())
-        ],
-        columns=[ENDPOINT_KEY, STANDARD_TYPE, STANDARD_UNITS, ASSAY_ORGANISM],
+        endpoint_rows,
+        columns=[ENDPOINT_KEY, STANDARD_TYPE, STANDARD_UNITS, ASSAY_ORGANISM,
+                 TARGET_CHEMBL_IDS],
     )
 
     properties = frames.get("get_property_nodes")
@@ -620,7 +699,8 @@ def _annotate_properties(
     for field, default in (
         (ASSAY_ID, UNKNOWN), (STANDARD_TYPE, UNKNOWN),
         (STANDARD_UNITS, UNKNOWN), (ASSAY_ORGANISM, UNKNOWN),
-        (ASSAY_TYPE, UNKNOWN), (ENDPOINT_KEY, UNKNOWN),
+        (ASSAY_TYPE, UNKNOWN), (TARGET_CHEMBL_ID, UNKNOWN),
+        (ENDPOINT_KEY, UNKNOWN),
     ):
         properties[field] = [
             endpoints.columns[base].as_properties()[field]
@@ -636,6 +716,7 @@ def _annotate_properties(
 ENDPOINT_FRAME_COLUMNS: dict[str, tuple[str, ...]] = {
     "get_endpoint_nodes": (
         ENDPOINT_KEY, STANDARD_TYPE, STANDARD_UNITS, ASSAY_ORGANISM,
+        TARGET_CHEMBL_IDS,
     ),
     "get_property_endpoint_edges": ("start_id", "end_id"),
     "get_property_comparability_edges": (
