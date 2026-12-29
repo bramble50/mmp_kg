@@ -381,6 +381,9 @@ def _populate(
         [(mol_pk[m], m) for m in smiles],
     )
 
+    # Decided once, for the whole build, because activity_id is one key space.
+    have_ids = _identifiers_available(records)
+
     measurements = 0
     for record in records:
         doc = record.document
@@ -398,7 +401,7 @@ def _populate(
               a.get("assay_strain"), a.get("assay_cell_type"), None, None, None)
              for a in record.assays],
         )
-        rows = _activity_rows(record, smiles, assay_pk, mol_pk)
+        rows = _activity_rows(record, smiles, assay_pk, mol_pk, have_ids)
         con.executemany(
             "INSERT INTO activities (activity_id, assay_id, doc_id, molregno, standard_relation,"
             " standard_value, standard_units, standard_type, standard_flag, pchembl_value)"
@@ -441,30 +444,49 @@ def _structures(records: list[DocumentRecord]) -> dict[str, str]:
     return smiles
 
 
+def _identifiers_available(records: list[DocumentRecord]) -> bool:
+    """Whether every activity in the *build* carries ChEMBL's own activity_id.
+
+    The question has to be asked of the whole build, not of one document at a
+    time. ``activity_id`` is the primary key of a single table, so a build that
+    numbered one document's rows from 1 and took another's real identifiers
+    would collide the moment a real identifier happened to be small: an
+    unnumbered first document generating 1, and a second document carrying the
+    real activity 1, failed the insert with a UNIQUE constraint. Numbering is
+    therefore all or nothing across the build, for the same reason it is all or
+    nothing within a document.
+    """
+    acts = [a for record in records for a in record.activities]
+    with_ids = sum(a.get("activity_id") is not None for a in acts)
+    if acts and 0 < with_ids < len(acts):
+        raise RuntimeError(
+            f"{with_ids} of {len(acts)} activities across this build carry an "
+            f"activity_id. Numbering the rows would replace the real "
+            f"identifiers on the rest, and keeping both would risk a "
+            f"collision, so neither is safe; the payload is not what this "
+            f"builder expects."
+        )
+    have_ids = bool(acts) and with_ids == len(acts)
+    if acts and not have_ids:
+        print("  note: no activity_id in the payload; numbering rows instead",
+              file=sys.stderr)
+    return have_ids
+
+
 def _activity_rows(
     record: DocumentRecord,
     smiles: dict[str, str],
     assay_pk: dict[str, int],
     mol_pk: dict[str, int],
+    have_ids: bool,
 ) -> list[tuple]:
-    """One document's activity rows, keyed as the dump keys them."""
+    """One document's activity rows, keyed as the dump keys them.
+
+    ``have_ids`` is decided for the whole build by
+    :func:`_identifiers_available`, because the fallback numbering and a real
+    identifier share one key space.
+    """
     acts = record.activities
-    # Prefer ChEMBL's own activity_id, so that a row carries the same key
-    # whatever order the API paged it in, and two fixtures cannot give the same
-    # key to different measurements. Fall back to numbering only if the payload
-    # has no activity_id at all -- never a mixture, which could collide.
-    with_ids = sum(a.get("activity_id") is not None for a in acts)
-    have_ids = with_ids == len(acts)
-    if acts and 0 < with_ids < len(acts):
-        raise RuntimeError(
-            f"{with_ids} of {len(acts)} activities carry an activity_id. "
-            f"Numbering the rows would replace the real identifiers on the "
-            f"rest, and keeping both would risk a collision, so neither is "
-            f"safe; the payload is not what this builder expects."
-        )
-    if not have_ids:
-        print("  note: no activity_id in the payload; numbering rows instead",
-              file=sys.stderr)
     rows = []
     for i, a in enumerate(acts, start=1):
         mid = a.get("molecule_chembl_id")

@@ -563,3 +563,58 @@ def test_the_same_document_twice_is_refused(builder, monkeypatch, tmp_path):
     with pytest.raises(SystemExit):
         _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL10")
     assert not output.exists()
+
+
+def test_a_document_without_identifiers_beside_one_with_them_is_refused(
+    builder, monkeypatch, tmp_path
+):
+    """Numbering is all or nothing across the build, not per document.
+
+    ``activity_id`` is one table's primary key. An unnumbered first document
+    generating 1, beside a second document carrying the real activity 1, failed
+    ``_populate`` with ``IntegrityError: UNIQUE constraint failed``. The
+    availability of identifiers is therefore decided for the whole build, with
+    the same refusal a mixture within one document already got.
+    """
+    def unnumbered(assay, molecule, value):
+        row = _measurement(1, assay, molecule, value)
+        del row["activity_id"]
+        return row
+
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {"assays": [_assay("CHEMBL101")],
+                     "activities": [unnumbered("CHEMBL101", "CHEMBL1", 1.0),
+                                    unnumbered("CHEMBL101", "CHEMBL2", 2.0)]},
+        # Real identifiers, and 1 is among them -- which is what the fallback
+        # numbering of the first document would have generated.
+        "CHEMBL20": {"assays": [_assay("CHEMBL201")],
+                     "activities": [_measurement(1, "CHEMBL201", "CHEMBL3", 3.0),
+                                    _measurement(2, "CHEMBL201", "CHEMBL4", 4.0)]},
+    })
+    output = tmp_path / "fixture.db"
+    with pytest.raises(RuntimeError, match="across this build carry an activity_id"):
+        _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL20")
+
+
+def test_the_order_of_the_documents_does_not_change_the_refusal(
+    builder, monkeypatch, tmp_path
+):
+    """The numbered document second is the same build, and the same refusal.
+
+    Asking the question per document made the answer depend on which document
+    was asked first; asking it of the build cannot.
+    """
+    def unnumbered(assay, molecule, value):
+        row = _measurement(1, assay, molecule, value)
+        del row["activity_id"]
+        return row
+
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {"assays": [_assay("CHEMBL101")],
+                     "activities": [_measurement(1, "CHEMBL101", "CHEMBL1", 1.0)]},
+        "CHEMBL20": {"assays": [_assay("CHEMBL201")],
+                     "activities": [unnumbered("CHEMBL201", "CHEMBL3", 3.0)]},
+    })
+    output = tmp_path / "fixture.db"
+    with pytest.raises(RuntimeError, match="across this build carry an activity_id"):
+        _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL20")

@@ -55,6 +55,17 @@ Loading several documents, and measuring what it costs
   same order as the store, not pruned while a load runs, and under the same
   directory as the ``system`` database's own logs, which is why ``store_size``
   reports both per database.
+- **Identifier availability is decided for the whole build**, not per document.
+  ``activity_id`` is one table's primary key, so an unnumbered first document
+  numbering from 1, beside a second document carrying the real activity 1,
+  failed the insert with a UNIQUE constraint. A build mixing the two is now
+  refused, with the same reasoning that already refused a mixture inside a
+  single document.
+- The growth in censored relationships is **attributed to what the columns
+  censored, not to what they never measured**. A compound a column never tested
+  is in neither ``measured`` nor ``censored_only``, so ``blocked_pairs``
+  excludes its pairs; the measured rise tracks the censored-only compounds and
+  the columns holding them, which the build's censoring report records.
 
 Censored pairs reach the graph
 ------------------------------

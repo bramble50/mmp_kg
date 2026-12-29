@@ -656,9 +656,21 @@ is the term that decides how large a build can be, and it grows with the number
 of *assays* loaded, not with the number of compounds.
 
 **The censored relationships grow faster still** -- 45,792 to 474,886, 10.4
-times -- because they too are per (rule environment, property), and a column
-most of the build's compounds were never tested in contributes a transformation
-whose every candidate pair is blocked.
+times. They too are per (rule environment, property), but what drives the extra
+growth is which compounds a column *censored*, not which it never measured: a
+compound the column never tested is in neither ``measured`` nor
+``censored_only``, so :func:`~mmp_kg.utils.censored_edges.blocked_pairs`
+excludes its pairs entirely. The build's own censoring report gives the
+mechanism: columns holding at least one censored-only compound went 15, 41, 80
+across the three builds, the censored-only compounds in them 2,183, 4,167,
+7,188, and the pair rows blocked by censoring 52,356, 234,330, 552,564 -- a
+10.6-fold rise that tracks the 10.4-fold rise in the relationships. The largest
+single contributors are columns where the censored-only compounds *outnumber*
+the measured ones, such as a solubility assay with 169 against 92 and a rat
+half-life assay with 178 against 90, each blocking around 31,000 and 28,000
+pair rows. A column's contribution scales with the product of its two counts,
+so one assay that mostly reports detection limits costs more than many that
+report none.
 
 **The Neo4j load is the cost**, 84% of the third build's wall clock, and its
 cost per relationship worsens as the store grows: 205 microseconds per
