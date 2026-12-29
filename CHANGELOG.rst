@@ -5,6 +5,88 @@ Changelog
 Unreleased
 ==========
 
+Ranking candidate documents, and testing whether their assays may be pooled
+---------------------------------------------------------------------------
+
+- **New tool** ``tools/rank_candidate_documents.py``, which ranks the documents
+  of a ChEMBL SQLite dump as candidates for expanding a build. Analysis only:
+  it writes CSV and changes nothing about the graph or the pipeline. Three
+  stages, separate because their costs differ by orders of magnitude.
+  ``rank`` is one grouped pass over ``docs``/``assays``/``activities``, giving
+  compounds per assay, ``doc_type``, distinct property types, the censoring
+  rate and the compound overlap with the documents already loaded. ``compare``
+  pairs up assays that measure the same quantity and reports whether they
+  agree. ``pairs`` fragments and indexes a document's compounds with mmpdb and
+  counts the matched pairs that actually form.
+- **The censoring rate is counted by the repository's own definition**, not a
+  second one: the tool imports ``BELOW`` and ``ABOVE`` from
+  ``mmp_kg.utils.censoring``, so ``<<`` and ``>>`` count and ``~`` and ``!=``
+  do not. A ranking that drew its own line would report a rate the build does
+  not recognise.
+- **The** ``docs`` **identifier column is read from the database rather than
+  assumed.** The published ChEMBL 37 schema documentation names it
+  ``chembl_id``; ``tools/build_test_fixture.py`` names it
+  ``document_chembl_id``, after the REST API field it is built from. ``source``
+  and ``assays.src_id`` exist only in the full dump, so the depositor columns
+  report empty against the fixture instead of failing the query.
+- **An assay pair with no shared compounds still gets a row** in the
+  comparability table, carrying ``n_shared = 0`` and no statistics. Those rows
+  are what says whether pooling-on-evidence is possible at all; dropping them
+  would make a thin overlap look like no candidate pairs, which is a different
+  and far more encouraging statement.
+- Bounded measurements are left out of the comparison. A ``<3`` and a ``3`` are
+  not two measurements that can be compared, and letting the limit stand in for
+  a value is the imputation this repository refuses to perform.
+- Replicates are averaged per ``(column, compound)`` before any statistic, so a
+  compound measured twice in one assay does not weigh twice. The column, not
+  the assay, is the unit: an assay recording two ``standard_type`` values makes
+  two columns, as it does in the build, rather than one average of two
+  different quantities under whichever label came first.
+- **A report is never written over the tool's input.** ``--output`` naming
+  ``--chembl-db`` truncated the ChEMBL dump and replaced it with CSV while
+  reporting success; a read-only connection does not protect the file from a
+  separate write to the same name. The output is checked against the input's
+  device and inode, so a symlink, a hard link or a second spelling of the file
+  is caught, and it is checked before the run reads anything rather than after
+  ``pairs`` has fragmented for hours.
+- ``compounds_per_assay`` **is the mean distinct-compound count of an assay in
+  the document**, not the document's distinct compounds over its assay count.
+  The old figure fell as assays shared compounds, so two assays measuring the
+  same 100 compounds scored 50 and read as thin coverage when coverage was
+  complete. The ratio is kept beside it as
+  ``compounds_per_document_assay_ratio``, which is what it always measured:
+  how much the panel overlaps.
+- **The comparability statistics apply the build's exactness policy**, keeping
+  ``=``, NULL and empty and failing closed on anything else. They previously
+  excluded bounds only, so ``~`` and ``!=`` were averaged in as measurements --
+  which is the right rule for the censoring *rate* and the wrong one for a
+  correlation that claims to describe what the build indexed.
+- **Candidate columns are enumerated before the exactness filter.** A column
+  whose values are all censored is a real column with no usable measurement,
+  and is now reported with ``n_shared = 0``; filtering first dropped it and its
+  pairs, raising the apparent share of candidate pairs that can be tested.
+- **The uninstalled fallback is as strict as the installed guard.**
+  ``path_identity`` is imported from the package; its fallback, for running the
+  tool from a checkout, compared resolved path strings, which is not an
+  identity. Two hard links to one database resolved to different names, so the
+  output guard accepted the input under another name and the write truncated
+  it -- the guard was weakest exactly where the package was not available. The
+  fallback now stats the file for device and inode, as the real one does.
+- **The two paths strip one shared set of characters**, derived from the
+  Unicode tables. SQLite's ``TRIM`` strips only what it is handed, so a set
+  naming the ASCII controls left a relation padded with U+00A0 looking like
+  neither an exact value nor a bound in SQL, while ``.str.strip()`` read it as
+  exact -- the same tool giving two answers.
+- **Relations are stripped before they are classified**, as
+  ``split_censored_measurements`` strips. A relation recorded as ``" = "`` is
+  an exact measurement to the build; it was read as inexact here, so an assay's
+  measurements silently vanished from the comparison, and a padded bound was
+  not counted as censored.
+- ``--chembl-db``, ``--assay-type`` and ``-o`` are **declared on each
+  subcommand**, so the documented commands run. They were on the root parser
+  only, while every usage example put them after the subcommand, so each
+  exited with ``unrecognized arguments``.
+
 Loading several documents, and measuring what it costs
 ------------------------------------------------------
 
