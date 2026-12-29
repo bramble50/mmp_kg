@@ -711,6 +711,11 @@ A relation is stripped of whitespace before either question is asked, because
 ``split_censored_measurements`` strips before classifying. A value recorded as
 ``" = "`` is an exact measurement to the build, and a tool that read it as
 anything else would report a different dataset from the one that gets indexed.
+The SQL and the pandas path share one set of characters to strip, derived from
+the Unicode tables rather than listed by hand: ``TRIM`` strips only what it is
+given, so naming the ASCII controls alone left a relation padded with U+00A0
+looking like neither an exact value nor a bound in SQL while pandas read it as
+exact. Two paths with two policies is the defect, whatever either policy says.
 
 The unit of comparison is the column the build would make, keyed on the assay
 *and* the endpoint. An assay that records two ``standard_type`` values makes

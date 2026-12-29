@@ -72,6 +72,11 @@ Ranking candidate documents, and testing whether their assays may be pooled
   output guard accepted the input under another name and the write truncated
   it -- the guard was weakest exactly where the package was not available. The
   fallback now stats the file for device and inode, as the real one does.
+- **The two paths strip one shared set of characters**, derived from the
+  Unicode tables. SQLite's ``TRIM`` strips only what it is handed, so a set
+  naming the ASCII controls left a relation padded with U+00A0 looking like
+  neither an exact value nor a bound in SQL, while ``.str.strip()`` read it as
+  exact -- the same tool giving two answers.
 - **Relations are stripped before they are classified**, as
   ``split_censored_measurements`` strips. A relation recorded as ``" = "`` is
   an exact measurement to the build; it was read as inexact here, so an assay's

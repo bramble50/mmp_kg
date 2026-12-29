@@ -100,17 +100,36 @@ CENSORING_RELATIONS = tuple(sorted(BELOW | ABOVE))
 #: these statistics is to say whether the *build's* measurements agree.
 EXACT_SQL_RELATIONS = tuple(sorted(EXACT_RELATIONS)) + ("",)
 
-#: Trims a relation the way the build does before classifying it. pandas
-#: ``.str.strip()`` removes every kind of whitespace, so the SQL has to name
-#: them rather than rely on ``TRIM``, which strips spaces alone. A relation
-#: recorded as " = " is an exact measurement to
-#: ``split_censored_measurements`` and has to be one here.
-_TRIM_CHARS = " \t\n\r\f\v"
+#: Every character :meth:`str.strip` removes, which is what the build's
+#: ``.str.strip()`` removes before classifying a relation. SQLite's ``TRIM``
+#: takes the characters to strip and defaults to the space alone, so the set
+#: has to be handed to it; naming only the ASCII controls left a relation
+#: padded with U+00A0 looking like neither an exact value nor a bound to the
+#: SQL, while pandas read it as exact. One set, used by both paths, is the
+#: only way the two cannot disagree. Derived rather than guessed -- see
+#: ``test_the_whitespace_set_is_exactly_what_str_strip_strips``, which rebuilds
+#: it from the Unicode tables so it cannot drift.
+WHITESPACE = (
+    "\t\n\x0b\x0c\r\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009"
+    "\u200a\u2028\u2029\u202f\u205f\u3000"
+)
 
 
 def _trimmed(column: str) -> str:
-    """SQL that strips the whitespace ``str.strip()`` would."""
-    return f"TRIM({column}, '{_TRIM_CHARS}')"
+    """SQL that strips exactly the characters :meth:`str.strip` would.
+
+    The set is embedded rather than bound, because the two call sites build
+    their parameters positionally and a parameter here would have to be
+    threaded through both in the right order. It contains no quote -- which
+    the test asserts -- so the literal cannot be malformed by it.
+    """
+    return f"TRIM({column}, '{WHITESPACE}')"
+
+
+def _strip(values: pd.Series) -> pd.Series:
+    """Strip a relation column the way the SQL strips it."""
+    return values.astype("string").str.strip(WHITESPACE)
 
 
 #: Joins the fields of a column's identity into one key. Any separator is a
@@ -452,7 +471,7 @@ def comparability(frame: pd.DataFrame, min_overlap: int = 5) -> pd.DataFrame:
         exact = filled
     else:
         # Stripped first, as the build strips: " = " is an exact measurement.
-        stripped = relation.astype("string").str.strip()
+        stripped = _strip(relation)
         exact = filled[stripped.isna() | stripped.isin(EXACT_SQL_RELATIONS)]
     # One value per (column, compound): replicates are averaged, as the build
     # does, so a compound measured twice does not weigh twice here.

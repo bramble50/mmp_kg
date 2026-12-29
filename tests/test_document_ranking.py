@@ -812,7 +812,16 @@ def test_a_padded_relation_is_classified_as_the_build_classifies_it(
           "activities": [
               {"molregno": m, "standard_relation": " = ",
                "standard_value": float(m)} for m in range(1, 8)
+          ] + [
+              # A nonbreaking space is whitespace to str.strip, and so to the
+              # build; SQLite's TRIM does not strip it unless told to.
+              {"molregno": m, "standard_relation": "\u00a0=\u00a0",
+               "standard_value": float(m)} for m in range(8, 12)
           ] + [{"molregno": 99, "standard_relation": "\t<\n",
+                "standard_value": 1.0},
+               {"molregno": 97, "standard_relation": "\u00a0<\u00a0",
+                "standard_value": 1.0},
+               {"molregno": 96, "standard_relation": "\u3000>\u3000",
                 "standard_value": 1.0},
                {"molregno": 98, "standard_relation": "   ",
                 "standard_value": 2.0}]}],
@@ -821,7 +830,7 @@ def test_a_padded_relation_is_classified_as_the_build_classifies_it(
         con, 2, "CHEMBL2",
         [{"assay_id": 20, "assay_type": "A", "standard_type": "CL",
           "activities": [{"molregno": m, "standard_value": float(m)}
-                         for m in range(1, 8)]}],
+                         for m in range(1, 12)]}],
     )
     con.close()
 
@@ -830,17 +839,37 @@ def test_a_padded_relation_is_classified_as_the_build_classifies_it(
     # The padded equals and the whitespace-only relation are exact; the padded
     # bound is not.
     exact = ranker.measurement_frame(schema, ("A",), None, exact_only=True)
-    assert 99 not in set(exact["molregno"])
+    assert {99, 97, 96}.isdisjoint(set(exact["molregno"]))
     assert 98 in set(exact["molregno"])
-    assert sorted(exact[exact["assay_id"] == 10]["molregno"]) == [1, 2, 3, 4, 5, 6, 7, 98]
-    # And the censoring rate counts the padded bound.
+    assert sorted(exact[exact["assay_id"] == 10]["molregno"]) == [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 98
+    ]
+    # And the censoring rate counts all three padded bounds, whatever the
+    # padding: an ASCII control, a nonbreaking space, an ideographic space.
     ranking = ranker.rank_documents(schema, ("A",), 0, ())
-    assert ranking.set_index("document").loc["CHEMBL1", "censored"] == 1
-    # The comparison sees all seven shared compounds, not none of them.
+    assert ranking.set_index("document").loc["CHEMBL1", "censored"] == 3
+    # The comparison sees every shared compound, not none of them, and the two
+    # paths agree on how many -- which is the point of one shared set.
     frame = ranker.comparability(
         ranker.measurement_frame(schema, ("A",), None, exact_only=False)
     )
     con.close()
     assert len(frame) == 1
-    assert frame.iloc[0]["n_shared"] == 7
+    assert frame.iloc[0]["n_shared"] == 11
     assert frame.iloc[0]["pearson_r"] == 1.0
+
+
+def test_the_whitespace_set_is_exactly_what_str_strip_strips(ranker):
+    """Derived from the Unicode tables, not guessed, and kept in step with them.
+
+    SQLite's ``TRIM`` has to be handed the characters to strip, so the set is
+    written out rather than implied. If a future Python treats another
+    character as whitespace, the build's ``.str.strip()`` would strip it and
+    this constant would not, and the two paths would quietly disagree again --
+    which is the defect this set replaced.
+    """
+    derived = "".join(c for c in map(chr, range(0x110000)) if c.isspace())
+    assert ranker.WHITESPACE == derived
+    # Embedded in the SQL as a literal, so it must not contain a quote.
+    assert "'" not in ranker.WHITESPACE
+    assert '"' not in ranker.WHITESPACE
