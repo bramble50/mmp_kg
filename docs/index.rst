@@ -620,25 +620,25 @@ failing the query.
 What the ranking reports
 ------------------------
 
-====================== =====================================================
-Column                 Criterion
-====================== =====================================================
+======================= ====================================================
+Column                  Criterion
+======================= ====================================================
 ``compounds_per_assay`` Matched-pair analysis needs many compounds on *one*
-                       protocol. 5,000 compounds across 15 assays beats
-                       5,000 across 400.
-``doc_type``           A deposited ``DATASET`` carries one depositor's
-                       calibration; assays extracted from a publication
-                       carry that paper's.
-``property_types``     A coherent panel of endpoints rather than a single
-                       measurement.
-``censored``,          Bounded measurements, counted by the same definition
-``censored_pct``       the build uses — see `Censored measurements`_, and
-                       note that ``~`` and ``!=`` are excluded, being
-                       inexact without being bounds.
-``shared_compounds``   Compounds in common with the documents already
-                       loaded. Needed to join two datasets at all, and the
-                       only thing that makes pooling testable.
-====================== =====================================================
+                        protocol. 5,000 compounds across 15 assays beats
+                        5,000 across 400.
+``doc_type``            A deposited ``DATASET`` carries one depositor's
+                        calibration; assays extracted from a publication
+                        carry that paper's.
+``property_types``      A coherent panel of endpoints rather than a single
+                        measurement.
+``censored``,           Bounded measurements, counted by the same definition
+``censored_pct``        the build uses — see `Censored measurements`_, and
+                        note that ``~`` and ``!=`` are excluded, being
+                        inexact without being bounds.
+``shared_compounds``    Compounds in common with the documents already
+                        loaded. Needed to join two datasets at all, and the
+                        only thing that makes pooling testable.
+======================= ====================================================
 
 The sixth criterion, **structural relatedness**, cannot be answered in SQL: a
 document of 5,000 unrelated screening hits yields almost no matched pairs, and

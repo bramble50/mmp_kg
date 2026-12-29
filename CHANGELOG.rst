@@ -6,7 +6,7 @@ Unreleased
 ==========
 
 Ranking candidate documents, and testing whether their assays may be pooled
---------------------------------------------------------------------------
+---------------------------------------------------------------------------
 
 - **New tool** ``tools/rank_candidate_documents.py``, which ranks the documents
   of a ChEMBL SQLite dump as candidates for expanding a build. Analysis only:
