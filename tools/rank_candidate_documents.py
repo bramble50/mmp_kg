@@ -64,14 +64,34 @@ import pandas as pd
 # ranking compares two different numbers. See mmp_kg.utils.censoring.
 try:
     from mmp_kg.utils.censoring import ABOVE, BELOW
+    from mmp_kg.utils.mmpdb_utils import EXACT_RELATIONS, path_identity
 except ImportError:  # pragma: no cover - the tool still runs uninstalled
     BELOW = frozenset({"<", "<=", "<<"})
     ABOVE = frozenset({">", ">=", ">>"})
+    EXACT_RELATIONS = frozenset({"="})
+
+    def path_identity(path):
+        return ("path", Path(path).expanduser().resolve())
 
 #: Bounded relations, as the repository defines them. Note that ``~`` and
 #: ``!=`` are *not* here -- they are inexact but not bounds, and counting them as
-#: censoring blames censoring for data it did not cost.
+#: censoring blames censoring for data it did not cost. This is what the
+#: *censoring rate* counts.
 CENSORING_RELATIONS = tuple(sorted(BELOW | ABOVE))
+
+#: What an *exact* measurement is, which is a narrower question than what a
+#: bound is. ``split_censored_measurements`` keeps only ``=`` and a null or
+#: empty relation; everything else, ``~`` and ``!=`` included, fails closed and
+#: never reaches a property column. The comparability statistics have to use
+#: this policy and not the censoring one: a correlation drawn through a ``~``
+#: row describes numbers the build never indexed, and the whole purpose of
+#: these statistics is to say whether the *build's* measurements agree.
+EXACT_SQL_RELATIONS = tuple(sorted(EXACT_RELATIONS)) + ("",)
+
+#: Joins the fields of a column's identity into one key. Any separator is a
+#: guess about what the fields cannot contain; this one only has to make the
+#: grouping unambiguous within a single run, not to survive a round trip.
+KEY_SEPARATOR = "|"
 
 #: The document the current build uses, and the profile a candidate is
 #: measured against.
@@ -179,6 +199,15 @@ def rank_documents(
     ``shared_compounds``, computed against ``reference``. Criterion 4 -- the
     measured matched-pair yield -- cannot be answered in SQL and is the
     ``pairs`` stage.
+
+    ``compounds_per_assay`` is the mean number of distinct compounds an assay
+    in the document measures -- the average of each assay's own
+    ``COUNT(DISTINCT molregno)``, computed as distinct compound-assay pairs
+    over assays. ``compounds_per_document_assay_ratio`` is the document's
+    distinct compounds divided by its assays, which is smaller whenever assays
+    share compounds and so measures how much the panel overlaps rather than how
+    much each assay covers. ``compounds`` itself stays the document's distinct
+    total and is what ``min_compounds`` filters on.
     """
     src_select = (
         "s.src_short_name AS src_short_name, s.src_description AS src_description"
@@ -198,6 +227,8 @@ def rank_documents(
                COUNT(DISTINCT a.assay_id)         AS assays,
                COUNT(DISTINCT act.molregno)       AS compounds,
                COUNT(*)                           AS activities,
+               COUNT(DISTINCT act.molregno || '/' || a.assay_id)
+                                                  AS assay_compound_pairs,
                COUNT(DISTINCT act.standard_type)  AS property_types,
                SUM(CASE WHEN act.standard_relation
                              IN ({_relation_list(len(CENSORING_RELATIONS))})
@@ -215,7 +246,21 @@ def rank_documents(
     params = [*CENSORING_RELATIONS, *assay_types, min_compounds]
     frame = pd.read_sql_query(sql, schema.con, params=params)
 
-    frame["compounds_per_assay"] = (frame["compounds"] / frame["assays"]).round(1)
+    # Criterion 1 is "compounds per assay", and there are two different
+    # numbers with that name. The ratio of the document's distinct compounds to
+    # its assay count is a *spread* measure: two assays that both measure the
+    # same 100 compounds give 50, which reads as thin coverage when coverage is
+    # in fact complete and the overlap is exactly what makes the panel useful.
+    # The mean of each assay's own distinct-compound count gives 100 there, and
+    # is what "how many compounds does a typical assay in this document
+    # measure?" means. Both are reported, because they answer different
+    # questions and the ratio also says how much the assays overlap.
+    frame["compounds_per_assay"] = (
+        frame["assay_compound_pairs"] / frame["assays"]
+    ).round(1)
+    frame["compounds_per_document_assay_ratio"] = (
+        frame["compounds"] / frame["assays"]
+    ).round(1)
     frame["censored_pct"] = (
         100.0 * frame["censored"] / frame["activities"]
     ).round(2)
@@ -228,7 +273,8 @@ def rank_documents(
 
     columns = [
         "document", "doc_type", "src_short_name", "assays", "compounds",
-        "compounds_per_assay", "activities", "property_types", "censored",
+        "compounds_per_assay", "compounds_per_document_assay_ratio",
+        "activities", "property_types", "censored",
         "censored_pct", "shared_compounds", "shared_pct", "src_description",
     ]
     return frame[[c for c in columns if c in frame.columns]]
@@ -292,11 +338,14 @@ def measurement_frame(
         where.append(f"d.{schema.doc_id} IN ({_relation_list(len(documents))})")
         params.extend(documents)
     if exact_only:
+        # Fails closed, as split_censored_measurements does: only '=' and a
+        # null or empty relation are exact. Excluding the bounds alone kept
+        # '~' and '!=' as though they were measurements.
         where.append(
             f"(act.standard_relation IS NULL OR act.standard_relation "
-            f"NOT IN ({_relation_list(len(CENSORING_RELATIONS))}))"
+            f"IN ({_relation_list(len(EXACT_SQL_RELATIONS))}))"
         )
-        params.extend(CENSORING_RELATIONS)
+        params.extend(EXACT_SQL_RELATIONS)
 
     assay_label = (
         f"a.{schema.assay_id} AS assay_chembl_id" if schema.assay_id
@@ -340,34 +389,60 @@ def comparability(frame: pd.DataFrame, min_overlap: int = 5) -> pd.DataFrame:
     if frame.empty:
         return pd.DataFrame(columns=_COMPARABILITY_COLUMNS)
 
-    # One value per (assay, compound): replicates are averaged, as the build
-    # does, so a compound measured twice does not weigh twice here.
-    per_compound = (
-        frame.groupby(["assay_id", "molregno"], dropna=False)["standard_value"]
-        .mean()
-    )
     key_columns = ["standard_type", "standard_units", "assay_organism"]
-    assay_keys = (
-        frame.groupby("assay_id", dropna=False)[
-            key_columns + ["document", "assay_chembl_id", "description"]
+    # The unit of comparison is the *column the build would make*, which is
+    # keyed on the assay and the endpoint together, not on the assay alone. An
+    # assay carrying two standard_types makes two columns, and averaging them
+    # into one would compare two different quantities under one label.
+    column_columns = ["assay_id", *key_columns]
+    # standard_units and assay_organism are routinely NULL -- logD has no units
+    # and a physicochemical assay no organism -- so every grouping here has to
+    # treat NULL as a value rather than drop the row.
+    filled = frame.fillna({"standard_units": "", "assay_organism": ""})
+    # A single string, not a tuple: a tuple in an index makes .loc ambiguous
+    # with multi-axis indexing, which pandas resolves by raising.
+    filled = filled.assign(
+        column_id=filled[column_columns].astype(str).agg(KEY_SEPARATOR.join, axis=1)
+    )
+
+    # Enumerate the candidate columns from *every* measurement, before any
+    # exactness filter. A column whose values are all censored still exists in
+    # the build and is still a candidate for pooling; dropping it here would
+    # quietly raise the share of candidate pairs that look testable.
+    descriptors = (
+        filled.groupby("column_id", dropna=False)[
+            key_columns
+            + ["assay_id", "document", "assay_chembl_id", "description"]
         ]
         .agg(lambda s: s.iloc[0])
     )
-    # ``standard_units`` and ``assay_organism`` are routinely NULL -- logD has
-    # no units and a physicochemical assay no organism -- so the grouping has
-    # to treat NULL as a value rather than drop the row.
-    grouped = assay_keys.fillna({"standard_units": "", "assay_organism": ""})
+
+    # Statistics, though, come only from the measurements the build would
+    # index. split_censored_measurements keeps '=' and a null or empty
+    # relation; '~' and '!=' are inexact and fail closed, so a correlation
+    # drawn through them would describe numbers the build never used.
+    relation = filled.get("standard_relation")
+    if relation is None:
+        exact = filled
+    else:
+        exact = filled[relation.isna() | relation.isin(EXACT_SQL_RELATIONS)]
+    # One value per (column, compound): replicates are averaged, as the build
+    # does, so a compound measured twice does not weigh twice here.
+    per_compound = (
+        exact.groupby(["column_id", "molregno"], dropna=False)["standard_value"]
+        .mean()
+    )
 
     rows = []
-    for key, members in grouped.groupby(key_columns, dropna=False):
-        assay_ids = sorted(members.index)
-        if len(assay_ids) < 2:
+    for key, members in descriptors.groupby(key_columns, dropna=False):
+        ids = sorted(members.index)
+        if len(ids) < 2:
             continue
-        for i, left in enumerate(assay_ids):
-            for right in assay_ids[i + 1:]:
+        for i, left in enumerate(ids):
+            for right in ids[i + 1:]:
                 rows.append(
                     _compare_one(
-                        key, left, right, per_compound, assay_keys, min_overlap
+                        key, left, right, per_compound, descriptors, min_overlap
                     )
                 )
     if not rows:
@@ -387,21 +462,36 @@ _COMPARABILITY_COLUMNS = [
 ]
 
 
-def _compare_one(key, left, right, per_compound, assay_keys, min_overlap) -> dict:
+def _column_values(per_compound, column_id) -> pd.Series:
+    """The exact values of one column, which may be none at all.
+
+    A column every one of whose values is censored is a real column with no
+    usable measurement. ``.loc`` on a missing key raises, so the empty case is
+    answered here rather than by leaving the column out of the comparison.
+    """
+    try:
+        return per_compound.loc[column_id]
+    except KeyError:
+        return pd.Series(dtype="float64")
+
+
+def _compare_one(key, left, right, per_compound, descriptors, min_overlap) -> dict:
     standard_type, standard_units, assay_organism = key
-    a = per_compound.loc[left]
-    b = per_compound.loc[right]
+    a = _column_values(per_compound, left)
+    b = _column_values(per_compound, right)
     shared = a.index.intersection(b.index)
     row = {
         "standard_type": standard_type,
         "standard_units": standard_units or None,
         "assay_organism": assay_organism or None,
-        "assay_a": assay_keys.loc[left, "assay_chembl_id"] or left,
-        "assay_b": assay_keys.loc[right, "assay_chembl_id"] or right,
-        "document_a": assay_keys.loc[left, "document"],
-        "document_b": assay_keys.loc[right, "document"],
-        "same_document": assay_keys.loc[left, "document"]
-                         == assay_keys.loc[right, "document"],
+        "assay_a": (descriptors.loc[left, "assay_chembl_id"]
+                    or descriptors.loc[left, "assay_id"]),
+        "assay_b": (descriptors.loc[right, "assay_chembl_id"]
+                    or descriptors.loc[right, "assay_id"]),
+        "document_a": descriptors.loc[left, "document"],
+        "document_b": descriptors.loc[right, "document"],
+        "same_document": descriptors.loc[left, "document"]
+                         == descriptors.loc[right, "document"],
         "n_a": len(a),
         "n_b": len(b),
         "n_shared": len(shared),
@@ -512,10 +602,40 @@ def _count_pairs(mmpdb_file: Path, document: str, compounds: int) -> dict:
         con.close()
 
 
-def _write(frame: pd.DataFrame, output: Path | None, label: str) -> None:
+def _guard_output(output: Path, protected: dict) -> None:
+    """Refuse to write a report over one of this run's inputs.
+
+    ``--output`` naming ``--chembl-db`` would truncate the ChEMBL database and
+    replace it with CSV. Opening the database read-only does not protect the
+    file from a separate write to the same name, and every stage passes its
+    output path here after reading its data, so the damage would land on a
+    database the run has already finished with -- silently, and with the CSV
+    looking like a success.
+
+    Identity is the filesystem's, not the string's, so a symlink, a hard link
+    or a second spelling of the same file is caught too. This is the guard
+    ``mmp_kg.utils.mmpdb_utils`` applies to the pipeline's own outputs; the
+    tool has no business being laxer with the same database.
+    """
+    identity = path_identity(output)
+    role = protected.get(identity)
+    if role is not None:
+        raise SystemExit(
+            f"Refusing to write the report to {output}: that is {role} for "
+            f"this run. Name a different --output."
+        )
+
+
+def _write(
+    frame: pd.DataFrame,
+    output: Path | None,
+    label: str,
+    protected: dict | None = None,
+) -> None:
     if output is None:
         print(frame.to_string(index=False))
         return
+    _guard_output(output, protected or {})
     output.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(output, index=False)
     print(f"{label}: {len(frame)} rows -> {output}", file=sys.stderr)
@@ -526,20 +646,28 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument(
+    # These three go on every subparser rather than on the root, so they may
+    # be written after the subcommand -- which is where anyone would put them,
+    # and where this tool's own usage examples and the documentation put them.
+    # Declaring them on the root as well is the argparse trap: the subparser's
+    # default then overwrites whatever the root parsed, so "-o x rank" would
+    # silently write nothing.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
         "--chembl-db", type=Path, required=True,
         help="Path to a ChEMBL SQLite dump, or tests/data/chembl_fixture.db.",
     )
-    parser.add_argument(
+    common.add_argument(
         "--assay-type", dest="assay_types", action="append", default=None,
         help=f"Assay type to include; repeatable. Default: "
              f"{' '.join(DEFAULT_ASSAY_TYPES)}.",
     )
-    parser.add_argument("-o", "--output", type=Path, default=None,
+    common.add_argument("-o", "--output", type=Path, default=None,
                         help="Write CSV here instead of printing a table.")
     sub = parser.add_subparsers(dest="stage", required=True)
 
-    rank = sub.add_parser("rank", help="Rank documents on criteria 1, 2, 3, 5, 6.")
+    rank = sub.add_parser("rank", parents=[common],
+                          help="Rank documents on criteria 1, 2, 3, 5, 6.")
     rank.add_argument("--min-compounds", type=int, default=DEFAULT_MIN_COMPOUNDS,
                       help=f"Drop documents below this many measured compounds "
                            f"(default: {DEFAULT_MIN_COMPOUNDS}).")
@@ -551,7 +679,8 @@ def main(argv: list[str] | None = None) -> int:
                       help="Keep only the top N rows.")
 
     compare = sub.add_parser(
-        "compare", help="Per-assay-pair comparability table for option (c)."
+        "compare", parents=[common],
+        help="Per-assay-pair comparability table for option (c)."
     )
     compare.add_argument("--document", dest="documents", action="append",
                          default=None,
@@ -561,7 +690,8 @@ def main(argv: list[str] | None = None) -> int:
                          help="Shared compounds needed before statistics are "
                               "computed (default: 5).")
 
-    pairs = sub.add_parser("pairs", help="Measured matched-pair yield (criterion 4).")
+    pairs = sub.add_parser("pairs", parents=[common],
+                           help="Measured matched-pair yield (criterion 4).")
     pairs.add_argument("--document", dest="documents", action="append",
                        required=True, help="Document to fragment; repeatable.")
     pairs.add_argument("--work-dir", type=Path, default=None,
@@ -569,6 +699,12 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     assay_types = tuple(args.assay_types or DEFAULT_ASSAY_TYPES)
+
+    # Before anything is read or fragmented: a report path that names the
+    # input database would destroy it, and "pairs" can run for hours first.
+    protected = {path_identity(args.chembl_db): "the ChEMBL database"}
+    if args.output is not None:
+        _guard_output(args.output, protected)
 
     con = connect(args.chembl_db)
     try:
@@ -582,19 +718,25 @@ def main(argv: list[str] | None = None) -> int:
             )
             if args.limit:
                 frame = frame.head(args.limit)
-            _write(frame, args.output, "ranking")
+            _write(frame, args.output, "ranking", protected)
         elif args.stage == "compare":
             documents = tuple(args.documents) if args.documents else None
             frame = comparability(
-                measurement_frame(schema, assay_types, documents),
+                # Not exact_only: comparability() enumerates the candidate
+                # columns from every measurement and applies the exactness
+                # policy itself, so a wholly censored column still appears as
+                # a candidate that cannot be tested.
+                measurement_frame(
+                    schema, assay_types, documents, exact_only=False
+                ),
                 min_overlap=args.min_overlap,
             )
-            _write(frame, args.output, "comparability")
+            _write(frame, args.output, "comparability", protected)
         else:
             frame = pair_yield(
                 schema, assay_types, tuple(args.documents), args.work_dir
             )
-            _write(frame, args.output, "pair yield")
+            _write(frame, args.output, "pair yield", protected)
     finally:
         con.close()
     return 0

@@ -11,6 +11,7 @@ what says whether pooling-on-evidence is possible at all.
 from __future__ import annotations
 
 import importlib.util
+import os
 import sqlite3
 from pathlib import Path
 
@@ -105,8 +106,9 @@ def _insert_document(
                 " standard_value, standard_units, standard_type)"
                 " VALUES (?,?,?,?,?,?)",
                 (assay["assay_id"], row["molregno"], row.get("standard_relation", "="),
-                 row.get("standard_value", 1.0), assay.get("standard_units"),
-                 assay.get("standard_type", "LogD7.4")),
+                 row.get("standard_value", 1.0),
+                 row.get("standard_units", assay.get("standard_units")),
+                 row.get("standard_type", assay.get("standard_type", "LogD7.4"))),
             )
     con.commit()
 
@@ -175,7 +177,13 @@ def test_a_database_without_the_core_tables_is_refused(ranker, tmp_path):
 
 # ------------------------------------------------------------------ ranking
 def test_compounds_are_counted_distinctly_across_assays(ranker, tmp_path):
-    """Five compounds measured in two assays are five compounds, not eight."""
+    """Five compounds measured in two assays are five compounds, not eight.
+
+    The two coverage numbers differ here and have to be kept apart: one assay
+    measures five compounds and the other three, so an assay in this document
+    covers four on average, while the document's five distinct compounds over
+    two assays gives 2.5 -- which is a statement about overlap, not coverage.
+    """
     path = _simple(tmp_path)
     con = ranker.connect(path)
     try:
@@ -184,7 +192,8 @@ def test_compounds_are_counted_distinctly_across_assays(ranker, tmp_path):
         assert row["compounds"] == 5
         assert row["activities"] == 8
         assert row["assays"] == 2
-        assert row["compounds_per_assay"] == pytest.approx(2.5)
+        assert row["compounds_per_assay"] == pytest.approx(4.0)
+        assert row["compounds_per_document_assay_ratio"] == pytest.approx(2.5)
         assert row["property_types"] == 2
     finally:
         con.close()
@@ -524,3 +533,220 @@ def test_a_document_with_no_structures_yields_no_pairs(ranker, tmp_path):
         assert frame.iloc[0]["compounds"] == 0
     finally:
         con.close()
+
+
+# --------------------------------------------------------------------------
+# What the ranking and the comparability test must not get wrong. Each of
+# these was a defect found in review; each fails against the first version of
+# this tool.
+# --------------------------------------------------------------------------
+
+
+def test_an_inexact_relation_is_not_an_exact_measurement(ranker, tmp_path):
+    """``~`` and ``!=`` are not bounds, and they are not measurements either.
+
+    The censoring *rate* counts bounds only, and rightly so. But a value the
+    build will not index must not feed a correlation that claims to say
+    whether the build's own measurements agree. ``split_censored_measurements``
+    keeps ``=``, NULL and empty and fails closed on everything else; this has
+    to do the same or the two answer different questions.
+    """
+    path = tmp_path / "relations.db"
+    con = _build(path)
+    _insert_document(
+        con, 1, "CHEMBL1",
+        [{"assay_id": 10, "assay_type": "A", "standard_type": "CL",
+          "activities": [
+              {"molregno": 1, "standard_relation": "="},
+              {"molregno": 2, "standard_relation": None},
+              {"molregno": 3, "standard_relation": ""},
+              {"molregno": 4, "standard_relation": "~"},
+              {"molregno": 5, "standard_relation": "!="},
+              {"molregno": 6, "standard_relation": "<"},
+              {"molregno": 7, "standard_relation": ">="},
+              {"molregno": 8, "standard_relation": "??"},
+          ]}],
+    )
+    con.close()
+    con = sqlite3.connect(path)
+    exact = ranker.measurement_frame(ranker.Schema(con), ("A",), None,
+                                     exact_only=True)
+    con.close()
+    assert sorted(exact["molregno"]) == [1, 2, 3]
+    assert set(exact["standard_relation"].dropna()) <= {"=", ""}
+
+
+@pytest.mark.filterwarnings("ignore:An input array is constant:")
+@pytest.mark.filterwarnings("ignore:invalid value encountered in divide:")
+def test_two_endpoints_in_one_assay_are_two_columns(ranker, tmp_path):
+    """An assay measuring two quantities makes two property columns.
+
+    The build keys a column on assay *and* endpoint, so averaging an assay's
+    rows together would mix millilitres with log units under whichever label
+    happened to come first.
+    """
+    path = tmp_path / "two_types.db"
+    con = _build(path)
+    # One assay, two standard_types, the same compounds in both.
+    _insert_document(
+        con, 1, "CHEMBL1",
+        [{"assay_id": 10, "assay_type": "A",
+          "activities": [
+              {"molregno": m, "standard_type": "CL", "standard_units": "mL.min-1.g-1",
+               "standard_value": 10.0} for m in range(1, 7)
+          ] + [
+              {"molregno": m, "standard_type": "LogD7.4", "standard_units": None,
+               "standard_value": 2.0} for m in range(1, 7)
+          ]}],
+    )
+    # A second document measuring CL on the same compounds, so there is a pair.
+    _insert_document(
+        con, 2, "CHEMBL2",
+        [{"assay_id": 20, "assay_type": "A", "standard_type": "CL",
+          "standard_units": "mL.min-1.g-1",
+          "activities": [{"molregno": m, "standard_value": 10.0}
+                         for m in range(1, 7)]}],
+    )
+    con.close()
+    con = sqlite3.connect(path)
+    frame = ranker.comparability(
+        ranker.measurement_frame(ranker.Schema(con), ("A",), None,
+                                 exact_only=False)
+    )
+    con.close()
+    # The CL pair compares 10.0 against 10.0, not the mean of 10.0 and 2.0.
+    cl = frame[frame["standard_type"] == "CL"]
+    assert len(cl) == 1
+    assert cl.iloc[0]["n_shared"] == 6
+    assert cl.iloc[0]["mean_difference"] == 0.0
+    # And the LogD column of assay 10 is a column in its own right, with no
+    # partner, so it produces no row rather than being folded into the CL one.
+    assert "LogD7.4" not in set(frame["standard_type"])
+
+
+def test_a_wholly_censored_column_is_still_a_candidate(ranker, tmp_path):
+    """Filtering before enumerating would hide the pairs that cannot be tested.
+
+    Those pairs are the finding. Dropping them raises the share of candidate
+    pairs that look testable, which is the one number this table exists to
+    report honestly.
+    """
+    path = tmp_path / "censored.db"
+    con = _build(path)
+    _insert_document(
+        con, 1, "CHEMBL1",
+        [{"assay_id": 10, "assay_type": "A", "standard_type": "LogD7.4",
+          "activities": [{"molregno": m, "standard_value": float(m)}
+                         for m in range(1, 8)]},
+         {"assay_id": 11, "assay_type": "A", "standard_type": "LogD7.4",
+          "activities": [{"molregno": m, "standard_value": float(m)}
+                         for m in range(1, 8)]}],
+    )
+    _insert_document(
+        con, 2, "CHEMBL2",
+        [{"assay_id": 20, "assay_type": "A", "standard_type": "LogD7.4",
+          "activities": [{"molregno": m, "standard_relation": "<",
+                          "standard_value": 1.0} for m in range(1, 8)]}],
+    )
+    con.close()
+    con = sqlite3.connect(path)
+    frame = ranker.comparability(
+        ranker.measurement_frame(ranker.Schema(con), ("A",), None,
+                                 exact_only=False)
+    )
+    con.close()
+    # Three columns on one endpoint: three unordered pairs, two of them
+    # against the all-censored column.
+    assert len(frame) == 3
+    assert sum(frame["same_document"]) == 1
+    cross = frame[~frame["same_document"]]
+    assert len(cross) == 2
+    assert set(cross["n_shared"]) == {0}
+    assert set(cross["verdict"]) == {"no_overlap"}
+    assert cross["pearson_r"].isna().all()
+    # The within-document pair is testable and agrees perfectly.
+    within = frame[frame["same_document"]].iloc[0]
+    assert within["n_shared"] == 7
+    assert within["pearson_r"] == 1.0
+
+
+def test_compounds_per_assay_is_coverage_not_the_overlap_ratio(ranker, tmp_path):
+    """Two assays measuring the same 100 compounds cover 100, not 50.
+
+    Criterion 1 asks how many compounds an assay measures. Dividing the
+    document's distinct compounds by its assay count answers a different
+    question -- how much the assays overlap -- and penalises exactly the dense
+    panels the expansion wants.
+    """
+    path = tmp_path / "coverage.db"
+    con = _build(path)
+    _insert_document(
+        con, 1, "CHEMBL1",
+        [{"assay_id": 10, "assay_type": "A", "standard_type": "CL",
+          "activities": [{"molregno": m} for m in range(1, 101)]},
+         {"assay_id": 11, "assay_type": "A", "standard_type": "LogD7.4",
+          "activities": [{"molregno": m} for m in range(1, 101)]}],
+    )
+    con.close()
+    con = sqlite3.connect(path)
+    frame = ranker.rank_documents(ranker.Schema(con), ("A",), 0, ("CHEMBL9",))
+    con.close()
+    row = frame.iloc[0]
+    assert row["compounds"] == 100
+    assert row["assays"] == 2
+    assert row["compounds_per_assay"] == 100.0
+    # The ratio is still reported, and still says the panel overlaps fully.
+    assert row["compounds_per_document_assay_ratio"] == 50.0
+
+
+def test_the_documented_argument_order_parses(ranker, tmp_path):
+    """The usage examples put the options after the subcommand.
+
+    They were rejected with "unrecognized arguments", because the options were
+    declared on the root parser only.
+    """
+    path = _simple(tmp_path)
+    out = tmp_path / "ranking.csv"
+    assert ranker.main(
+        ["rank", "--chembl-db", str(path), "-o", str(out), "--min-compounds", "0"]
+    ) == 0
+    assert out.exists()
+
+    # Every subcommand takes them, not just this one. A parse failure exits
+    # with argparse's code 2; getting as far as the database check means the
+    # options were accepted where the documentation puts them.
+    for stage, extra in (("rank", []),
+                         ("compare", []),
+                         ("pairs", ["--document", "CHEMBL1"])):
+        with pytest.raises(SystemExit) as exit_info:
+            ranker.main([stage, "--chembl-db", str(tmp_path / "absent.db"),
+                         "-o", str(tmp_path / f"{stage}.csv"), *extra])
+        assert exit_info.value.code != 2, f"{stage} rejected the documented order"
+        assert "No database at" in str(exit_info.value)
+
+
+@pytest.mark.parametrize("spelling", ["same", "symlink", "hardlink"])
+def test_a_report_may_not_be_written_over_the_input_database(
+    ranker, tmp_path, spelling
+):
+    """``--output`` naming the ChEMBL database would replace it with CSV.
+
+    Read-only on the connection does not protect the file from a second write
+    to the same name, and the identity has to be the filesystem's: a symlink or
+    a hard link is the same file under another name.
+    """
+    path = _simple(tmp_path)
+    before = path.read_bytes()
+    target = {"same": path,
+              "symlink": tmp_path / "link.db",
+              "hardlink": tmp_path / "hard.db"}[spelling]
+    if spelling == "symlink":
+        target.symlink_to(path)
+    elif spelling == "hardlink":
+        os.link(path, target)
+
+    with pytest.raises(SystemExit, match="Refusing to write the report"):
+        ranker.main(["rank", "--chembl-db", str(path), "-o", str(target),
+                     "--min-compounds", "0"])
+    assert path.read_bytes() == before
+    assert path.read_bytes()[:15] == b"SQLite format 3"

@@ -592,17 +592,21 @@ which holds one real document, and against synthetic databases in
 
 .. code-block:: console
 
-    python tools/rank_candidate_documents.py \
-        --chembl-db /data/chembl/chembl_37.db rank -o ranking.csv
+    python tools/rank_candidate_documents.py rank \
+        --chembl-db /data/chembl/chembl_37.db -o ranking.csv
 
-    python tools/rank_candidate_documents.py \
-        --chembl-db /data/chembl/chembl_37.db \
-        --output comparability.csv compare \
+    python tools/rank_candidate_documents.py compare \
+        --chembl-db /data/chembl/chembl_37.db -o comparability.csv \
         --document CHEMBL3301361 --document CHEMBL1234567
 
-    python tools/rank_candidate_documents.py \
-        --chembl-db /data/chembl/chembl_37.db \
-        --output pair_yield.csv pairs --document CHEMBL1234567
+    python tools/rank_candidate_documents.py pairs \
+        --chembl-db /data/chembl/chembl_37.db -o pair_yield.csv \
+        --document CHEMBL1234567
+
+``--chembl-db``, ``--assay-type`` and ``-o`` belong to each subcommand and are
+written after it. ``-o`` may not name the database ``--chembl-db`` names, under
+any spelling: writing a CSV report over the input would destroy it, so the
+output is checked against the input's device and inode before the run begins.
 
 Three stages, separate because their costs differ by orders of magnitude.
 ``rank`` is one grouped pass over ``docs``, ``assays`` and ``activities``.
@@ -624,8 +628,16 @@ What the ranking reports
 Column                  Criterion
 ======================= ====================================================
 ``compounds_per_assay`` Matched-pair analysis needs many compounds on *one*
-                        protocol. 5,000 compounds across 15 assays beats
-                        5,000 across 400.
+                        protocol, so this is the mean number of distinct
+                        compounds an assay in the document measures. 5,000
+                        compounds across 15 assays beats 5,000 across 400.
+``..._assay_ratio``     ``compounds_per_document_assay_ratio``: the
+                        document's distinct compounds over its assay count.
+                        Smaller than the column above whenever assays share
+                        compounds, so it measures how much the panel overlaps
+                        rather than how much each assay covers. Two assays
+                        measuring the same 100 compounds give 100 and 50
+                        respectively, and the 50 is not thin coverage.
 ``doc_type``            A deposited ``DATASET`` carries one depositor's
                         calibration; assays extracted from a publication
                         carry that paper's.
@@ -681,6 +693,21 @@ make:
 those rows decide whether (c) is available at all. Where two assays share no
 compounds there is nothing to test, and (c) can only keep them apart for want
 of evidence, which is (b) by another name.
+
+Two details decide whether that fraction is honest. The candidate columns are
+enumerated from **every** measurement, before any exactness filter, so a column
+whose values are all censored is still reported as a candidate that cannot be
+tested; filtering first would delete exactly the pairs the table exists to
+count. And the statistics themselves use only what the build would index --
+``=``, NULL and empty, as `Censored measurements`_ describes -- so ``~`` and
+``!=`` contribute to the censoring rate but never to a correlation. The two
+policies are deliberately different: one asks what censoring costs, the other
+what the build's own measurements say.
+
+The unit of comparison is the column the build would make, keyed on the assay
+*and* the endpoint. An assay that records two ``standard_type`` values makes
+two columns, and comparing it as one assay would average two different
+quantities under whichever label came first.
 
 Configuration
 =============

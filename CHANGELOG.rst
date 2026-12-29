@@ -37,8 +37,38 @@ Ranking candidate documents, and testing whether their assays may be pooled
 - Bounded measurements are left out of the comparison. A ``<3`` and a ``3`` are
   not two measurements that can be compared, and letting the limit stand in for
   a value is the imputation this repository refuses to perform.
-- Replicates are averaged per ``(assay, compound)`` before any statistic, so a
-  compound measured twice in one assay does not weigh twice.
+- Replicates are averaged per ``(column, compound)`` before any statistic, so a
+  compound measured twice in one assay does not weigh twice. The column, not
+  the assay, is the unit: an assay recording two ``standard_type`` values makes
+  two columns, as it does in the build, rather than one average of two
+  different quantities under whichever label came first.
+- **A report is never written over the tool's input.** ``--output`` naming
+  ``--chembl-db`` truncated the ChEMBL dump and replaced it with CSV while
+  reporting success; a read-only connection does not protect the file from a
+  separate write to the same name. The output is checked against the input's
+  device and inode, so a symlink, a hard link or a second spelling of the file
+  is caught, and it is checked before the run reads anything rather than after
+  ``pairs`` has fragmented for hours.
+- ``compounds_per_assay`` **is the mean distinct-compound count of an assay in
+  the document**, not the document's distinct compounds over its assay count.
+  The old figure fell as assays shared compounds, so two assays measuring the
+  same 100 compounds scored 50 and read as thin coverage when coverage was
+  complete. The ratio is kept beside it as
+  ``compounds_per_document_assay_ratio``, which is what it always measured:
+  how much the panel overlaps.
+- **The comparability statistics apply the build's exactness policy**, keeping
+  ``=``, NULL and empty and failing closed on anything else. They previously
+  excluded bounds only, so ``~`` and ``!=`` were averaged in as measurements --
+  which is the right rule for the censoring *rate* and the wrong one for a
+  correlation that claims to describe what the build indexed.
+- **Candidate columns are enumerated before the exactness filter.** A column
+  whose values are all censored is a real column with no usable measurement,
+  and is now reported with ``n_shared = 0``; filtering first dropped it and its
+  pairs, raising the apparent share of candidate pairs that can be tested.
+- ``--chembl-db``, ``--assay-type`` and ``-o`` are **declared on each
+  subcommand**, so the documented commands run. They were on the root parser
+  only, while every usage example put them after the subcommand, so each
+  exited with ``unrecognized arguments``.
 
 Censored pairs reach the graph
 ------------------------------
