@@ -62,14 +62,19 @@ Two cases that are not measurements
 **Perfect reproducibility.** Where ``count > 1`` and every pair moved by
 exactly the same amount, ``std`` is nought, and mmpdb writes
 ``paired_t = 100000000`` -- :data:`SENTINEL_PAIRED_T`, a hard-coded ceiling its
-source comments as a MySQL limitation -- and ``p_value = None``. The t
-statistic is genuinely infinite there, so the ceiling stands in for infinity
-and **is not a measurement**: anything that ranks on ``paired_t``, or hands it
-to a model as a feature, is corrupted by those rows, and
-``WHERE p_value < 0.05`` excludes them although they carry the most
-reproducible evidence a transformation can give. This module reproduces the
-sentinel rather than smoothing it, so that the comparison is against what
-mmpdb actually wrote.
+source comments as a MySQL limitation -- and ``p_value = None``. The ceiling
+**is not a measurement**: anything that ranks on ``paired_t``, or hands it to a
+model as a feature, is corrupted by those rows, and ``WHERE p_value < 0.05``
+excludes them.
+
+It also stands for two different things. Where ``avg`` is non-nought the limit
+of the t statistic is infinite and the row carries the most reproducible
+evidence a transformation can give. Where ``avg`` is nought as well -- every
+pair moved by exactly nothing -- ``avg / std`` is ``0 / 0``, undefined rather
+than infinite, and the row is evidence of *no* change. mmpdb takes the branch
+before dividing, so both get the same number. This module reproduces the
+sentinel rather than smoothing it, so that the comparison is against what mmpdb
+actually wrote.
 
 **Skewness with no spread.** ``std`` and ``kurtosis`` come from mmpdb's
 incremental ``online_variance`` and ``online_kurtosis``, whose running mean is
@@ -137,9 +142,9 @@ STATISTICS_QUERY = "get_rule_environment_statistics"
 #: What identifies one statistic within a build.
 KEY_COLUMNS = ("rule_environment_id", "property_name")
 
-#: mmpdb's ceiling for ``paired_t``, written where ``std`` is nought and the
-#: true value is infinite -- a sentinel, not a measurement. See the module
-#: docstring.
+#: mmpdb's ceiling for ``paired_t``, written wherever ``std`` is nought, which
+#: covers both an infinite limit and an undefined ``0 / 0`` -- a sentinel, not a
+#: measurement. See the module docstring.
 SENTINEL_PAIRED_T = 100_000_000.0
 
 #: The ten statistics this module checks. ``count`` and ``avg`` are checked by
@@ -466,11 +471,13 @@ def compare(
 
 
 def _unverifiable_note(result: dict) -> str:
-    """What to add about the ``skewness`` values that were not checked.
+    """What to add about the values that were not checked.
 
     Reported in the same line rather than left out, because "all of them
     match" and "all of them match except the ones nobody can check" are
-    different statements.
+    different statements -- which is also why
+    :func:`report_statistic_distribution_agreement` does not open with "all N
+    match" when this note has anything to say.
     """
     duplicated = ""
     if result["duplicated"]:
@@ -526,12 +533,25 @@ def report_statistic_distribution_agreement(mmpdb, rel_tol: float = 1e-9) -> dic
             result["missing"], result["max_difference"],
             _unverifiable_note(result),
         )
+    elif result["unverifiable"]:
+        # Not "all N match": some of those N were checked only in part, and a
+        # headline that counts them as matching contradicts the note that
+        # follows it. Say what was checked and what was skipped, in that order.
+        _logger.info(
+            "Rule statistics: no disagreement among the values checked -- %d of "
+            "%d rows checked in full and %d only in part -- std, kurtosis, "
+            "skewness, the quartiles, paired_t and p_value recomputed from "
+            "mmpdb's definitions to within %g relative (largest difference %g).%s",
+            result["statistics"] - result["unverifiable"], result["statistics"],
+            result["unverifiable"], rel_tol, result["max_difference"],
+            _unverifiable_note(result),
+        )
     else:
         _logger.info(
             "Rule statistics: all %d match the deltas they were computed over "
             "-- std, kurtosis, skewness, the quartiles, paired_t and p_value "
             "recomputed from mmpdb's definitions to within %g relative "
-            "(largest difference %g)%s",
+            "(largest difference %g).%s",
             result["statistics"], rel_tol, result["max_difference"],
             _unverifiable_note(result),
         )

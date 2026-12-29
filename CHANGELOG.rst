@@ -15,8 +15,11 @@ Testing the rule statistics against mmpdb's own definitions
   from mmpdb's definitions over the deltas the same database holds and reports
   any that disagree, in the pattern established for ``count`` and ``avg``:
   nothing is recomputed into the graph and a disagreement is a finding, not
-  something reconciled. All 674,873 statistics of the CHEMBL3301361 build
-  match, to within 1e-9 relative (largest difference 2e-09).
+  something reconciled. No statistic of the CHEMBL3301361 build disagrees, to
+  within 1e-9 relative (largest difference 2e-09). Of its 674,873 statistics,
+  674,535 were checked in every column; the other 338 carry at least one value
+  the definitions do not determine at double precision, and the check reports
+  those as unverified rather than as matching.
 - **The definitions are pinned where they are read from**, so a later mmpdb
   computing a population standard deviation, a one-tailed p-value or a
   non-excess kurtosis fails a test instead of changing what a column means.
@@ -29,8 +32,12 @@ Testing the rule statistics against mmpdb's own definitions
   branch is taken before ``avg / std``, so the ceiling is positive whatever the
   direction. ``ORDER BY r.paired_t DESC`` therefore returns transformations
   that lowered the property in every measured pair ahead of every genuine
-  measurement. Pinned as the documented behaviour it is; the stored value is
-  unchanged, and whether to handle it is the owner's call.
+  measurement. 111 of the 2,323 at the ceiling have an ``avg`` of exactly
+  nought, where ``avg / std`` is an undefined ``0 / 0`` rather than an infinite
+  limit: the ceiling reports "every pair moved by exactly nothing" with the
+  same number it uses for the strongest evidence in the table. Pinned as the
+  documented behaviour it is; the stored value is unchanged, and whether to
+  handle it is the owner's call.
 - **A t statistic can be a rounding error.** Where a rule environment's deltas
   differ only in their final bit, the standard deviation is of order 1e-17 and
   the t statistic of order 1e16: 46 relationships on this build, 35 of them

@@ -272,10 +272,11 @@ def test_mmpdbs_own_definitions_are_the_ones_this_repository_assumes():
 def test_the_sentinel_is_mmpdbs_own_ceiling():
     """``paired_t = 100000000`` is a hard-coded ceiling, and nothing else.
 
-    Read from ``compute_aggregate_values``: where ``std`` is nought the t
-    statistic is infinite, and mmpdb writes this number because "MySQL doesn't
-    handle infinity". It is a sentinel, not a measurement, and mmp_kg stores it
-    as it finds it.
+    Read from ``compute_aggregate_values``: wherever ``std`` is nought mmpdb
+    writes this number because "MySQL doesn't handle infinity", whether the t
+    statistic's limit is infinite or ``avg`` is nought too and the quantity is
+    an undefined ``0 / 0``. It is a sentinel, not a measurement, and mmp_kg
+    stores it as it finds it.
     """
     from mmpdblib import index_algorithm
 
@@ -528,15 +529,16 @@ def test_perfect_reproducibility_stores_a_sentinel_t_and_a_null_p_value(
     """``count > 1`` with ``std = 0``: ``paired_t = 100000000``, ``p_value`` NULL.
 
     This is mmpdb's documented behaviour and it is asserted as such, not as a
-    measurement. Every pair moved by exactly the same amount, so the t
-    statistic is infinite and mmpdb substitutes a hard-coded ceiling; the
-    p-value it will not substitute, and writes NULL.
+    measurement. Every pair moved by exactly the same amount, so ``avg / std``
+    has no value -- an infinite limit where ``avg`` is non-nought, an undefined
+    ``0 / 0`` where it is not -- and mmpdb substitutes a hard-coded ceiling for
+    both; the p-value it will not substitute, and writes NULL.
 
     Two consequences for anything reading the graph, which is why the test
     states the set three ways:
 
-    * ``WHERE p_value < 0.05`` excludes these rows, although they carry the
-      most reproducible evidence a transformation can give.
+    * ``WHERE p_value < 0.05`` excludes these rows, among them the ones
+      carrying the most reproducible evidence a transformation can give.
     * ``paired_t`` is a sentinel on them, so any ranking or model feature built
       on it is wrong by 100000000 for exactly this set.
     """
@@ -548,15 +550,14 @@ def test_perfect_reproducibility_stores_a_sentinel_t_and_a_null_p_value(
     # filter above loses this set and nothing besides.
     null_p = stored_statistics[(counts > 1) & stored_statistics["p_value"].isna()]
     assert len(null_p) == len(flat)
-    # And the deltas really are identical, which is what makes the ceiling
-    # stand in for infinity rather than for a large number.
-    for _, row in flat.head(50).iterrows():
-        values = delta_lists[(row["rule_environment_id"], row["property_name"])]
-        assert len(set(values)) == 1
-        assert row["avg"] == pytest.approx(values[0])
     # Where the deltas really are identical, kurtosis is NULL as well --
     # ``online_kurtosis`` returns None when its M2 is nought -- while ``avg``,
     # the quartiles and the extremes are exact.
+    #
+    # ``identical`` is selected by that condition rather than sampled off the
+    # head of ``flat``: ``std = 0`` also covers deltas that merely differ in
+    # their last bits, as the ``noisy`` set below shows, and the query gives no
+    # ordering, so a head would sometimes draw one of those and sometimes not.
     identical = flat[
         [
             len(set(delta_lists[(row.rule_environment_id, row.property_name)])) == 1
@@ -564,6 +565,11 @@ def test_perfect_reproducibility_stores_a_sentinel_t_and_a_null_p_value(
         ]
     ]
     assert len(identical) > 100
+    # ``avg`` is the common delta itself on these, which is what makes the
+    # ceiling stand in for infinity rather than for a large number.
+    for row in identical.head(50).itertuples():
+        values = delta_lists[(row.rule_environment_id, row.property_name)]
+        assert row.avg == pytest.approx(values[0])
     assert identical[identical["count"] > 2]["kurtosis"].isna().all()
     assert (identical["min"] == identical["max"]).all()
     assert (identical["q1"] == identical["median"]).all()
@@ -979,6 +985,77 @@ def test_a_correct_statistic_is_reported_as_agreeing(two_delta_mmpdb, caplog):
     assert result["disagreeing"] == 0
     assert result["statistics"] == 1
     assert "all 1 match the deltas" in caplog.text
+    assert result["unverifiable"] == 0
+
+
+def test_a_row_checked_only_in_part_is_not_reported_as_matching(
+    delta_mmpdb, caplog
+):
+    """"All 1 match" would contradict the note that follows it.
+
+    Three deltas of ``-0.4`` give a flat group, whose ``skewness`` no
+    recomputation can predict (see
+    ``test_skewness_on_a_flat_group_is_rounding_noise_not_zero``), so the one
+    statistics row here is checked in nine columns and not in the tenth.
+    Reporting that as "all 1 match the deltas they were computed over" claims
+    more than was done, and then the appended note says a statistic was
+    skipped -- two statements that cannot both be true. The line now says what
+    was checked before what was not.
+    """
+    from mmpdblib.index_algorithm import aggregate_value_names, compute_aggregate_values
+
+    flat = dict(zip(aggregate_value_names,
+                    compute_aggregate_values([-0.4] * 3), strict=True))
+    database = delta_mmpdb(
+        ["A", "B", "C", "D"],
+        [(1, 1, 2, 1), (1, 1, 3, 1), (1, 1, 4, 1)],
+        ["1_logD_none_none"],
+        [(1, 1, 2.0), (2, 1, 1.6), (3, 1, 1.6), (4, 1, 1.6)],
+        statistics=[{
+            "rule_environment_id": 1, "property_name_id": 1,
+            **{name: flat[name] for name in rule_statistics.RECOMPUTED_STATISTICS},
+        }],
+    )
+    db = get_dbase("mmpdb", db_path=database)
+    with caplog.at_level(logging.INFO, logger="mmp_kg.utils.rule_statistics"):
+        result = rule_statistics.report_statistic_distribution_agreement(db)
+    assert result["disagreeing"] == 0
+    assert result["statistics"] == 1
+    assert result["unverifiable"] == 1
+    assert "no disagreement among the values checked" in caplog.text
+    assert "0 of 1 rows checked in full and 1 only in part" in caplog.text
+    assert "all 1 match" not in caplog.text
+
+
+def test_the_sentinel_stands_for_an_undefined_ratio_as_well_as_an_infinite_one():
+    """``avg = 0`` with ``std = 0`` is ``0 / 0``, not an infinite limit.
+
+    Both end up at the ceiling because mmpdb branches on ``std == 0.0`` before
+    dividing (``compute_aggregate_values``), so the one number reports "every
+    pair moved by the same non-nought amount", which is the most reproducible
+    evidence a transformation can give, and "every pair moved by exactly
+    nothing", which is evidence of no change at all. A reader cannot tell the
+    two apart from ``paired_t``, only from ``avg``.
+
+    Pinned at the source rather than on a build: the synthetic build's
+    increments are all distinct, so no transformation in it has an ``avg`` of
+    exactly nought, while the CHEMBL3301361 build has 111 such relationships at
+    the ceiling. Which rows a build happens to contain is not the point.
+    """
+    from mmpdblib.index_algorithm import aggregate_value_names, compute_aggregate_values
+
+    def statistics(values):
+        return dict(zip(aggregate_value_names,
+                        compute_aggregate_values(list(values)), strict=True))
+
+    unchanged = statistics([0.0] * 3)      # every pair moved by nothing
+    moved = statistics([0.5] * 3)          # every pair moved by the same amount
+    assert unchanged["avg"] == 0.0 and moved["avg"] == 0.5
+    # The same stored number for both, and no other column separates them:
+    # p_value is NULL on both and std is nought on both.
+    assert unchanged["paired_t"] == moved["paired_t"] == rule_statistics.SENTINEL_PAIRED_T
+    assert unchanged["p_value"] is None and moved["p_value"] is None
+    assert unchanged["std"] == moved["std"] == 0.0
 
 
 @pytest.mark.parametrize(

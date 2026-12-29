@@ -323,10 +323,13 @@ Statistic               Definition
 "Paired" names the matched pairs the deltas come from; there is no second
 sample.
 
-All 674,873 statistics of the CHEMBL3301361 build match those definitions
+No statistic of the CHEMBL3301361 build disagrees with those definitions
 recomputed from the 753,054 deltas the same database holds, to within 1e-9
-relative -- largest difference 2e-09, on a ``paired_t`` of 6857.4 -- with none
-disagreeing. The check is
+relative -- largest difference 2e-09, on a ``paired_t`` of 6857.4. Of its
+674,873 statistics, 674,535 were checked in every column and 338 only in part:
+those carry a value the definitions do not determine at double precision, for
+the reasons the next two subsections give, and no recomputation can confirm or
+contradict them. The check is
 :func:`~mmp_kg.utils.rule_statistics.report_statistic_distribution_agreement`,
 which runs wherever the deltas are exported and reports rather than corrects,
 as the ``count``/``avg`` check above it does.
@@ -335,12 +338,19 @@ Three stored values are not measurements
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 **The ``paired_t`` ceiling.** Where ``count > 1`` and every pair moved by
-exactly the same amount, ``std`` is nought and the t statistic is infinite.
-mmpdb writes ``paired_t = 100000000`` -- a hard-coded ceiling its source
-comments as a MySQL limitation -- and ``p_value`` NULL. On the CHEMBL3301361
-build that is 2,310 relationships, and ``WHERE r.p_value < 0.05`` excludes
-every one of them although they carry the most reproducible evidence a
-transformation can give.
+exactly the same amount, ``std`` is nought and ``avg / std`` has no value:
+mmpdb takes the branch before dividing and writes ``paired_t = 100000000`` -- a
+hard-coded ceiling its source comments as a MySQL limitation -- with
+``p_value`` NULL. On the CHEMBL3301361 build that is 2,310 relationships, and
+``WHERE r.p_value < 0.05`` excludes every one of them.
+
+The ceiling stands for two different things, and only one of them is strong
+evidence. Where ``avg`` is non-nought the limit of the t statistic really is
+infinite, so those rows carry the most reproducible evidence a transformation
+can give. Where ``avg`` is nought as well -- 111 of the 2,323 relationships at
+the ceiling -- the quantity is ``0 / 0``, undefined rather than infinite: every
+pair moved by exactly nothing, which is evidence of no change at all. The
+ceiling reports those two cases with the same number.
 
 The ceiling also **carries no sign**: it is written as ``+100000000`` whatever
 the direction, because the branch is taken before ``avg / std``. 1,121 of the
