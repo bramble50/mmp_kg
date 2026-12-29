@@ -398,3 +398,168 @@ def test_an_empty_page_with_rows_outstanding_still_fails(builder, monkeypatch):
     monkeypatch.setattr(builder, "fetch", fake_fetch)
     with pytest.raises(RuntimeError, match="would be incomplete"):
         builder.fetch_all("activity.json", "activities", page_size=1)
+
+
+# ------------------------------------------------------- several documents
+def _multi_api(monkeypatch, builder, documents: dict[str, dict]) -> None:
+    """Serve several documents, each with its own assays and activities.
+
+    ``documents`` maps a CHEMBL document id to ``{"assays": [...],
+    "activities": [...]}``.
+    """
+
+    def fake_fetch(path, retries=5, **params):
+        if path.startswith("document/"):
+            chembl_id = path.removeprefix("document/").removesuffix(".json")
+            return {"document_chembl_id": chembl_id, "journal": None,
+                    "year": None, "title": chembl_id, "doc_type": "DATASET"}
+        chembl_id = params["document_chembl_id"]
+        if path == "assay.json":
+            rows = documents[chembl_id]["assays"]
+            return {"assays": rows, "page_meta": {"total_count": len(rows)}}
+        rows = documents[chembl_id]["activities"]
+        return {"activities": rows, "page_meta": {"total_count": len(rows)}}
+
+    monkeypatch.setattr(builder, "fetch", fake_fetch)
+
+
+def _assay(chembl_id: str, assay_type: str = "A") -> dict:
+    return {"assay_chembl_id": chembl_id, "description": "d",
+            "assay_type": assay_type, "assay_organism": "Homo sapiens",
+            "assay_strain": None, "assay_cell_type": None}
+
+
+def _measurement(activity_id, assay, molecule, value, smiles="CCO") -> dict:
+    return {"activity_id": activity_id, "molecule_chembl_id": molecule,
+            "canonical_smiles": smiles, "assay_chembl_id": assay,
+            "standard_relation": "=", "standard_value": value,
+            "standard_units": "mL.min-1.g-1", "standard_type": "CL",
+            "standard_flag": 1, "pchembl_value": None}
+
+
+def _run(builder, monkeypatch, output, *documents) -> int:
+    argv = ["build_test_fixture.py", "-o", str(output)]
+    for document in documents:
+        argv += ["--document", document]
+    monkeypatch.setattr("sys.argv", argv)
+    return builder.main()
+
+
+def test_several_documents_land_in_one_fixture(builder, monkeypatch, tmp_path):
+    """A multi-document load cannot be measured without a multi-document fixture."""
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {"assays": [_assay("CHEMBL101")],
+                     "activities": [_measurement(1, "CHEMBL101", "CHEMBL1", 1.0)]},
+        "CHEMBL20": {"assays": [_assay("CHEMBL201"), _assay("CHEMBL202", "P")],
+                     "activities": [_measurement(2, "CHEMBL201", "CHEMBL2", 2.0),
+                                    _measurement(3, "CHEMBL202", "CHEMBL3", 3.0)]},
+    })
+    output = tmp_path / "fixture.db"
+    assert _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL20") == 0
+
+    con = sqlite3.connect(output)
+    assert sorted(con.execute("SELECT doc_id, document_chembl_id FROM docs")) == [
+        (1, "CHEMBL10"), (2, "CHEMBL20"),
+    ]
+    # Each assay stays attached to the document it came from: an assay belongs
+    # to exactly one document, which is what makes a property column per assay
+    # a property column per document.
+    assert sorted(con.execute(
+        "SELECT a.assay_chembl_id, d.document_chembl_id FROM assays a"
+        " JOIN docs d ON d.doc_id = a.doc_id")) == [
+        ("CHEMBL101", "CHEMBL10"), ("CHEMBL201", "CHEMBL20"),
+        ("CHEMBL202", "CHEMBL20"),
+    ]
+    assert sorted(con.execute(
+        "SELECT act.activity_id, d.document_chembl_id FROM activities act"
+        " JOIN docs d ON d.doc_id = act.doc_id")) == [
+        (1, "CHEMBL10"), (2, "CHEMBL20"), (3, "CHEMBL20"),
+    ]
+    con.close()
+
+
+def test_a_compound_in_two_documents_is_one_row(builder, monkeypatch, tmp_path):
+    """The overlap is the thing the graph has to merge on.
+
+    Giving one molecule two molregnos would manufacture the collision the graph
+    is keyed to avoid, and the load test would never exercise the merge.
+    """
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {"assays": [_assay("CHEMBL101")],
+                     "activities": [_measurement(1, "CHEMBL101", "CHEMBL7", 1.0)]},
+        "CHEMBL20": {"assays": [_assay("CHEMBL201")],
+                     "activities": [_measurement(2, "CHEMBL201", "CHEMBL7", 9.0)]},
+    })
+    output = tmp_path / "fixture.db"
+    assert _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL20") == 0
+
+    con = sqlite3.connect(output)
+    assert con.execute("SELECT COUNT(*) FROM compound_structures").fetchone()[0] == 1
+    assert con.execute("SELECT molregno FROM compound_structures").fetchone()[0] == 7
+    # Both measurements point at that one compound, from their own documents.
+    assert sorted(con.execute(
+        "SELECT molregno, doc_id FROM activities")) == [(7, 1), (7, 2)]
+    con.close()
+
+
+def test_two_documents_disagreeing_on_a_structure_are_refused(
+    builder, monkeypatch, tmp_path
+):
+    """ChEMBL holds one structure per molregno.
+
+    Keeping the first silently would put a structure in the fixture that one of
+    the documents does not agree with, and every matched pair derived from it
+    would inherit that.
+    """
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {"assays": [_assay("CHEMBL101")],
+                     "activities": [_measurement(1, "CHEMBL101", "CHEMBL7", 1.0,
+                                                 smiles="CCO")]},
+        "CHEMBL20": {"assays": [_assay("CHEMBL201")],
+                     "activities": [_measurement(2, "CHEMBL201", "CHEMBL7", 9.0,
+                                                 smiles="CCC")]},
+    })
+    output = tmp_path / "fixture.db"
+    with pytest.raises(RuntimeError, match="one structure in CHEMBL10"):
+        _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL20")
+    assert not output.exists()
+
+
+def test_numbered_activity_ids_do_not_collide_between_documents(
+    builder, monkeypatch, tmp_path
+):
+    """The fallback numbering restarts per document, so it has to be offset."""
+    def unnumbered(assay, molecule, value):
+        row = _measurement(1, assay, molecule, value)
+        del row["activity_id"]
+        return row
+
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {"assays": [_assay("CHEMBL101")],
+                     "activities": [unnumbered("CHEMBL101", "CHEMBL1", 1.0),
+                                    unnumbered("CHEMBL101", "CHEMBL2", 2.0)]},
+        "CHEMBL20": {"assays": [_assay("CHEMBL201")],
+                     "activities": [unnumbered("CHEMBL201", "CHEMBL3", 3.0),
+                                    unnumbered("CHEMBL201", "CHEMBL4", 4.0)]},
+    })
+    output = tmp_path / "fixture.db"
+    assert _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL20") == 0
+
+    con = sqlite3.connect(output)
+    ids = [r[0] for r in con.execute("SELECT activity_id FROM activities")]
+    assert len(set(ids)) == 4
+    # The first document still numbers from 1, as a single-document build does.
+    assert sorted(ids)[:2] == [1, 2]
+    con.close()
+
+
+def test_the_same_document_twice_is_refused(builder, monkeypatch, tmp_path):
+    """Two doc_ids for one document would double every measurement in it."""
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {"assays": [_assay("CHEMBL101")],
+                     "activities": [_measurement(1, "CHEMBL101", "CHEMBL1", 1.0)]},
+    })
+    output = tmp_path / "fixture.db"
+    with pytest.raises(SystemExit):
+        _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL10")
+    assert not output.exists()

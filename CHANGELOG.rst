@@ -5,6 +5,57 @@ Changelog
 Unreleased
 ==========
 
+Loading several documents, and measuring what it costs
+------------------------------------------------------
+
+- **Loading more than one document needs no new command line.** ``--doc-id`` was
+  already repeatable and :func:`~mmp_kg.create_graph.fetch_assay_data` already
+  took a list, so five documents are five ``--doc-id`` flags and nothing in the
+  pipeline changed. Verified end to end on a five-document build.
+- ``tools/build_test_fixture.py`` **takes** ``--document`` **more than once**,
+  so a multi-document build can be tested without the 5.4 GiB dump. A compound
+  measured in two of the requested documents is **one** ``compound_structures``
+  row under one ``molregno``, as it is in the dump -- that overlap is the thing
+  a multi-document load has to merge on, so the fixture must not duplicate it
+  into two compounds. Two documents reporting different SMILES for one molecule
+  are refused rather than silently resolved to the first. Where the payload
+  carries no ``activity_id`` and rows have to be numbered, the numbering is
+  offset by the document's own key so two documents cannot collide; the first
+  document's offset is nought, so a single-document build numbers from 1 exactly
+  as it did before.
+- ``tools/measure_build_scale.py`` **reports what a build cost**, every count
+  read from Neo4j by Cypher rather than from the loader: node and relationship
+  counts by label and type, the degree of each ``Document``, the store's size on
+  disk broken down per database, the configured heap and page cache, peak heap
+  sampled through a load, and whether a GDS projection of the matched-pair graph
+  fits. See "What a build costs" in the documentation for the measured figures.
+- The headline from those measurements: **the relationship count follows the
+  property columns, not the compounds.** From one document at ``A``/``P`` to
+  five at ``A``/``P``/``B``/``F``, compound nodes grew 1.26 times and
+  ``MMP_RULE_ENVIRONMENT`` grew 2.85 times, tracking the property columns, which
+  grew 3.64 times -- 39 to 142. A rule-environment statistic is one row per
+  (rule environment, property), so each column multiplies the whole
+  transformation set again. Relationships in all: 1,251,229, 1,920,545,
+  2,911,262.
+- **The Neo4j load is where the time goes**, 84% of the largest build's 1,624
+  seconds, and its cost per relationship worsens as the store grows: 205
+  microseconds, then 276, then 471. ``mmpdb fragment`` barely moved, 72 to 83
+  seconds, the compound count barely moving with it.
+- **Heap, the GDS projection and** ``Document`` **degree are not the
+  constraint.** Peak heap plateaued near 1.6 GiB of the 2.00 GiB configured; the
+  projection of 1,576,011 relationships took 25 MiB and six seconds; the highest
+  ``Document`` degree went from 28,084 to 30,347, a document being attached to
+  compounds and fragments rather than to pairs or statistics.
+- ``gds.graph.project.cypher.estimate`` **cannot be used as the feasibility
+  check**: it does not run the queries. On the largest build it predicted
+  307,634 relationships where the projection built 1,576,011, and 4,684 KiB
+  against the 25 MiB the projection took.
+- **Disk is what decides a larger build.** Store on disk went 1.83, 3.08, 5.62
+  GiB, and the graph's transaction logs reached 3.32 GiB on the largest -- the
+  same order as the store, not pruned while a load runs, and under the same
+  directory as the ``system`` database's own logs, which is why ``store_size``
+  reports both per database.
+
 Censored pairs reach the graph
 ------------------------------
 
