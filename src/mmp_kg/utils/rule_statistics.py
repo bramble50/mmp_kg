@@ -131,6 +131,8 @@ import logging
 import numpy as np
 import pandas as pd
 
+from mmp_kg.connectors.mmpdb_sql import SENTINEL_PAIRED_T as _SENTINEL_PAIRED_T
+
 _logger = logging.getLogger(__name__)
 
 #: The deltas each statistic was computed over, in mmpdb's own direction.
@@ -144,8 +146,11 @@ KEY_COLUMNS = ("rule_environment_id", "property_name")
 
 #: mmpdb's ceiling for ``paired_t``, written wherever ``std`` is nought, which
 #: covers both an infinite limit and an undefined ``0 / 0`` -- a sentinel, not a
-#: measurement. See the module docstring.
-SENTINEL_PAIRED_T = 100_000_000.0
+#: measurement. See the module docstring. Defined in
+#: :mod:`mmp_kg.connectors.mmpdb_sql`, whose export query suppresses it, and
+#: re-exported here because this module reproduces it: the comparison below is
+#: against what mmpdb wrote, not against what the graph stores.
+SENTINEL_PAIRED_T = _SENTINEL_PAIRED_T
 
 #: The ten statistics this module checks. ``count`` and ``avg`` are checked by
 #: :func:`mmp_kg.utils.mmpdb_utils.report_statistic_delta_agreement` instead,

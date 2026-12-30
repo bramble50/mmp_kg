@@ -8,6 +8,45 @@ Note for anyone porting from mmp_kg 0.1: mmpdb 3.x replaced the
 ``pseudosmiles`` and ``parent_smarts``. The queries below use
 ``pseudosmiles`` (a readable SMILES-like depiction of the environment) and
 carry ``smarts`` alongside it.
+
+The one place the graph deliberately differs from mmpdb
+=======================================================
+
+``get_fragment_fragment_edges`` stores nothing where mmpdb stored
+:data:`SENTINEL_PAIRED_T`. Everywhere else these queries carry mmpdb's values
+through unchanged, and :func:`mmp_kg.utils.rule_statistics.report_statistic_distribution_agreement`
+checks that what it wrote follows its own definitions.
+
+The placeholder is not a measurement. It is what mmpdb writes when ``std`` is
+nought and ``avg / std`` therefore has no value, and NULL is already what this
+graph means by "this statistic is not a measurement": mmpdb itself writes NULL
+for all five spread statistics on a single-pair rule environment, and
+:data:`mmp_kg.utils.censored_edges.SUPERSEDED_STATISTICS` is written as nulls on
+a ``count = 0`` relationship, on the principle that a build which counted
+nothing "can assert nothing -- neither a figure nor the nought that would claim
+it had looked". ``100000000`` is such a figure.
+
+Storing it was a trap in three places where NULL behaves correctly and the
+placeholder does not: it is included in ``avg()`` and the other aggregations,
+which NULL is excluded from; it passes a threshold such as
+``WHERE r.paired_t > 5``, which NULL fails; and it reaches a model as a feature
+eight orders of magnitude from any real value, where NULL would be imputed or
+dropped. It is also unsigned, so 1,121 relationships whose ``avg`` is negative
+carried the largest positive t statistic in the table.
+
+Nothing is lost. ``count > 1 AND paired_t IS NULL`` selects exactly the rows
+whose statistic was suppressed, mmpdb writing a null ``paired_t`` only where
+``count`` is 1; ``count > 1 AND std = 0``, the condition mmpdb branched on,
+gives the zero-spread rows alone and misses the clipped ones. ``avg`` still
+carries the size and direction of the change, and
+``get_rule_environment_statistics`` -- the query the agreement check reads -- is
+left raw, so the check still compares mmpdb's own values against the deltas,
+and ``WHERE paired_t = 100000000`` on the mmpdb file counts the suppressions
+without reference to the export at all.
+
+What this does **not** fix: ``ORDER BY r.paired_t DESC`` returns NULLs first in
+Neo4j, so a ranking query is led by the single-pair rows whatever is done here.
+Rankings need ``WHERE r.paired_t IS NOT NULL``; see ``docs/index.rst``.
 """
 
 from __future__ import annotations
@@ -31,6 +70,17 @@ _RULE_KEY = (
     "rs_from.smiles || '>>' || rs_to.smiles || '|' || ef.smarts"
     " || '|' || CAST(re.radius AS TEXT) || '|' || pn.name AS rule_key"
 )
+
+#: mmpdb's placeholder for a ``paired_t`` it cannot compute. Where ``std`` is
+#: nought, ``avg / std`` has no value -- an infinite limit where ``avg`` is
+#: non-nought, an undefined ``0 / 0`` where it is not -- and
+#: ``compute_aggregate_values`` branches before dividing and writes this number,
+#: its source comment naming the reason: "MySQL doesn't handle infinity". It is
+#: also the ceiling a computed ``paired_t`` is clipped to in the positive tail.
+#:
+#: Defined here rather than in :mod:`mmp_kg.utils.rule_statistics`, which
+#: imports it, because the queries below act on it.
+SENTINEL_PAIRED_T = 100_000_000.0
 
 # The environments the graph holds, as ``get_environment_nodes`` defines them,
 # with the parent each names. Shared by the two hierarchy queries below.
@@ -198,8 +248,21 @@ QUERIES: dict[str, str] = {
                res.median     AS median,
                res.q3         AS q3,
                res.max        AS max,
-               res.paired_t   AS paired_t,
-               res.p_value    AS p_value
+               -- The graph stores nothing where mmpdb stored its placeholder.
+               -- See SENTINEL_PAIRED_T above for what the placeholder means and
+               -- the module docstring for why it is not carried through. The
+               -- set is not lost: ``count > 1 AND paired_t IS NULL`` is exactly
+               -- it, mmpdb writing a null paired_t only where count is 1.
+               -- ``count > 1 AND std = 0`` gives the zero-spread rows alone.
+               --
+               -- ``p_value`` goes with it. It is already NULL on every row
+               -- whose ``std`` is nought, so this only reaches the clipped
+               -- rows, where leaving it would assert a significance with no t
+               -- statistic behind it.
+               CASE WHEN res.paired_t = {SENTINEL_PAIRED_T}
+                    THEN NULL ELSE res.paired_t END AS paired_t,
+               CASE WHEN res.paired_t = {SENTINEL_PAIRED_T}
+                    THEN NULL ELSE res.p_value END  AS p_value
         FROM rule_environment_statistics res
         JOIN rule_environment re ON re.id = res.rule_environment_id
         JOIN rule r ON re.rule_id = r.id

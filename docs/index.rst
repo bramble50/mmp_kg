@@ -337,28 +337,67 @@ as the ``count``/``avg`` check above it does.
 Three stored values are not measurements
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-**The ``paired_t`` ceiling.** Where ``count > 1`` and every pair moved by
-exactly the same amount, ``std`` is nought and ``avg / std`` has no value:
-mmpdb takes the branch before dividing and writes ``paired_t = 100000000`` -- a
-hard-coded ceiling its source comments as a MySQL limitation -- with
-``p_value`` NULL. On the CHEMBL3301361 build that is 2,310 relationships, and
-``WHERE r.p_value < 0.05`` excludes every one of them.
+**The ``paired_t`` ceiling, which the graph does not store.** Where
+``count > 1`` and every pair moved by exactly the same amount, ``std`` is nought
+and ``avg / std`` has no value: mmpdb takes the branch before dividing and
+writes ``paired_t = 100000000`` -- a hard-coded ceiling its source comments as a
+MySQL limitation -- with ``p_value`` NULL. On the CHEMBL3301361 build that is
+2,310 relationships, and a further 13 whose computed t was clipped to the same
+ceiling.
 
-The ceiling stands for two different things, and only one of them is strong
-evidence. Where ``avg`` is non-nought the limit of the t statistic really is
-infinite, so those rows carry the most reproducible evidence a transformation
-can give. Where ``avg`` is nought as well -- 111 of the 2,323 relationships at
-the ceiling -- the quantity is ``0 / 0``, undefined rather than infinite: every
-pair moved by exactly nothing, which is evidence of no change at all. The
-ceiling reports those two cases with the same number.
+**The graph stores no ``paired_t`` on those 2,323 relationships**, and no
+``p_value`` either. This is the one place the export deliberately differs from
+mmpdb, and the reason is that the placeholder is not a measurement while NULL is
+already what this graph means by one: mmpdb writes NULL for all five spread
+statistics on a single-pair rule environment, and a ``count = 0`` relationship
+carries its statistics as nulls for the same reason. Storing ``100000000``
+instead put a number eight orders of magnitude from any real value into
+``avg()`` and the other aggregations, which NULL is excluded from; past a
+threshold such as ``WHERE r.paired_t > 5``, which NULL fails; and into any model
+trained on the column. It was also unsigned -- written as ``+100000000``
+whatever the direction, the branch being taken before ``avg / std`` -- so 1,121
+relationships whose ``avg`` is negative carried the largest positive t statistic
+in the table.
 
-The ceiling also **carries no sign**: it is written as ``+100000000`` whatever
-the direction, because the branch is taken before ``avg / std``. 1,121 of the
-2,323 relationships holding it have a negative ``avg``, so a ranking by
-``r.paired_t`` descending -- the natural reading of "the most significant
-increases" -- returns transformations that *lowered* the property in every pair
-measured, ahead of every genuine measurement. Anything that ranks, weights or
-trains on ``paired_t`` must exclude ``r.paired_t = 100000000``.
+Nothing is lost, because the placeholder said nothing the other columns do not.
+To select exactly the relationships whose statistic was suppressed::
+
+    MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
+    WHERE r.count > 1 AND r.paired_t IS NULL
+    RETURN r
+
+That is the whole set, and it rests on an invariant of mmpdb's own:
+``compute_aggregate_values`` writes ``paired_t = NULL`` only where ``count``
+is 1, so a null ``paired_t`` beside a count above 1 can only be a suppression.
+
+The narrower query, which is the one a reader is more likely to reach for::
+
+    MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
+    WHERE r.count > 1 AND r.std = 0            // the zero-spread rows only
+    RETURN r
+
+finds only the rows whose spread was nought -- 2,310 of the 2,323 on this
+build. It is the right query for "every pair moved by the same amount", which
+is the condition mmpdb branched on, but it is **not** the set of suppressions:
+the 13 rows whose computed t was clipped to the same ceiling have a real spread
+and it misses them. An audit that does not depend on the export at all can
+count them in the mmpdb file directly:
+
+.. code-block:: sql
+
+    SELECT COUNT(*) FROM rule_environment_statistics WHERE paired_t = 100000000;
+
+``avg`` still carries the size and the direction of the change, which is what
+separates the two cases the placeholder reported with one number. Where ``avg``
+is non-nought the limit of the t statistic really is infinite, and those rows
+carry the most reproducible evidence a transformation can give. Where ``avg`` is
+nought as well -- 111 of the 2,323 -- the quantity is ``0 / 0``, undefined
+rather than infinite: every pair moved by exactly nothing, which is evidence of
+no change at all.
+
+The stored ``rule_environment_statistics`` table is untouched, and the agreement
+check reads it directly, so what mmpdb computed is still checked against the
+deltas in full.
 
 **t statistics from rounding.** Where the deltas differ only in their final bit
 -- the same difference computed from different measurements, which the ``z``
@@ -366,9 +405,12 @@ scale produces readily -- the standard deviation is of order 1e-17 and the t
 statistic of order 1e16. 46 relationships on this build, of which 35 carry a
 ``p_value`` below 0.05 (nought, or 6.4e-09) and 22 a ``paired_t`` of up to
 1.3e16, the largest magnitude in the table. So ``p_value < 0.05`` admits them
-and ``ORDER BY abs(r.paired_t) DESC`` returns them first: noise, then the
-sentinels, then the measurements. They are a vanishing share of the build and
-they sit exactly where a query looks first.
+and ``ORDER BY abs(r.paired_t) DESC`` returns them ahead of every real
+measurement. They are a vanishing share of the build and they sit exactly where
+a query looks first. 13 of the 46 had their t clipped to mmpdb's ceiling and so
+are suppressed with it, along with the ``p_value`` of 6.4e-09 that came with
+them; the other 33 are stored as computed, because the graph does not decide
+which measurements are too small to believe.
 
 **Skewness with no spread.** ``std`` and ``kurtosis`` come from mmpdb's
 incremental helpers, whose running mean is exact when every delta is identical,
@@ -381,10 +423,11 @@ representable -- give 0.0. 27 of the 292 relationships with ``count > 2`` and
 ``std = 0`` carry a value above 0.5 in magnitude. Nothing is asymmetric about
 them.
 
-None of these three is changed on the way into the graph. Changing or dropping
-a stored value would lose information, and what the pipeline should do about
-them is an open question for the repository owner rather than a decision these
-tests take.
+Of the three, only the ceiling is suppressed on the way into the graph, because
+only the ceiling is a placeholder rather than a computed value. The rounding
+artefacts and the skewness noise *are* what the definitions give for the data,
+so dropping them would be the pipeline deciding which of mmpdb's numbers to
+believe, which it does not do. They are documented, tested and left alone.
 
 Where a statistic is NULL
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -396,6 +439,29 @@ and the five positional statistics are that one delta. A filter such as
 does any significance filter. ``count = 0`` relationships, written for a
 transformation censoring left with no usable pair, carry **no statistic at
 all**, ``avg`` included; see `Censored measurements`_.
+
+.. warning::
+
+   **Neo4j returns NULLs first in descending order.** So the natural ranking
+   query is led by relationships that carry no statistic at all::
+
+       // Wrong: the first 632,762 rows have no paired_t.
+       MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
+       RETURN r ORDER BY r.paired_t DESC LIMIT 20
+
+   Every ranking, weighting or training query over a statistic that can be NULL
+   -- which is all ten of them -- needs the column constrained::
+
+       MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
+       WHERE r.paired_t IS NOT NULL
+       RETURN r ORDER BY r.paired_t DESC LIMIT 20
+
+   Ascending order puts NULLs last, so ``ORDER BY r.p_value`` is safe where
+   ``ORDER BY r.p_value DESC`` is not. Aggregations are the other way round:
+   ``avg()``, ``sum()`` and ``percentileCont()`` skip NULLs, with a server
+   warning, so they describe only the relationships that carry the statistic --
+   which is what you want, but ``count(r)`` beside them is not the number of
+   values they used. Use ``count(r.paired_t)``.
 
 Statistics do not move between builds
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
