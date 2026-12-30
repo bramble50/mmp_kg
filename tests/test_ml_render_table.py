@@ -191,3 +191,31 @@ def test_a_missing_subset_table_says_so_rather_than_rendering_nothing(
     results.write_text(json.dumps(payload), encoding="utf-8")
     assert renderer.main([str(results), "--table", "mmpdb"]) == 0
     assert "no mmpdb_subset_table" in capsys.readouterr().out
+
+
+def test_an_arm_that_answered_no_row_of_a_subset_still_renders(renderer):
+    """``pivot_table`` drops a column that is entirely NaN. An arm with
+    ``n = 0`` and no error survives in the sizes pivot and vanishes from the
+    error pivots, so looking it up raises instead of rendering an empty cell.
+    It happens on the real run: on the document split's pooled-covered subset
+    the per-assay arms answer nothing at all."""
+    table = pd.DataFrame([
+        _row("a|b|c", "global_mean", 0, float("nan"), float("nan")),
+        _row("a|b|c", "global_mean (endpoint)", 1419, 0.39, 0.51),
+    ])
+    wide = renderer.wide(table, ["global_mean", "global_mean (endpoint)"])
+    assert wide.loc[0, "n"] == 0
+    assert pd.isna(wide.loc[0, "MAE (a) mean"])
+    assert wide.loc[0, "MAE (a) mean, pooled"] == 0.39
+    assert wide.loc[0, "n (a) mean, pooled"] == 1419
+
+
+def test_a_split_where_no_arm_answered_renders_nothing_rather_than_raising(
+    renderer,
+):
+    empty = pd.DataFrame(
+        columns=["endpoint_key", "baseline", "n", "mae", "rmse", "censored_share"]
+    )
+    wide = renderer.wide(empty, ["global_mean"])
+    assert wide.empty
+    assert list(wide.columns) == ["endpoint_key", "n", "censored"]

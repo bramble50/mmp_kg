@@ -352,6 +352,13 @@ def main(argv: list[str] | None = None) -> int:
              "changes the wall clock and not the result.",
     )
     parser.add_argument(
+        "--document-key", default=None,
+        help="Which build to read, where the database holds more than one. "
+             "The export refuses to add two builds together, because the same "
+             "pair and property is stored once per build and reading both "
+             "counts a measurement twice.",
+    )
+    parser.add_argument(
         "--audit", action="store_true",
         help="Also read the stored rule statistics once and check the "
              "recomputation against mmpdb's own 'avg' over every pair. This is "
@@ -376,7 +383,10 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = Settings()
     started = time.time()
-    graph = export.export_graph(settings, scale=args.scale, seed=args.seed)
+    graph = export.export_graph(
+        settings, scale=args.scale, seed=args.seed,
+        document_key=args.document_key,
+    )
     _logger.info("Counts read from Neo4j: %s", graph.counts)
 
     # Trap 3, asserted rather than assumed: nothing the baselines are given
@@ -391,7 +401,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with export.session_on(driver, settings) as session:
                 stored = export.read_rule_statistics(
-                    session, scale=args.scale, include_stored_statistics=True
+                    session, scale=args.scale, include_stored_statistics=True,
+                    document_keys=(
+                        [args.document_key] if args.document_key else None
+                    ),
                 )
         finally:
             driver.close()

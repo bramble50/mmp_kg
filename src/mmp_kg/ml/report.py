@@ -75,6 +75,13 @@ def per_endpoint(
     ``prediction_columns`` maps a reported name to the column holding that
     baseline's predictions, so the caller names the arms rather than this
     module guessing them from column order.
+
+    An empty result keeps the schema. A split where no arm answers anything is
+    a real outcome rather than an error -- a single-document graph has no
+    training document to leave in, so every fold of a document split is empty
+    -- and a frame with no columns at all would turn that outcome into a
+    ``KeyError`` further down, taking the other split's finished results with
+    it.
     """
     rows = []
     for endpoint, group_rows in frame.groupby(group, sort=True):
@@ -83,7 +90,35 @@ def per_endpoint(
                 continue
             scores = metrics(group_rows["delta"], group_rows[column])
             rows.append({group: endpoint, "baseline": name, **scores})
+    if not rows:
+        return pd.DataFrame(
+            {
+                group: pd.Series(dtype="object"),
+                "baseline": pd.Series(dtype="object"),
+                "n": pd.Series(dtype="int64"),
+                "n_unanswered": pd.Series(dtype="int64"),
+                "mae": pd.Series(dtype="float64"),
+                "rmse": pd.Series(dtype="float64"),
+            }
+        )
     return pd.DataFrame(rows)
+
+
+def _canonical_pair_ids(pair_rules: pd.DataFrame) -> pd.DataFrame:
+    """``pair_rules`` with the two compound ids in string order.
+
+    The direction itself is not needed here -- a censored share asks which rule
+    environments the training pairs occupy, not which way round each
+    transformation runs -- so only the ordered pair is returned, beside the
+    columns the caller matches on.
+    """
+    frame = pair_rules.copy()
+    left = frame["from_id"].to_numpy().astype(str)
+    right = frame["to_id"].to_numpy().astype(str)
+    forward = left < right
+    frame["canonical_from"] = np.where(forward, left, right)
+    frame["canonical_to"] = np.where(forward, right, left)
+    return frame
 
 
 def censored_share(
@@ -108,11 +143,20 @@ def censored_share(
     if pair_rules is not None and train_pairs is not None:
         pairs = train_pairs[["from_id", "to_id", "property_name"]].drop_duplicates()
         reachable = pair_rules[pair_rules["radius"] == radius]
+        # Both sides are put in the same order before they are matched.
+        # ``MEASURED_PAIR`` keeps mmpdb's direction and ``PROPERTY_DELTA`` the
+        # string ordering of the two ids, and on the five-document build 50.1%
+        # of the 391,954 pair-rule rows disagree with that ordering. Matching
+        # them directed therefore loses about half the training pairs' rule
+        # environments, and the share is then reported as "training rules"
+        # while describing a different set -- the quiet kind of wrong.
+        # :func:`mmp_kg.ml.leakage.oriented_deltas` canonicalises the same join
+        # for the same reason.
         keys = (
             pairs.merge(
-                reachable,
+                _canonical_pair_ids(reachable),
                 left_on=["from_id", "to_id"],
-                right_on=["from_id", "to_id"],
+                right_on=["canonical_from", "canonical_to"],
                 how="inner",
             )[["rule_environment_key", "property_name"]]
             .drop_duplicates()
@@ -136,7 +180,15 @@ def censored_share(
     )
     grouped["scope"] = scope
     grouped["radius"] = radius
-    return grouped.reset_index()
+    frame = grouped.reset_index()
+    # An empty group-by leaves ``endpoint_key`` typed float64, which cannot be
+    # merged against a frame whose keys are strings: pandas refuses the join
+    # rather than returning nothing. The empty case is reachable -- a build with
+    # no censored relationship at radius 0, or a split where no training pair
+    # occupies one -- so the type is pinned here rather than at each caller.
+    if frame.empty:
+        frame["endpoint_key"] = frame["endpoint_key"].astype("object")
+    return frame
 
 
 def baseline_table(

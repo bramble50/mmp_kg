@@ -161,3 +161,58 @@ def test_the_markdown_table_has_a_header_rule_per_column():
     table = pd.DataFrame([{"a": 1, "b": 2.0}])
     lines = report.as_markdown(table).splitlines()
     assert lines[1].count("---") == 2
+
+
+def test_a_rule_is_matched_whichever_way_its_pair_is_stored():
+    """``MEASURED_PAIR`` keeps mmpdb's direction and ``PROPERTY_DELTA`` the
+    string ordering of the two ids, and on the five-document build the two
+    disagree for 50.1% of the pair-rule rows. Matching them directed drops
+    about half the training pairs' rule environments while still labelling the
+    result ``training rules``, so the share describes a set it does not name."""
+    statistics = pd.DataFrame([
+        {"rule_key": "r1", "rule_environment_key": "e1", "property_name": "p",
+         "radius": 0, "count": 8, "censored_pairs": 2},
+        {"rule_key": "r2", "rule_environment_key": "e2", "property_name": "p",
+         "radius": 0, "count": 90, "censored_pairs": 0},
+    ])
+    # The delta is canonical: A1 < A2. The pair rule runs the other way, which
+    # is what mmpdb's own direction does half the time.
+    train_pairs = pd.DataFrame(
+        [{"from_id": "A1", "to_id": "A2", "property_name": "p"}]
+    )
+    pair_rules = pd.DataFrame(
+        [{"from_id": "A2", "to_id": "A1", "rule_environment_key": "e1",
+          "radius": 0}]
+    )
+    shares = report.censored_share(
+        statistics, pd.Series({"p": "end|unit|org"}),
+        pair_rules=pair_rules, train_pairs=train_pairs,
+    )
+    assert list(shares["scope"]) == ["training rules"]
+    # Only e1's rule environment is the training pair's, so the share is 2/10
+    # and not the whole build's 2/100.
+    assert shares["censored_share"].iloc[0] == pytest.approx(0.2)
+
+
+def test_an_endpoint_table_keeps_its_schema_when_no_arm_answers():
+    """A split where nothing can be predicted is an outcome, not an error: on a
+    single-document graph every fold of a document split is empty. A frame with
+    no columns would turn that into a KeyError in ``baseline_table`` and take
+    the other split's finished results down with it."""
+    scored = pd.DataFrame({"endpoint_key": ["a|b|c"], "delta": [0.5]})
+    scores = report.per_endpoint(scored, {})
+    assert list(scores.columns) == [
+        "endpoint_key", "baseline", "n", "n_unanswered", "mae", "rmse",
+    ]
+    assert scores.empty
+
+    censoring = report.censored_share(
+        pd.DataFrame(
+            columns=["rule_key", "rule_environment_key", "property_name",
+                     "radius", "count", "censored_pairs"]
+        ),
+        pd.Series(dtype="object"),
+    )
+    table = report.baseline_table(scores, censoring, split="document")
+    assert table.empty
+    assert "censored_share" in table.columns

@@ -123,7 +123,7 @@ def live_driver():
             ).consume()
             session.run(
                 "MATCH (n) WHERE n.smiles STARTS WITH $p OR n.name STARTS WITH $p "
-                "DETACH DELETE n",
+                "OR n.public_id STARTS WITH $p DETACH DELETE n",
                 p=PREFIX,
             ).consume()
         driver.close()
@@ -199,3 +199,45 @@ def test_a_scale_the_graph_does_not_hold_reads_as_no_rows(live_driver):
         )
     assert len(on_log) == 1
     assert on_raw.empty
+
+
+def test_the_export_refuses_a_database_holding_two_builds(live_driver):
+    """One database can hold a document indexed on its own and again inside a
+    larger set. ``PROPERTY_DELTA``, ``HAS_PROPERTY`` and
+    ``MMP_RULE_ENVIRONMENT`` are merged on ``document_key`` as well as their own
+    identity, so both copies are stored, and reading them together counts the
+    same measurement twice: a rule's training count doubles, a back-off cutoff
+    it has not earned is satisfied, and two copies of a compound's value are
+    averaged into the properties file. None of that is visible in a metric.
+    """
+    driver, settings = live_driver
+    property_name = f"{PREFIX}twobuilds_log"
+
+    with driver.session(database=settings.neo4j_database) as session:
+        for key in (f"{PREFIX}BUILD-A", f"{PREFIX}BUILD-B"):
+            session.run(
+                """
+                MERGE (a:Compound {public_id: $left})
+                MERGE (b:Compound {public_id: $right})
+                MERGE (a)-[r:PROPERTY_DELTA {property_name: $property_name,
+                                             document_key: $document_key}]->(b)
+                SET r.scale = 'log', r.base_property = $base, r.delta = 1.0
+                """,
+                left=f"{PREFIX}L", right=f"{PREFIX}R",
+                property_name=property_name,
+                base=f"{PREFIX}twobuilds",
+                document_key=key,
+            ).consume()
+
+    with pytest.raises(ValueError, match="more than one build"):
+        export.export_graph(settings, scale="log", driver=driver)
+
+    # Naming one build reads that build. The guard is a refusal to *guess*,
+    # not a refusal to read a database that holds more than one.
+    chosen = export.export_graph(
+        settings, scale="log", driver=driver, document_key=f"{PREFIX}BUILD-A"
+    )
+    mine = chosen.deltas[chosen.deltas["property_name"] == property_name]
+    assert len(mine) == 1
+    assert set(mine["document_key"]) == {f"{PREFIX}BUILD-A"}
+    assert chosen.provenance["builds_read"] == [f"{PREFIX}BUILD-A"]

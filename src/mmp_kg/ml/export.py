@@ -123,6 +123,7 @@ _COMPOUNDS = """
 _DELTAS = """
     MATCH (a:Compound)-[r:PROPERTY_DELTA]->(b:Compound)
     WHERE r.scale IN $scales
+      AND ($document_keys IS NULL OR r.document_key IN $document_keys)
     RETURN a.public_id      AS from_id,
            b.public_id      AS to_id,
            r.property_name  AS property_name,
@@ -157,10 +158,12 @@ _RULE_STATISTICS = """
     MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
     WHERE r.scale IN $scales
       AND ($properties IS NULL OR r.property_name IN $properties)
+      AND ($document_keys IS NULL OR r.document_key IN $document_keys)
     RETURN r.rule_key       AS rule_key,
            r.property_name  AS property_name,
            r.scale          AS scale,
            r.radius         AS radius,
+           r.document_key   AS document_key,
            r.count          AS count,
            r.censored_pairs AS censored_pairs
     ORDER BY rule_key
@@ -170,10 +173,12 @@ _RULE_STATISTICS_WITH_STORED = """
     MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
     WHERE r.scale IN $scales
       AND ($properties IS NULL OR r.property_name IN $properties)
+      AND ($document_keys IS NULL OR r.document_key IN $document_keys)
     RETURN r.rule_key       AS rule_key,
            r.property_name  AS property_name,
            r.scale          AS scale,
            r.radius         AS radius,
+           r.document_key   AS document_key,
            r.count          AS count,
            r.censored_pairs AS censored_pairs,
            r.avg            AS avg,
@@ -220,6 +225,7 @@ _PROPERTIES = """
 _VALUES = """
     MATCH (c:Compound)-[r:HAS_PROPERTY]->(p:Property)
     WHERE r.scale IN $scales
+      AND ($document_keys IS NULL OR r.document_key IN $document_keys)
     RETURN c.public_id     AS public_id,
            p.name          AS property_name,
            r.base_property AS base_property,
@@ -382,6 +388,7 @@ def read_rule_statistics(
     scale: str = DEFAULT_SCALE,
     include_stored_statistics: bool = False,
     properties: Sequence[str] | None = None,
+    document_keys: Sequence[str] | None = None,
 ) -> pd.DataFrame:
     """Read ``MMP_RULE_ENVIRONMENT`` as a frame, statistics excluded by default.
 
@@ -390,8 +397,8 @@ def read_rule_statistics(
     populated graph -- an export of the whole graph would be both slow and
     unable to assert anything, since it would pick up every other build's rows.
 
-    ``properties`` restricts the rows to the named property columns; ``None``
-    reads them all.
+    ``properties`` restricts the rows to the named property columns and
+    ``document_keys`` to the named builds; ``None`` reads them all.
     """
     query = (
         _RULE_STATISTICS_WITH_STORED if include_stored_statistics else _RULE_STATISTICS
@@ -401,6 +408,7 @@ def read_rule_statistics(
         query,
         scales=scales_for(scale),
         properties=list(properties) if properties is not None else None,
+        document_keys=list(document_keys) if document_keys is not None else None,
     )
     return _add_rule_environment_key(frame)
 
@@ -411,6 +419,7 @@ def export_graph(
     scale: str = DEFAULT_SCALE,
     seed: int = 0,
     include_stored_statistics: bool = False,
+    document_key: str | Sequence[str] | None = None,
     driver=None,
 ) -> GraphExport:
     """Read the graph out of Neo4j into frames.
@@ -425,8 +434,30 @@ def export_graph(
     held-out ones included. ``p_value`` and ``paired_t`` are additionally NULL
     on purpose in two cases -- a spread of nought and mmpdb's unsigned
     placeholder -- and are missing, not nought, where they are.
+
+    ``document_key`` selects which build's rows to read. One database can hold
+    several: ``PROPERTY_DELTA``, ``HAS_PROPERTY`` and ``MMP_RULE_ENVIRONMENT``
+    are merged on ``document_key`` as well as their own identity, so a document
+    indexed on its own and again inside a larger set is stored as two
+    relationships, and reading both would count the same measurement twice --
+    inflating a rule's training count, satisfying a back-off cutoff it has not
+    earned, and averaging two copies of a compound's value into the properties
+    file. Left as ``None`` and the export **refuses** a graph that holds more
+    than one build rather than quietly adding them together; pass the key to
+    choose one, or a sequence of keys to say that adding them is meant.
+
+    ``MEASURED_PAIR`` carries no ``document_key`` -- the loader does not key it
+    on one -- so ``pair_rules`` is the whole database's, whatever is selected
+    here. That is sound as it stands, because it is a structural statement
+    about which transformation relates two compounds and is read with DISTINCT,
+    but it does mean a selection narrows the labels and not the topology.
     """
     settings = settings or get_settings()
+    selected_keys = (
+        None if document_key is None
+        else [document_key] if isinstance(document_key, str)
+        else list(document_key)
+    )
     own_driver = driver is None
     driver = driver or neo4j_loader.connect(settings)
     try:
@@ -436,20 +467,37 @@ def export_graph(
                 for name, query in COUNT_QUERIES.items()
             }
             compounds = _run(session, _COMPOUNDS)
-            deltas = _run(session, _DELTAS, scales=scales_for(scale))
+            deltas = _run(
+                session, _DELTAS, scales=scales_for(scale),
+                document_keys=selected_keys,
+            )
             pair_rules = _run(session, _PAIR_RULES)
             rule_statistics = read_rule_statistics(
                 session,
                 scale=scale,
                 include_stored_statistics=include_stored_statistics,
+                document_keys=selected_keys,
             )
             scaffolds = _run(session, _SCAFFOLDS)
             documents = _run(session, _DOCUMENTS)
             properties = _run(session, _PROPERTIES)
-            values = _run(session, _VALUES, scales=scales_for(scale))
+            values = _run(
+                session, _VALUES, scales=scales_for(scale),
+                document_keys=selected_keys,
+            )
     finally:
         if own_driver:
             driver.close()
+
+    builds = sorted({str(key) for key in deltas["document_key"].dropna().unique()})
+    if document_key is None and len(builds) > 1:
+        raise ValueError(
+            "This database holds more than one build and the export would add "
+            f"them together: {builds}. The same pair and property is stored "
+            "once per build, so reading them all counts a measurement twice. "
+            "Pass document_key= to choose one, or a sequence of them if adding "
+            "them is what you mean."
+        )
 
     with_log = base_properties_with_a_log_column(properties)
     deltas = select_modelling_scale(deltas, with_log, scale=scale)
@@ -489,5 +537,7 @@ def export_graph(
             "neo4j_uri": settings.neo4j_uri,
             "neo4j_database": settings.neo4j_database,
             "include_stored_statistics": include_stored_statistics,
+            "document_key": document_key,
+            "builds_read": builds,
         },
     )

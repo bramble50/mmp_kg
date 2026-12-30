@@ -411,14 +411,15 @@ def test_the_export_does_not_carry_a_rule_statistic_that_would_betray_a_delta(
     leakage.assert_no_stored_statistics(guarded, "rule_statistics export")
     numeric = guarded.select_dtypes(include=[np.number])
     assert not (numeric == betraying_delta).to_numpy().any()
-    # Exactly the identifying columns, the two counts, and the scale the
-    # property is on. ``count`` and ``censored_pairs`` are sizes rather than
-    # summaries of the labels, and ``scale`` says which units the delta is in;
-    # none of the three can betray a held-out value. Pinned as an equality
-    # rather than a subset so that a statistic added to the query later has to
-    # be declared here, where this reasoning is.
+    # Exactly the identifying columns, the two counts, and the two pieces of
+    # provenance. ``count`` and ``censored_pairs`` are sizes rather than
+    # summaries of the labels; ``scale`` says which units the delta is in and
+    # ``document_key`` which build the row came from. None of the four can
+    # betray a held-out value. Pinned as an equality rather than a subset so
+    # that a statistic added to the query later has to be declared here, where
+    # this reasoning is.
     assert set(guarded.columns) == {
-        "rule_key", "property_name", "scale", "radius", "count",
+        "rule_key", "property_name", "scale", "document_key", "radius", "count",
         "censored_pairs", "rule_environment_key",
     }
     assert guarded["rule_environment_key"].iloc[0] == (

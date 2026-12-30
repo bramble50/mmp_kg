@@ -56,12 +56,31 @@ def wide(table: pd.DataFrame, arms: list[str]) -> pd.DataFrame:
     """One row per endpoint, MAE and RMSE per arm as columns."""
     present = [arm for arm in arms if arm in set(table["baseline"])]
     rows = table[table["baseline"].isin(present)]
-    mae = rows.pivot_table(index="endpoint_key", columns="baseline", values="mae")
-    rmse = rows.pivot_table(index="endpoint_key", columns="baseline", values="rmse")
-    sizes = rows.pivot_table(index="endpoint_key", columns="baseline", values="n")
+
+    def pivot(values: str) -> pd.DataFrame:
+        # Reindexed onto the arms asked for, because ``pivot_table`` drops a
+        # column that is entirely NaN. An arm that is in the run but answered
+        # none of a subset's rows has ``n = 0`` and no error, so it survives in
+        # the sizes pivot and vanishes from the error pivots; looking it up
+        # then raises rather than rendering an empty cell. This happens on the
+        # real run: the per-assay arms answer nothing on the document split's
+        # pooled-covered subset.
+        wide_frame = rows.pivot_table(
+            index="endpoint_key", columns="baseline", values=values
+        )
+        return wide_frame.reindex(columns=present)
+
+    mae = pivot("mae")
+    rmse = pivot("rmse")
+    sizes = pivot("n")
     censored = (
         rows.groupby("endpoint_key")["censored_share"].first().rename("censored")
     )
+    if not present:
+        # A split where no arm answered anything. Rendering nothing is the
+        # honest output; raising would take the other split's table with it.
+        return pd.DataFrame(columns=["endpoint_key", "n", "censored"])
+
     frame = pd.DataFrame(index=mae.index)
     reference = sizes[present[0]].fillna(0).astype("int64")
     frame["n"] = reference

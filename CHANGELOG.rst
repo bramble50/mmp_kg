@@ -82,7 +82,17 @@ A machine-learning layer, with its baselines
   is what pushes a compound past an assay's limit, so the discarded pairs are
   disproportionately the ones where the chemistry mattered most. Nothing here
   imputes them; the share is reported per endpoint from ``censored_pairs``,
-  summed at radius 0 so each pair is counted once.
+  summed at radius 0 so each pair is counted once and matched to the training
+  pairs on the ordered pair rather than as stored -- ``MEASURED_PAIR`` keeps
+  mmpdb's direction and ``PROPERTY_DELTA`` the string ordering of the two ids,
+  and half the pair-rule rows disagree with that ordering.
+- **The export refuses to add two builds together.** ``PROPERTY_DELTA``,
+  ``HAS_PROPERTY`` and ``MMP_RULE_ENVIRONMENT`` are merged on ``document_key``
+  as well as their own identity, so a document indexed on its own and again
+  inside a larger set is stored twice and reading both counts the same
+  measurement twice. ``export_graph(document_key=...)`` chooses one, and with
+  no selector a database holding more than one build is refused rather than
+  silently summed.
 
 The graph no longer stores mmpdb's paired_t placeholder
 -------------------------------------------------------
