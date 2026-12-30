@@ -23,6 +23,10 @@ dependencies = [
     "rdkit>=2024.3",
     "neo4j>=5.26",
     "numpy>=1.26",
+    # Declared because mmp_kg.utils.rule_statistics imports it directly, for
+    # the same Student t survival function mmpdb uses. It arrives with mmpdb
+    # either way, which is why it was not listed before.
+    "scipy>=1.11",
     "pandas>=2.2",
     "SQLAlchemy>=2.0",
     "pydantic-settings>=2.2",

@@ -32,6 +32,7 @@ from mmp_kg.utils import (
     endpoints,
     property_scaling,
     provenance,
+    rule_statistics,
 )
 from mmp_kg.utils.other_utils import run_and_log_process
 
@@ -1562,6 +1563,10 @@ def export_graph_elements(
     if PAIR_DELTA_QUERY in frames:
         report_pairs_without_deltas(mmpdb)
         report_statistic_delta_agreement(mmpdb)
+        # ``count`` and ``avg`` above; the other ten statistics here, including
+        # the two an analyst filters on. Same terms: nothing is recomputed into
+        # the graph, and a disagreement is reported rather than reconciled.
+        rule_statistics.report_statistic_distribution_agreement(mmpdb)
 
     # After the checks that can refuse the export and before the CSVs: a run
     # that is going to be refused should not leave a censoring report behind

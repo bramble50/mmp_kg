@@ -284,6 +284,148 @@ unanchored lookup by property and threshold takes 143,175 dbHits unindexed
 against 849 indexed, while the compound-anchored shape is 644 either way. The
 README gives the queries and the full measurements.
 
+What the rule statistics mean
+-----------------------------
+
+``MMP_RULE_ENVIRONMENT`` carries twelve numbers straight out of mmpdb's
+``rule_environment_statistics``, computed by ``mmpdb index`` over the paired
+differences -- the same differences ``PROPERTY_DELTA`` carries -- in mmpdb's
+own direction, from the rule's from-fragment to its to-fragment. mmp_kg reads
+that table directly and **never negates a statistic**, so what a query reads
+off the graph is mmpdb's own number with mmpdb's own sign.
+
+The definitions, read from ``mmpdblib.index_algorithm.compute_aggregate_values``
+in mmpdb 3.1.6 and pinned by ``tests/test_rule_statistics.py`` so that a later
+version computing something else fails rather than quietly changing what the
+column means:
+
+======================= =====================================================
+Statistic               Definition
+======================= =====================================================
+``count``               matched pairs with a value on both sides; never nought
+``avg``                 ``sum(deltas) / count``
+``std``                 the **sample** standard deviation, dividing by
+                        ``count - 1``; NULL at ``count = 1``
+``kurtosis``            the **excess** form, ``n*M4/(M2*M2) - 3``; NULL at
+                        ``count <= 2``
+``skewness``            ``(sum((d - avg)**3) / n) / ((sum((d - avg)**2) /
+                        (n - 1))**1.5)``, which is neither of scipy's two
+                        conventions; NULL at ``count <= 2``
+``min``, ``max``        the extremes of the sorted deltas
+``q1``, ``median``,     "Method 3" quartiles of the sorted deltas, interpolated
+``q3``                  differently for each parity of ``count`` modulo 4
+``paired_t``            ``(avg / std) * sqrt(count)``, the one-sample t over
+                        the paired differences; NULL at ``count = 1``
+``p_value``             ``t.sf(abs(paired_t), count - 1) * 2`` -- two-tailed,
+                        ``count - 1`` degrees of freedom; NULL at ``count = 1``
+======================= =====================================================
+
+"Paired" names the matched pairs the deltas come from; there is no second
+sample.
+
+No statistic of the CHEMBL3301361 build disagrees with those definitions
+recomputed from the 753,054 deltas the same database holds, to within 1e-9
+relative -- largest difference 2e-09, on a ``paired_t`` of 6857.4. Of its
+674,873 statistics, 674,535 were checked in every column and 338 only in part:
+those carry a value the definitions do not determine at double precision, for
+the reasons the next two subsections give, and no recomputation can confirm or
+contradict them. The check is
+:func:`~mmp_kg.utils.rule_statistics.report_statistic_distribution_agreement`,
+which runs wherever the deltas are exported and reports rather than corrects,
+as the ``count``/``avg`` check above it does.
+
+Three stored values are not measurements
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+**The ``paired_t`` ceiling.** Where ``count > 1`` and every pair moved by
+exactly the same amount, ``std`` is nought and ``avg / std`` has no value:
+mmpdb takes the branch before dividing and writes ``paired_t = 100000000`` -- a
+hard-coded ceiling its source comments as a MySQL limitation -- with
+``p_value`` NULL. On the CHEMBL3301361 build that is 2,310 relationships, and
+``WHERE r.p_value < 0.05`` excludes every one of them.
+
+The ceiling stands for two different things, and only one of them is strong
+evidence. Where ``avg`` is non-nought the limit of the t statistic really is
+infinite, so those rows carry the most reproducible evidence a transformation
+can give. Where ``avg`` is nought as well -- 111 of the 2,323 relationships at
+the ceiling -- the quantity is ``0 / 0``, undefined rather than infinite: every
+pair moved by exactly nothing, which is evidence of no change at all. The
+ceiling reports those two cases with the same number.
+
+The ceiling also **carries no sign**: it is written as ``+100000000`` whatever
+the direction, because the branch is taken before ``avg / std``. 1,121 of the
+2,323 relationships holding it have a negative ``avg``, so a ranking by
+``r.paired_t`` descending -- the natural reading of "the most significant
+increases" -- returns transformations that *lowered* the property in every pair
+measured, ahead of every genuine measurement. Anything that ranks, weights or
+trains on ``paired_t`` must exclude ``r.paired_t = 100000000``.
+
+**t statistics from rounding.** Where the deltas differ only in their final bit
+-- the same difference computed from different measurements, which the ``z``
+scale produces readily -- the standard deviation is of order 1e-17 and the t
+statistic of order 1e16. 46 relationships on this build, of which 35 carry a
+``p_value`` below 0.05 (nought, or 6.4e-09) and 22 a ``paired_t`` of up to
+1.3e16, the largest magnitude in the table. So ``p_value < 0.05`` admits them
+and ``ORDER BY abs(r.paired_t) DESC`` returns them first: noise, then the
+sentinels, then the measurements. They are a vanishing share of the build and
+they sit exactly where a query looks first.
+
+**Skewness with no spread.** ``std`` and ``kurtosis`` come from mmpdb's
+incremental helpers, whose running mean is exact when every delta is identical,
+so both report that case faithfully as nought and NULL. ``skewness`` is
+computed from ``sum(deltas) / count`` instead, which for a delta such as -0.4
+is not that value, so both central moments are a few parts in 1e-16 and their
+ratio is whatever they round to: three deltas of -0.4 give
+``skewness = 0.544``, three of 0.1 give -0.544, three of -0.5 -- exactly
+representable -- give 0.0. 27 of the 292 relationships with ``count > 2`` and
+``std = 0`` carry a value above 0.5 in magnitude. Nothing is asymmetric about
+them.
+
+None of these three is changed on the way into the graph. Changing or dropping
+a stored value would lose information, and what the pipeline should do about
+them is an open question for the repository owner rather than a decision these
+tests take.
+
+Where a statistic is NULL
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+630,439 of the 674,873 statistics -- 93.4% -- are over a single pair, where
+``std``, ``kurtosis``, ``skewness``, ``paired_t`` and ``p_value`` are all NULL
+and the five positional statistics are that one delta. A filter such as
+``r.std < 0.5`` therefore drops 93% of the graph's statistics silently, and so
+does any significance filter. ``count = 0`` relationships, written for a
+transformation censoring left with no usable pair, carry **no statistic at
+all**, ``avg`` included; see `Censored measurements`_.
+
+Statistics do not move between builds
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A statistic is computed over the pairs that have a value for *its own*
+property, so adding a second document's compounds to a build cannot change it.
+Measured: of the 674,873 statistics in the CHEMBL3301361 build, every one has a
+counterpart under the same ``rule_key`` in a joint build over CHEMBL3301361 and
+CHEMBL1156824, and all twelve statistics are identical on every one of them.
+
+``num_pairs`` is the exception, legitimately: it is ``rule_environment``'s own
+column, the pairs a rule environment has whatever was measured on them, so the
+joint build counts the second document's pairs too -- 376 against 381 on
+``[*:1]C>>[*:1][H]`` at radius 0, and 1,206 of the 674,873 keys differ in it.
+A statistic that moved would mean document provenance had leaked into a
+measurement, which is why ``tests/test_rule_statistics.py`` enforces this over
+three real builds.
+
+An upstream note
+~~~~~~~~~~~~~~~~
+
+mmpdb's own reverse-direction queries (``mmpdblib/schema.py``) build the
+reversed result by negating ``avg``, swapping and negating ``min``/``max`` and
+``q1``/``q3`` and negating ``median``, while carrying ``paired_t`` and
+``skewness`` through unchanged. ``p_value`` is two-tailed and so genuinely
+direction-free, but ``t = (avg / std) * sqrt(n)`` negates with ``avg``, and so
+does a third central moment, so a reversed row contradicts its own mean. This
+graph is unaffected -- mmp_kg reads the table rather than those queries, and
+negates nothing -- and the finding is recorded here for an upstream report.
+
 The environment hierarchy
 -------------------------
 

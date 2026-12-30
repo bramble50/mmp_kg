@@ -589,6 +589,57 @@ QUERIES: dict[str, str] = {
                ON summed.rule_environment_id = res.rule_environment_id
               AND summed.property_name_id = res.property_name_id
     """,
+    # Every delta behind the rule statistics, keyed as the statistics are.
+    #
+    # The same differences ``get_compound_property_delta_edges`` exports, but
+    # one row per ``pair`` row rather than one per unordered compound pair, and
+    # carrying the rule environment. That is the granularity ``mmpdb index``
+    # aggregates at: ``RuleEnvironment.append_pair_properties``
+    # (mmpdblib/index_algorithm.py:1668) appends ``value2 - value1`` to the
+    # rule environment's list once per pair row, skipping the pair where either
+    # compound has no value, and ``compute_aggregate_values`` is run over that
+    # list. So a compound pair related by two rule environments contributes a
+    # delta to each, and one related at six radii contributes six.
+    #
+    # ``mmp_kg.utils.rule_statistics`` recomputes every statistic from these
+    # rows and reports any that disagrees. Not a graph element: the deltas
+    # reach the graph as PROPERTY_DELTA, where they belong to the compound pair
+    # rather than to the rule environment, for the reason
+    # ``get_compound_property_delta_edges`` gives.
+    "get_rule_environment_deltas": """
+        SELECT p.rule_environment_id   AS rule_environment_id,
+               pn.name                 AS property_name,
+               v2.value - v1.value     AS delta
+        FROM pair p
+        JOIN compound_property v1 ON v1.compound_id = p.compound1_id
+        JOIN compound_property v2
+             ON v2.compound_id = p.compound2_id
+            AND v2.property_name_id = v1.property_name_id
+        JOIN property_name pn ON pn.id = v1.property_name_id
+    """,
+    # The stored statistics themselves, keyed the same way, for the comparison
+    # against those deltas. ``get_fragment_fragment_edges`` carries the same
+    # twelve columns but keyed on ``rule_key``, which is built for the graph and
+    # names the fragments and the environment; the check is against the
+    # database's own key, so that a disagreement names the row to look at.
+    "get_rule_environment_statistics": """
+        SELECT res.rule_environment_id AS rule_environment_id,
+               pn.name                 AS property_name,
+               res.count               AS count,
+               res.avg                 AS avg,
+               res.std                 AS std,
+               res.kurtosis            AS kurtosis,
+               res.skewness            AS skewness,
+               res.min                 AS min,
+               res.q1                  AS q1,
+               res.median              AS median,
+               res.q3                  AS q3,
+               res.max                 AS max,
+               res.paired_t            AS paired_t,
+               res.p_value             AS p_value
+        FROM rule_environment_statistics res
+        JOIN property_name pn ON pn.id = res.property_name_id
+    """,
     # Compound -> Fragment : IS_FRAGMENT_OF
     # NB: the direction is Compound -> Fragment, as in mmp_kg 0.1, because the
     # NODES 2020 notebook projects IS_FRAGMENT_OF in both orientations.
