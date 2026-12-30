@@ -90,22 +90,32 @@ def wide(table: pd.DataFrame, arms: list[str], *, min_n: int = 0) -> pd.DataFram
         rows = rows[rows["endpoint_key"].isin(keep[keep >= min_n].index)]
         present = [arm for arm in present if arm in set(rows["baseline"])]
 
+    # Every endpoint in the table, whatever any arm made of it. ``pivot_table``
+    # drops an all-NaN row as readily as an all-NaN column, so an endpoint none
+    # of the selected arms could answer disappears from the error pivots, and an
+    # index taken from one of those removes it from the output altogether. That
+    # is the wrong way round: with ``--arms mmpdb_predict`` the three endpoints
+    # mmpdb answered nothing for -- kd, pka_a2, pka_b2 on the scaffold split --
+    # vanished from a table whose purpose is partly to show where it answered
+    # nothing, while the endpoints it did answer stayed. A coverage failure must
+    # not be reported as an absence.
+    endpoints = subset_size(rows).index
+
     def pivot(values: str) -> pd.DataFrame:
-        # Reindexed onto the arms asked for, because ``pivot_table`` drops a
-        # column that is entirely NaN. An arm that is in the run but answered
-        # none of a subset's rows has ``n = 0`` and no error, so it survives in
-        # the sizes pivot and vanishes from the error pivots; looking it up
-        # then raises rather than rendering an empty cell. This happens on the
-        # real run: the per-assay arms answer nothing on the document split's
-        # pooled-covered subset.
+        # Reindexed onto the arms asked for as well, because an arm that is in
+        # the run but answered none of a subset's rows has ``n = 0`` and no
+        # error: it survives in the sizes pivot and vanishes from the error
+        # pivots, and looking it up then raises rather than rendering an empty
+        # cell. That happens on the real run too -- the per-assay arms answer
+        # nothing on the document split's pooled-covered subset.
         wide_frame = rows.pivot_table(
             index="endpoint_key", columns="baseline", values=values
         )
-        return wide_frame.reindex(columns=present)
+        return wide_frame.reindex(index=endpoints, columns=present)
 
     mae = pivot("mae")
     rmse = pivot("rmse")
-    sizes = pivot("n")
+    sizes = pivot("n").fillna(0)
     censored = (
         rows.groupby("endpoint_key")["censored_share"].first().rename("censored")
     )
@@ -114,7 +124,7 @@ def wide(table: pd.DataFrame, arms: list[str], *, min_n: int = 0) -> pd.DataFram
         # honest output; raising would take the other split's table with it.
         return pd.DataFrame(columns=["endpoint_key", "n", "censored"])
 
-    frame = pd.DataFrame(index=mae.index)
+    frame = pd.DataFrame(index=endpoints)
     # The subset's own size, not the first arm's answered count. Every arm's
     # row carries how many of the subset's rows it answered and how many it did
     # not, so the two sum to the subset's membership and agree across the arms.
@@ -124,7 +134,7 @@ def wide(table: pd.DataFrame, arms: list[str], *, min_n: int = 0) -> pd.DataFram
     # scored" for 2,632 rows across four endpoints, because the per-assay
     # global mean answers none of them, and any positive --min-n then empties
     # the table.
-    membership = subset_size(rows).reindex(mae.index).fillna(0).astype("int64")
+    membership = subset_size(rows).reindex(endpoints).fillna(0).astype("int64")
     reference = membership
     frame["n"] = membership
     frame["censored"] = censored

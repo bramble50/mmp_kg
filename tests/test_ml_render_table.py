@@ -245,3 +245,27 @@ def test_the_row_count_is_the_subsets_own_not_the_first_arms(renderer):
     assert wide.loc[0, "n (a) mean"] == 0
     assert pd.isna(wide.loc[0, "MAE (a) mean"])
     assert wide.loc[0, "MAE (a) mean, pooled"] == 0.39
+
+
+def test_an_endpoint_no_selected_arm_answered_is_still_a_row(renderer):
+    """A coverage failure must not be reported as an absence.
+
+    ``pivot_table`` drops an all-NaN row as readily as an all-NaN column, so an
+    endpoint none of the selected arms could answer disappears from the error
+    pivots -- and an index taken from one of those drops it from the table.
+    With ``--arms mmpdb_predict`` on the real run that removed the three
+    endpoints mmpdb answered nothing for while keeping the ones it answered,
+    from a table whose purpose is partly to show where it answered nothing.
+    """
+    table = pd.DataFrame([
+        {**_row("answered|b|c", "mmpdb_predict", 190, 0.4, 0.57),
+         "n_unanswered": 3678},
+        {**_row("silent|b|c", "mmpdb_predict", 0, float("nan"), float("nan")),
+         "n_unanswered": 2},
+    ])
+    wide = renderer.wide(table, ["mmpdb_predict"])
+    assert list(wide["endpoint_key"]) == ["answered|b|c", "silent|b|c"]
+    silent = wide[wide["endpoint_key"] == "silent|b|c"].iloc[0]
+    assert silent["n"] == 2
+    assert silent["n (d) mmpdb"] == 0
+    assert pd.isna(silent["MAE (d) mmpdb"])

@@ -1561,16 +1561,44 @@ on the endpoint they answer 21,891, over six endpoints rather than two:
 
 document split, 57241 rows scored
 
-============================= ==== ======== ================== ==================== ===================== ================== ==================== ===================== ================= =================== ==================== ========== ============ =============
-endpoint_key                  n    censored n (a) mean, pooled MAE (a) mean, pooled RMSE (a) mean, pooled n (b) rule, pooled MAE (b) rule, pooled RMSE (b) rule, pooled n (c) GBM, pooled MAE (c) GBM, pooled RMSE (c) GBM, pooled n (a) mean MAE (a) mean RMSE (a) mean
-============================= ==== ======== ================== ==================== ===================== ================== ==================== ===================== ================= =================== ==================== ========== ============ =============
-ic50|nm|homo sapiens          9210 0.05613  9210               0.3981               0.518                 9210               0.4081               0.5317                9210              0.455               0.5817               0
-solubility|nm|(unknown)       6403 0.001425 6403               0.6989               0.934                 6403               0.6982               0.9315                6403              0.6478              0.8417               0
-permeability|nm s-1|(unknown) 2133 0        2133               0.3099               0.4476                2133               0.3099               0.4476                2133              0.3099              0.4476               2133       0.3099       0.4476
-solubility|ug.ml-1|(unknown)  1976 0.1602   1976               0.5702               0.7355                1976               0.5832               0.7511                1976              0.6159              0.7815               0
-logd|(unknown)|(unknown)      1753 0.007504 1753               1.726                1.931                 1753               1.726                1.931                 1753              1.726               1.931                1753       1.726        1.931
-inhibition|%|homo sapiens     416  0        416                8.871                15.45                 416                9.247                15.8                  416               10.42               16.18                0
-============================= ==== ======== ================== ==================== ===================== ================== ==================== ===================== ================= =================== ==================== ========== ============ =============
+=========================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ================= =================== ==================== ========== ============ =============
+endpoint_key                                n     censored n (a) mean, pooled MAE (a) mean, pooled RMSE (a) mean, pooled n (b) rule, pooled MAE (b) rule, pooled RMSE (b) rule, pooled n (c) GBM, pooled MAE (c) GBM, pooled RMSE (c) GBM, pooled n (a) mean MAE (a) mean RMSE (a) mean
+=========================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ================= =================== ==================== ========== ============ =============
+logd7.4|(unknown)|(unknown)                 13421 0        0                                                             0                                                             0                                                          0
+ic50|nm|homo sapiens                        9210  0.05613  9210               0.3981               0.518                 9210               0.4081               0.5317                9210              0.455               0.5817               0
+solubility|nm|(unknown)                     6403  0.001425 6403               0.6989               0.934                 6403               0.6982               0.9315                6403              0.6478              0.8417               0
+inhibition|%|mammarenavirus lassaense       3271  0        0                                                             0                                                             0                                                          0
+ic50|nm|mus musculus                        3128  0.002154 0                                                             0                                                             0                                                          0
+ic50|nm|rattus norvegicus                   2982  0.0776   0                                                             0                                                             0                                                          0
+ppb|%|homo sapiens                          2433  0        0                                                             0                                                             0                                                          0
+permeability|nm s-1|(unknown)               2133  0        2133               0.3099               0.4476                2133               0.3099               0.4476                2133              0.3099              0.4476               2133       0.3099       0.4476
+solubility|ug.ml-1|(unknown)                1976  0.1602   1976               0.5702               0.7355                1976               0.5832               0.7511                1976              0.6159              0.7815               0
+logd|(unknown)|(unknown)                    1753  0.007504 1753               1.726                1.931                 1753               1.726                1.931                 1753              1.726               1.931                1753       1.726        1.931
+permeability|10^-6 cm/s|(unknown)           1211  0.1417   0                                                             0                                                             0                                                          0
+ec50|nm|mammarenavirus lassaense            958   0.0479   0                                                             0                                                             0                                                          0
+ec50|nm|mammarenavirus juninense            948   0.04414  0                                                             0                                                             0                                                          0
+ec50|nm|mammarenavirus machupoense          857   0.06052  0                                                             0                                                             0                                                          0
+t1/2|hr|rattus norvegicus                   783   0.2088   0                                                             0                                                             0                                                          0
+ec50|nm|homo sapiens                        746   0.005212 0                                                             0                                                             0                                                          0
+permeability|10'-6 cm/s|(unknown)           706   0.05066  0                                                             0                                                             0                                                          0
+cl|ml.min-1.g-1|homo sapiens                693   0.1559   0                                                             0                                                             0                                                          0
+ppb|%|rattus norvegicus                     489   0        0                                                             0                                                             0                                                          0
+t1/2|hr|homo sapiens                        455   0        0                                                             0                                                             0                                                          0
+ti|(unknown)|homo sapiens                   454   0.005327 0                                                             0                                                             0                                                          0
+cl|ul.min-1.(10^6cells)-1|rattus norvegicus 422   0.04408  0                                                             0                                                             0                                                          0
+inhibition|%|homo sapiens                   416   0        416                8.871                15.45                 416                9.247                15.8                  416               10.42               16.18                0
+cc50|nm|chlorocebus sabaeus                 355   0.1856   0                                                             0                                                             0                                                          0
+pka_b1|(unknown)|(unknown)                  250   0        0                                                             0                                                             0                                                          0
+ic50|nm|(unknown)                           221   0.001499 0                                                             0                                                             0                                                          0
+pka_a1|(unknown)|(unknown)                  179   0        0                                                             0                                                             0                                                          0
+cl|ul.min-1.(10^6cells)-1|homo sapiens      138   0.03247  0                                                             0                                                             0                                                          0
+ppb|%|canis lupus familiaris                122   0        0                                                             0                                                             0                                                          0
+ppb|%|mus musculus                          60    0        0                                                             0                                                             0                                                          0
+pka_b2|(unknown)|(unknown)                  32    0        0                                                             0                                                             0                                                          0
+ppb|%|cavia porcellus                       31    0        0                                                             0                                                             0                                                          0
+pka_a2|(unknown)|(unknown)                  4     0        0                                                             0                                                             0                                                          0
+kd|nm|homo sapiens                          1     0        0                                                             0                                                             0                                                          0
+=========================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ================= =================== ==================== ========== ============ =============
 
 The two rows with an ``n (a) mean`` of their own are the per-assay accident;
 the other four are the endpoints that only pooling reaches. On every one of
@@ -1630,6 +1658,12 @@ the held-out pairs reach: a number that is right for no fold, under a label
 that says otherwise. A rule environment two folds both train on is counted
 twice, which is what weighting by evidence means and is why this is a share
 and not a population.
+
+An endpoint no arm could answer stays in the table as a row of blanks beside
+its row count, rather than disappearing: ``kd|nm|homo sapiens`` holds one
+held-out pair on the scaffold split and two on the document split, and no arm
+answers either. A table that drops such an endpoint reports a coverage failure
+as an absence, which is the one reading it must not have.
 
 A fold whose training pairs reach no rule environment at radius 0 reports
 **nothing** rather than the build's figure: the join is applied even when it
