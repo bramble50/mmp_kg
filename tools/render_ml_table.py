@@ -52,10 +52,43 @@ SUBSETS = {
 }
 
 
-def wide(table: pd.DataFrame, arms: list[str]) -> pd.DataFrame:
-    """One row per endpoint, MAE and RMSE per arm as columns."""
+def subset_size(table: pd.DataFrame) -> pd.Series:
+    """How many rows each endpoint contributes to this table.
+
+    Every arm's record carries how many of the endpoint's rows it answered and
+    how many it did not, and the two sum to the same membership for each arm,
+    so the size does not depend on which arm is read. Taking it from whichever
+    arm comes first makes the number mean something different depending on the
+    order the arms were asked for: with the default order the document split's
+    pooled-covered subset read "0 rows scored" for 2,632 rows across four
+    endpoints, because the per-assay arms answer none of them, and any positive
+    ``--min-n`` then emptied the table.
+    """
+    if table.empty:
+        return pd.Series(dtype="int64")
+    return (
+        (table["n"].fillna(0) + table["n_unanswered"].fillna(0))
+        .groupby(table["endpoint_key"])
+        .max()
+        .astype("int64")
+    )
+
+
+def wide(table: pd.DataFrame, arms: list[str], *, min_n: int = 0) -> pd.DataFrame:
+    """One row per endpoint, MAE and RMSE per arm as columns.
+
+    ``min_n`` drops the endpoints with fewer than that many rows *before* the
+    columns are chosen, so that an arm earns its own ``n`` column by differing
+    from the others on a row that is rendered. One endpoint of a single row
+    that no arm answered would otherwise give every arm an ``n`` column in a
+    table the endpoint itself is cut from.
+    """
     present = [arm for arm in arms if arm in set(table["baseline"])]
     rows = table[table["baseline"].isin(present)]
+    if min_n > 0 and not rows.empty:
+        keep = subset_size(rows)
+        rows = rows[rows["endpoint_key"].isin(keep[keep >= min_n].index)]
+        present = [arm for arm in present if arm in set(rows["baseline"])]
 
     def pivot(values: str) -> pd.DataFrame:
         # Reindexed onto the arms asked for, because ``pivot_table`` drops a
@@ -82,8 +115,18 @@ def wide(table: pd.DataFrame, arms: list[str]) -> pd.DataFrame:
         return pd.DataFrame(columns=["endpoint_key", "n", "censored"])
 
     frame = pd.DataFrame(index=mae.index)
-    reference = sizes[present[0]].fillna(0).astype("int64")
-    frame["n"] = reference
+    # The subset's own size, not the first arm's answered count. Every arm's
+    # row carries how many of the subset's rows it answered and how many it did
+    # not, so the two sum to the subset's membership and agree across the arms.
+    # Taking ``n`` from whichever arm comes first makes the column mean
+    # something different depending on the order they were asked for: with the
+    # default order the document split's pooled-covered subset reads "0 rows
+    # scored" for 2,632 rows across four endpoints, because the per-assay
+    # global mean answers none of them, and any positive --min-n then empties
+    # the table.
+    membership = subset_size(rows).reindex(mae.index).fillna(0).astype("int64")
+    reference = membership
+    frame["n"] = membership
     frame["censored"] = censored
     for arm in present:
         label = SHORT.get(arm, arm)
@@ -141,11 +184,13 @@ def main(argv: list[str] | None = None) -> int:
         if not records:
             print(f"\n{split['split']} split: no {key}")
             continue
-        table = wide(pd.DataFrame(records), arms)
-        # Counted before --min-n drops the thin endpoints, so that the heading
-        # describes the table's row set rather than the rows left on screen.
-        rows_in_table = int(table["n"].sum())
-        table = table[table["n"] >= args.min_n]
+        frame = pd.DataFrame(records)
+        # Counted over every endpoint, before --min-n drops the thin ones, so
+        # that the heading describes the table's row set rather than the rows
+        # left on screen -- and from the subset's own membership rather than
+        # from whichever arm happens to be first.
+        rows_in_table = int(subset_size(frame).sum())
+        table = wide(frame, arms, min_n=args.min_n)
         # The whole held-out set's size belongs over the whole held-out set's
         # table and nowhere else: over a subset it would overstate the rows the
         # figures beneath it were measured on by an order of magnitude.

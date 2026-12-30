@@ -200,14 +200,16 @@ def test_an_arm_that_answered_no_row_of_a_subset_still_renders(renderer):
     It happens on the real run: on the document split's pooled-covered subset
     the per-assay arms answer nothing at all."""
     table = pd.DataFrame([
-        _row("a|b|c", "global_mean", 0, float("nan"), float("nan")),
-        _row("a|b|c", "global_mean (endpoint)", 1419, 0.39, 0.51),
+        {**_row("a|b|c", "global_mean", 0, float("nan"), float("nan")),
+         "n_unanswered": 1419},
+        {**_row("a|b|c", "global_mean (endpoint)", 1419, 0.39, 0.51),
+         "n_unanswered": 0},
     ])
     wide = renderer.wide(table, ["global_mean", "global_mean (endpoint)"])
-    assert wide.loc[0, "n"] == 0
     assert pd.isna(wide.loc[0, "MAE (a) mean"])
+    assert pd.isna(wide.loc[0, "RMSE (a) mean"])
+    assert wide.loc[0, "n (a) mean"] == 0
     assert wide.loc[0, "MAE (a) mean, pooled"] == 0.39
-    assert wide.loc[0, "n (a) mean, pooled"] == 1419
 
 
 def test_a_split_where_no_arm_answered_renders_nothing_rather_than_raising(
@@ -219,3 +221,27 @@ def test_a_split_where_no_arm_answered_renders_nothing_rather_than_raising(
     wide = renderer.wide(empty, ["global_mean"])
     assert wide.empty
     assert list(wide.columns) == ["endpoint_key", "n", "censored"]
+
+
+def test_the_row_count_is_the_subsets_own_not_the_first_arms(renderer):
+    """``n`` is how many rows the subset holds, which is not the same as how
+    many the first arm answered.
+
+    Every arm's record carries what it answered and what it did not, and the two
+    sum to the subset's membership, so the count does not depend on the order
+    the arms were asked for. Taking it from the first arm made the document
+    split's pooled-covered subset read "0 rows scored" under the default arm
+    order -- 2,632 rows across four endpoints -- because the per-assay arms
+    answer none of them, and any positive ``--min-n`` then emptied the table.
+    """
+    table = pd.DataFrame([
+        {**_row("a|b|c", "global_mean", 0, float("nan"), float("nan")),
+         "n_unanswered": 1419},
+        {**_row("a|b|c", "global_mean (endpoint)", 1419, 0.39, 0.51),
+         "n_unanswered": 0},
+    ])
+    wide = renderer.wide(table, ["global_mean", "global_mean (endpoint)"])
+    assert wide.loc[0, "n"] == 1419
+    assert wide.loc[0, "n (a) mean"] == 0
+    assert pd.isna(wide.loc[0, "MAE (a) mean"])
+    assert wide.loc[0, "MAE (a) mean, pooled"] == 0.39

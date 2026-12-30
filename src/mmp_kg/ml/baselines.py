@@ -56,6 +56,7 @@ import numpy as np
 import pandas as pd
 
 from mmp_kg.ml import leakage
+from mmp_kg.utils.mmpdb_utils import _require_mmpdb
 
 _logger = logging.getLogger(__name__)
 
@@ -332,7 +333,7 @@ def index_training_mmpdb(
             )
         output.unlink()
     command = [
-        "mmpdb", "index", str(fragdb), "-o", str(output),
+        *_require_mmpdb(), "index", str(fragdb), "-o", str(output),
         "--properties", str(properties),
     ]
     completed = subprocess.run(
@@ -363,7 +364,7 @@ def _predict_one(
     if not isinstance(reference, str) or not isinstance(target, str):
         return float("nan"), "missing_smiles"
     command = [
-        "mmpdb", "predict", str(database),
+        *_require_mmpdb(), "predict", str(database),
         "--reference", reference,
         "--smiles", target,
         "--property", str(row["property_name"]),

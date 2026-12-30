@@ -214,3 +214,45 @@ def test_indexing_refuses_to_replace_a_database_it_does_not_own(tmp_path):
             existing,
             overwrite=True,
         )
+
+
+def test_mmpdb_is_resolved_the_way_the_build_pipeline_resolves_it(
+    tmp_path, monkeypatch
+):
+    """Both subprocess calls go through ``mmpdb_utils._require_mmpdb``.
+
+    It prefers a console script on PATH, then one beside ``sys.executable``, and
+    falls back to ``python -m mmpdblib``. A hard-coded ``"mmpdb"`` works only
+    when the virtual environment holding it is activated, so a graph this
+    environment built successfully could not be evaluated in it -- the mmpdb arm
+    would abort at its first indexing call with ``FileNotFoundError`` while
+    mmpdb sat next to the interpreter that was running the script.
+    """
+    resolved = ["/opt/venv/bin/mmpdb"]
+    monkeypatch.setattr(baselines, "_require_mmpdb", lambda: resolved)
+    seen = []
+
+    class _Completed:
+        returncode = 1
+        stdout = ""
+        stderr = "nope"
+
+    monkeypatch.setattr(
+        baselines.subprocess, "run",
+        lambda command, **kwargs: seen.append(command) or _Completed(),
+    )
+
+    with pytest.raises(RuntimeError, match="mmpdb index failed"):
+        baselines.index_training_mmpdb(
+            tmp_path / "f.fragdb", tmp_path / "p.properties", tmp_path / "o.mmpdb"
+        )
+    assert seen[0][:2] == [*resolved, "index"]
+
+    pairs = pd.DataFrame(
+        [{"from_id": "A1", "to_id": "A2", "property_name": "p_log", "delta": 1.0}]
+    )
+    baselines.mmpdb_predict(
+        pairs, pd.Series({"A1": "CCO", "A2": "CCCO"}), tmp_path / "o.mmpdb",
+        workers=1,
+    )
+    assert seen[1][:2] == [*resolved, "predict"]
