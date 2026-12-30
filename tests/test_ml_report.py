@@ -1,0 +1,152 @@
+"""Per-endpoint reporting, and the censoring the labels carry.
+
+Two claims are pinned here. That a baseline which declines to answer is counted
+as declining rather than scored as having answered nought -- the opposite would
+flatter it on exactly the pairs it knows least about. And that the censored
+share is summed at one radius, because every pair has an environment at each
+radius it was indexed at and summing over all six would inflate the counts
+about sixfold while leaving the ratio looking the same.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from mmp_kg.ml import report
+
+
+def test_metrics_drop_an_unanswered_row_and_count_it():
+    actual = pd.Series([1.0, 2.0, 3.0])
+    predicted = pd.Series([1.0, 2.0, np.nan])
+    scored = report.metrics(actual, predicted)
+    assert scored["n"] == 2
+    assert scored["n_unanswered"] == 1
+    assert scored["mae"] == pytest.approx(0.0)
+
+
+def test_metrics_are_mae_and_rmse_and_not_each_other():
+    """RMSE exceeds MAE whenever the errors differ in size, so a run that
+    reports the two as equal has computed one of them twice."""
+    actual = pd.Series([0.0, 0.0])
+    predicted = pd.Series([1.0, 3.0])
+    scored = report.metrics(actual, predicted)
+    assert scored["mae"] == pytest.approx(2.0)
+    assert scored["rmse"] == pytest.approx(np.sqrt(5.0))
+
+
+def test_metrics_of_nothing_are_not_nought():
+    scored = report.metrics(pd.Series([1.0]), pd.Series([np.nan]))
+    assert scored["n"] == 0
+    assert np.isnan(scored["mae"])
+
+
+def test_per_endpoint_reports_one_row_per_endpoint_and_arm():
+    frame = pd.DataFrame(
+        [
+            {"endpoint_key": "LogD", "delta": 1.0, "pred_a": 1.0, "pred_b": 2.0},
+            {"endpoint_key": "CL", "delta": 2.0, "pred_a": 0.0, "pred_b": 2.0},
+        ]
+    )
+    scored = report.per_endpoint(frame, {"a": "pred_a", "b": "pred_b"})
+    assert len(scored) == 4
+    assert set(scored["endpoint_key"]) == {"LogD", "CL"}
+    assert set(scored["baseline"]) == {"a", "b"}
+    # Every row carries its own test-set size, which is the point of reporting
+    # per endpoint at all.
+    assert set(scored["n"]) == {1}
+
+
+def test_the_censored_share_is_summed_at_one_radius_only():
+    statistics = pd.DataFrame(
+        [
+            {"rule_key": "r|e|0|p_log", "rule_environment_key": "r|e|0",
+             "property_name": "p_log", "radius": 0, "count": 3,
+             "censored_pairs": 1},
+            {"rule_key": "r|e|1|p_log", "rule_environment_key": "r|e|1",
+             "property_name": "p_log", "radius": 1, "count": 3,
+             "censored_pairs": 1},
+        ]
+    )
+    endpoint_of = pd.Series({"p_log": "LogD"})
+    shared = report.censored_share(statistics, endpoint_of)
+    assert len(shared) == 1
+    assert shared["measured_pairs"].iloc[0] == 3
+    assert shared["censored_pairs"].iloc[0] == 1
+    assert shared["censored_share"].iloc[0] == pytest.approx(0.25)
+    assert shared["scope"].iloc[0] == "build"
+
+
+def test_a_null_censoring_record_is_not_read_as_nought_lost():
+    """``censored_pairs`` is null where nothing counted it, which is not a
+    claim that nothing was lost -- but it cannot be summed either, so it
+    contributes nothing rather than stopping the sum."""
+    statistics = pd.DataFrame(
+        [
+            {"rule_key": "r|e|0|p_log", "rule_environment_key": "r|e|0",
+             "property_name": "p_log", "radius": 0, "count": 4,
+             "censored_pairs": None},
+        ]
+    )
+    shared = report.censored_share(statistics, pd.Series({"p_log": "LogD"}))
+    assert shared["censored_share"].iloc[0] == pytest.approx(0.0)
+
+
+def test_the_censored_share_can_be_restricted_to_the_training_rules():
+    statistics = pd.DataFrame(
+        [
+            {"rule_key": "r|e|0|p_log", "rule_environment_key": "r|e|0",
+             "property_name": "p_log", "radius": 0, "count": 2,
+             "censored_pairs": 8},
+            {"rule_key": "s|e|0|p_log", "rule_environment_key": "s|e|0",
+             "property_name": "p_log", "radius": 0, "count": 10,
+             "censored_pairs": 0},
+        ]
+    )
+    pair_rules = pd.DataFrame(
+        [{"from_id": "A1", "to_id": "A2", "rule_environment_key": "r|e|0",
+          "radius": 0}]
+    )
+    train = pd.DataFrame(
+        [{"from_id": "A1", "to_id": "A2", "property_name": "p_log", "delta": 1.0}]
+    )
+    shared = report.censored_share(
+        statistics, pd.Series({"p_log": "LogD"}),
+        pair_rules=pair_rules, train_pairs=train,
+    )
+    assert shared["scope"].iloc[0] == "training rules"
+    assert shared["censored_share"].iloc[0] == pytest.approx(0.8)
+
+
+def test_the_baseline_table_carries_the_censored_share_beside_the_metric():
+    scores = pd.DataFrame(
+        [{"endpoint_key": "LogD", "baseline": "a", "n": 10, "n_unanswered": 0,
+          "mae": 0.5, "rmse": 0.7}]
+    )
+    censoring = pd.DataFrame(
+        [{"endpoint_key": "LogD", "censored_share": 0.2, "censored_pairs": 4,
+          "scope": "training rules"}]
+    )
+    table = report.baseline_table(scores, censoring, split="scaffold")
+    assert table["split"].iloc[0] == "scaffold"
+    assert table["censored_share"].iloc[0] == pytest.approx(0.2)
+
+
+def test_the_rst_table_rules_match_the_widest_cell():
+    """A malformed table is a docs warning, and the docs build treats warnings
+    as errors, so the underline cannot be allowed to come up short."""
+    table = pd.DataFrame(
+        [{"endpoint_key": "a_very_long_endpoint_key_indeed", "mae": 0.123456}]
+    )
+    rendered = report.as_rst(table)
+    lines = rendered.splitlines()
+    assert lines[0] == lines[2] == lines[-1]
+    assert len(lines[0]) >= len("a_very_long_endpoint_key_indeed")
+    assert "0.1235" in rendered
+
+
+def test_the_markdown_table_has_a_header_rule_per_column():
+    table = pd.DataFrame([{"a": 1, "b": 2.0}])
+    lines = report.as_markdown(table).splitlines()
+    assert lines[1].count("---") == 2

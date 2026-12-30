@@ -1,0 +1,201 @@
+"""Reading the graph out as frames a model can be built from.
+
+The live tests here open the *configured* database, which may hold a real
+build, so they assert that what they wrote is present rather than asserting a
+count over the whole graph, and they clean up in a fixture finalizer scoped to
+the exact keys they wrote.
+"""
+
+from __future__ import annotations
+
+import os
+
+import pandas as pd
+import pytest
+
+from mmp_kg.ml import export
+from mmp_kg.settings import Settings
+from mmp_kg.utils import neo4j_loader
+
+PREFIX = "mmpkg-test-mlexport-"
+
+
+# --------------------------------------------------------------- unit tests
+def test_the_rule_environment_key_is_the_rule_key_without_the_property():
+    """The join between ``MMP_RULE_ENVIRONMENT`` and ``MEASURED_PAIR``.
+
+    ``rule_key`` is ``from>>to|smarts|radius|property_name`` and
+    ``rule_environment_key`` is the same string without the property, so the
+    two join once the last field is removed. Splitting from the right is safe
+    because a property column name is sanitised to ``[A-Za-z0-9_.+-]``.
+    """
+    frame = pd.DataFrame(
+        {"rule_key": ["[*:1]F>>[*:1]Cl|[#6]|3|3301363_LogD7.4_none_none_log"]}
+    )
+    keyed = export._add_rule_environment_key(frame)
+    assert keyed["rule_environment_key"].iloc[0] == "[*:1]F>>[*:1]Cl|[#6]|3"
+
+
+def test_an_empty_statistics_frame_still_gains_the_key_column():
+    keyed = export._add_rule_environment_key(pd.DataFrame(columns=["rule_key"]))
+    assert "rule_environment_key" in keyed.columns
+    assert keyed.empty
+
+
+def test_a_property_with_no_endpoint_falls_back_to_its_assay():
+    """A graph loaded before the endpoint decomposition existed carries no
+    endpoint key. Grouping those by assay keeps them separate, where mapping
+    them all to one missing value would pool every such column into one."""
+    graph = export.GraphExport(
+        compounds=pd.DataFrame(),
+        deltas=pd.DataFrame(
+            [{"from_id": "A1", "to_id": "A2", "property_name": "old_log",
+              "base_property": "old", "document_key": "d", "delta": 1.0}]
+        ),
+        pair_rules=pd.DataFrame(),
+        rule_statistics=pd.DataFrame(),
+        scaffolds=pd.DataFrame(),
+        documents=pd.DataFrame(),
+        properties=pd.DataFrame(
+            [{"name": "old_log", "base_property": "old", "scale": "log",
+              "endpoint_key": None}]
+        ),
+        values=pd.DataFrame(),
+        counts={},
+    )
+    assert graph.endpoint_of()["old_log"] == "old"
+    assert graph.with_endpoints()["endpoint_key"].iloc[0] == "old"
+
+
+def test_the_endpoint_join_is_on_the_scaled_column_name():
+    """Both scales of one column point at one endpoint, so a ``log`` delta and
+    the same delta on ``raw`` must resolve to the same endpoint."""
+    graph = export.GraphExport(
+        compounds=pd.DataFrame(),
+        deltas=pd.DataFrame(
+            [{"from_id": "A1", "to_id": "A2", "property_name": "cl_log",
+              "base_property": "cl", "document_key": "d", "delta": 1.0},
+             {"from_id": "A1", "to_id": "A2", "property_name": "cl",
+              "base_property": "cl", "document_key": "d", "delta": 2.0}]
+        ),
+        pair_rules=pd.DataFrame(),
+        rule_statistics=pd.DataFrame(),
+        scaffolds=pd.DataFrame(),
+        documents=pd.DataFrame(),
+        properties=pd.DataFrame(
+            [{"name": "cl_log", "base_property": "cl", "scale": "log",
+              "endpoint_key": "CL|mL.min-1.g-1|Homo sapiens"},
+             {"name": "cl", "base_property": "cl", "scale": "raw",
+              "endpoint_key": "CL|mL.min-1.g-1|Homo sapiens"}]
+        ),
+        values=pd.DataFrame(),
+        counts={},
+    )
+    assert graph.with_endpoints()["endpoint_key"].nunique() == 1
+
+
+def test_the_label_derived_statistics_name_every_statistic_of_the_deltas():
+    """``count`` and ``censored_pairs`` are counts of pairs, not functions of
+    their values, so they are deliberately absent from the list."""
+    assert "avg" in export.LABEL_DERIVED_STATISTICS
+    assert "count" not in export.LABEL_DERIVED_STATISTICS
+    assert "censored_pairs" not in export.LABEL_DERIVED_STATISTICS
+
+
+# -------------------------------------------------------- integration tests
+@pytest.fixture
+def live_driver():
+    settings = Settings()
+    try:
+        driver = neo4j_loader.connect(settings)
+    except Exception as exc:  # noqa: BLE001 - any connectivity failure means skip
+        message = f"No Neo4j available ({type(exc).__name__}: {exc})."
+        if os.environ.get("MMPKG_REQUIRE_NEO4J"):
+            pytest.fail(f"{message} MMPKG_REQUIRE_NEO4J is set, so this is a failure.")
+        pytest.skip(f"{message} Set MMPKG_NEO4J_* to run it.")
+    try:
+        yield driver, settings
+    finally:
+        with driver.session(database=settings.neo4j_database) as session:
+            session.run(
+                "MATCH (a)-[r]-(b) WHERE r.property_name STARTS WITH $p DELETE r",
+                p=PREFIX,
+            ).consume()
+            session.run(
+                "MATCH (n) WHERE n.smiles STARTS WITH $p OR n.name STARTS WITH $p "
+                "DETACH DELETE n",
+                p=PREFIX,
+            ).consume()
+        driver.close()
+
+
+def test_the_statistics_read_is_deterministic_and_filtered(live_driver):
+    """Two reads of one graph agree row for row, and the filter is honoured.
+
+    Determinism is asserted because the figures in a report are tied to the
+    export they came from: a query whose row order depended on the server would
+    make two runs of the same experiment incomparable for no visible reason.
+    """
+    driver, settings = live_driver
+    property_name = f"{PREFIX}p_log"
+    other = f"{PREFIX}other_log"
+
+    with driver.session(database=settings.neo4j_database) as session:
+        for index, name in enumerate([property_name, property_name, other]):
+            session.run(
+                """
+                MERGE (a:Fragment {smiles: $from_fragment})
+                MERGE (b:Fragment {smiles: $to_fragment})
+                MERGE (a)-[r:MMP_RULE_ENVIRONMENT {rule_key: $rule_key}]->(b)
+                SET r.property_name = $property_name, r.scale = 'log',
+                    r.radius = $radius, r.count = 2, r.censored_pairs = 0
+                """,
+                from_fragment=f"{PREFIX}from{index}",
+                to_fragment=f"{PREFIX}to{index}",
+                rule_key=f"{PREFIX}from{index}>>{PREFIX}to{index}|{PREFIX}e|{index}|{name}",
+                property_name=name,
+                radius=index,
+            ).consume()
+
+        first = export.read_rule_statistics(
+            session, scale="log", properties=[property_name]
+        )
+        second = export.read_rule_statistics(
+            session, scale="log", properties=[property_name]
+        )
+        both = export.read_rule_statistics(
+            session, scale="log", properties=[property_name, other]
+        )
+
+    pd.testing.assert_frame_equal(first, second)
+    assert len(first) == 2
+    assert set(first["property_name"]) == {property_name}
+    assert len(both) == 3
+
+
+def test_a_scale_the_graph_does_not_hold_reads_as_no_rows(live_driver):
+    """The control for the filter: it selects rather than merely returning
+    whatever the graph has."""
+    driver, settings = live_driver
+    with driver.session(database=settings.neo4j_database) as session:
+        session.run(
+            """
+            MERGE (a:Fragment {smiles: $from_fragment})
+            MERGE (b:Fragment {smiles: $to_fragment})
+            MERGE (a)-[r:MMP_RULE_ENVIRONMENT {rule_key: $rule_key}]->(b)
+            SET r.property_name = $property_name, r.scale = 'log',
+                r.radius = 0, r.count = 1, r.censored_pairs = 0
+            """,
+            from_fragment=f"{PREFIX}sfrom",
+            to_fragment=f"{PREFIX}sto",
+            rule_key=f"{PREFIX}sfrom>>{PREFIX}sto|{PREFIX}e|0|{PREFIX}s_log",
+            property_name=f"{PREFIX}s_log",
+        ).consume()
+        on_log = export.read_rule_statistics(
+            session, scale="log", properties=[f"{PREFIX}s_log"]
+        )
+        on_raw = export.read_rule_statistics(
+            session, scale="raw", properties=[f"{PREFIX}s_log"]
+        )
+    assert len(on_log) == 1
+    assert on_raw.empty

@@ -1,0 +1,210 @@
+"""Per-endpoint metrics, and the censoring that shaped the labels.
+
+Every figure here is reported **per endpoint**, with the test-set size beside
+it. That is not presentation, it is the result of a measurement: supervision on
+this graph is spread very unevenly, so a metric averaged over all endpoints is
+the largest endpoint's metric wearing a hat. There is no function in this
+module that returns one number for a whole run, and that is deliberate.
+
+The censored share
+==================
+
+``MMP_RULE_ENVIRONMENT.censored_pairs`` counts the pairs a rule environment
+lost because a measurement was reported only as a bound. Those pairs are not in
+the labels at all -- censored values are dropped before the properties file is
+written -- so the share is not a correction to anything. It is the size of the
+bias the labels carry:
+
+A transformation that works well is what pushes a compound past an assay's
+limit, so the discarded pairs are disproportionately the ones where the
+chemistry mattered most. A model trained on what survives inherits that, and
+its errors will be smallest where the effect was smallest. Nothing in this
+package fixes that and nothing here imputes a censored value; the share is
+reported so that a figure is read in its light.
+
+Counted in mmpdb ``pair`` rows, the same unit as ``count``, and summed over the
+**radius-0** rule environments alone. Every pair has an environment at each
+radius it was indexed at, so summing over all radii would multiply both the
+measured and the censored counts by roughly six and invite them to be read as
+pair counts. Radius 0 is the one environment every pair has exactly once.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import numpy as np
+import pandas as pd
+
+_logger = logging.getLogger(__name__)
+
+#: The radius whose rule environments are summed for the censored share. Not a
+#: choice about radii -- radii 0-5 all stay in the graph and in the model -- but
+#: the one radius at which each pair is counted exactly once.
+CENSORING_RADIUS = 0
+
+
+def metrics(actual: pd.Series, predicted: pd.Series) -> dict:
+    """MAE, RMSE and the number of rows they were computed over.
+
+    Rows where either side is missing are dropped and counted, never filled:
+    a baseline that declines to answer has declined, and scoring its silence as
+    nought would flatter it on exactly the pairs it knows least about.
+    """
+    frame = pd.DataFrame({"actual": actual, "predicted": predicted}).astype("float64")
+    usable = frame.dropna()
+    if usable.empty:
+        return {"n": 0, "n_unanswered": len(frame), "mae": np.nan, "rmse": np.nan}
+    error = usable["predicted"] - usable["actual"]
+    return {
+        "n": len(usable),
+        "n_unanswered": int(len(frame) - len(usable)),
+        "mae": float(error.abs().mean()),
+        "rmse": float(np.sqrt((error**2).mean())),
+    }
+
+
+def per_endpoint(
+    frame: pd.DataFrame,
+    prediction_columns: dict[str, str],
+    *,
+    group: str = "endpoint_key",
+) -> pd.DataFrame:
+    """One row per (endpoint, baseline), with MAE, RMSE and the test-set size.
+
+    ``prediction_columns`` maps a reported name to the column holding that
+    baseline's predictions, so the caller names the arms rather than this
+    module guessing them from column order.
+    """
+    rows = []
+    for endpoint, group_rows in frame.groupby(group, sort=True):
+        for name, column in prediction_columns.items():
+            if column not in group_rows:
+                continue
+            scores = metrics(group_rows["delta"], group_rows[column])
+            rows.append({group: endpoint, "baseline": name, **scores})
+    return pd.DataFrame(rows)
+
+
+def censored_share(
+    rule_statistics: pd.DataFrame,
+    endpoint_of: pd.Series,
+    *,
+    pair_rules: pd.DataFrame | None = None,
+    train_pairs: pd.DataFrame | None = None,
+    radius: int = CENSORING_RADIUS,
+) -> pd.DataFrame:
+    """How censored each endpoint's training data was.
+
+    With ``pair_rules`` and ``train_pairs``, the sum is restricted to the rule
+    environments the training pairs actually occupy, which is the figure the
+    phrase means: how much evidence was lost from the transformations the model
+    was trained on. Without them it is the whole build's figure for that
+    endpoint, which is the right fallback and is labelled as such by the
+    ``scope`` column.
+    """
+    statistics = rule_statistics[rule_statistics["radius"] == radius].copy()
+    scope = "build"
+    if pair_rules is not None and train_pairs is not None:
+        pairs = train_pairs[["from_id", "to_id", "property_name"]].drop_duplicates()
+        reachable = pair_rules[pair_rules["radius"] == radius]
+        keys = (
+            pairs.merge(
+                reachable,
+                left_on=["from_id", "to_id"],
+                right_on=["from_id", "to_id"],
+                how="inner",
+            )[["rule_environment_key", "property_name"]]
+            .drop_duplicates()
+        )
+        if not keys.empty:
+            statistics = statistics.merge(
+                keys, on=["rule_environment_key", "property_name"], how="inner"
+            )
+            scope = "training rules"
+
+    statistics["endpoint_key"] = statistics["property_name"].map(endpoint_of)
+    statistics["censored_pairs"] = statistics["censored_pairs"].fillna(0)
+    grouped = statistics.groupby("endpoint_key", sort=True).agg(
+        measured_pairs=("count", "sum"),
+        censored_pairs=("censored_pairs", "sum"),
+        rule_environments=("rule_key", "size"),
+    )
+    total = grouped["measured_pairs"] + grouped["censored_pairs"]
+    grouped["censored_share"] = np.where(
+        total > 0, grouped["censored_pairs"] / total, np.nan
+    )
+    grouped["scope"] = scope
+    grouped["radius"] = radius
+    return grouped.reset_index()
+
+
+def baseline_table(
+    scores: pd.DataFrame, censoring: pd.DataFrame, *, split: str
+) -> pd.DataFrame:
+    """The table PR 5a ends with: per endpoint, per baseline, on one split."""
+    table = scores.copy()
+    table.insert(0, "split", split)
+    merged = table.merge(
+        censoring[["endpoint_key", "censored_share", "censored_pairs", "scope"]],
+        on="endpoint_key",
+        how="left",
+    )
+    return merged.sort_values(["endpoint_key", "baseline"]).reset_index(drop=True)
+
+
+def as_rst(table: pd.DataFrame, columns: dict[str, str] | None = None) -> str:
+    """Render a table as a reStructuredText simple table.
+
+    Written out rather than taken from a library because the docs build is run
+    with warnings as errors and a malformed table is a warning: the column
+    widths here are computed from the content, so a long endpoint key cannot
+    silently overflow its underline.
+    """
+    if columns:
+        table = table[list(columns)].rename(columns=columns)
+    rendered = table.copy()
+    for column in rendered.columns:
+        if pd.api.types.is_float_dtype(rendered[column]):
+            rendered[column] = rendered[column].map(
+                lambda value: "" if pd.isna(value) else f"{value:.4g}"
+            )
+        else:
+            rendered[column] = rendered[column].astype(str)
+    headings = [str(column) for column in rendered.columns]
+    widths = [
+        max(len(heading), *(len(value) for value in rendered[column]))
+        if len(rendered)
+        else len(heading)
+        for heading, column in zip(headings, rendered.columns, strict=True)
+    ]
+    rule = " ".join("=" * width for width in widths)
+    lines = [rule, " ".join(h.ljust(w) for h, w in zip(headings, widths, strict=True)).rstrip()]
+    lines.append(rule)
+    for _, row in rendered.iterrows():
+        lines.append(
+            " ".join(
+                str(value).ljust(width)
+                for value, width in zip(row, widths, strict=True)
+            ).rstrip()
+        )
+    lines.append(rule)
+    return "\n".join(lines)
+
+
+def as_markdown(table: pd.DataFrame, columns: dict[str, str] | None = None) -> str:
+    """Render a table as GitHub-flavoured Markdown, for a pull request body."""
+    if columns:
+        table = table[list(columns)].rename(columns=columns)
+    rendered = table.copy()
+    for column in rendered.columns:
+        if pd.api.types.is_float_dtype(rendered[column]):
+            rendered[column] = rendered[column].map(
+                lambda value: "" if pd.isna(value) else f"{value:.4g}"
+            )
+    headings = [str(column) for column in rendered.columns]
+    lines = ["| " + " | ".join(headings) + " |"]
+    lines.append("|" + "|".join("---" for _ in headings) + "|")
+    for _, row in rendered.iterrows():
+        lines.append("| " + " | ".join(str(value) for value in row) + " |")
+    return "\n".join(lines)

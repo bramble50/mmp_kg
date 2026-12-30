@@ -1243,6 +1243,168 @@ per endpoint **instead of** per assay, which is a different change and loses the
 per-assay calibration that document provenance exists to preserve. Whole-ChEMBL
 is a statement about property columns, not about compounds.
 
+Predicting a property change
+============================
+
+The graph exists to be modelled over, and :mod:`mmp_kg.ml` is the layer that
+makes modelling it honest. It answers one question -- does the graph structure
+predict a property change better than methods that ignore it? -- and it answers
+the easier half of that question first, because the easier half can make the
+harder half pointless. If the mean delta of a transformation already predicts
+an endpoint as well as anything could, there is no reason to train a network
+for that endpoint.
+
+Nothing in this package pools, tunes or selects. There is one configuration per
+baseline, it is run once per split, and the figures below are the figures it
+produced.
+
+.. code-block:: console
+
+    $ python tools/run_ml_baselines.py -o baselines.json \
+        --mmpdb-sample 120 --fragdb mmpkg_work/fragments.fragdb
+
+Four leaks, and what closes each
+--------------------------------
+
+**A random split over matched pairs leaks.** The two compounds of a matched
+pair differ by one transformation, so a compound on both sides of a random
+split hands the model the answer: it scores by recognising compounds, which is
+not the question. :mod:`mmp_kg.ml.splits` offers no random splitter. Both
+splitters assign every *compound* to exactly one fold, so a pair whose
+compounds land in different folds belongs to neither and is dropped --
+"no compound crosses the boundary" is then true by construction rather than by
+audit, and the dropped pairs are reported as part of the result.
+
+**The stored** ``z`` **scale is fitted over the whole build.** ``centre`` and
+``spread`` are computed over every compound, evaluation rows included;
+:func:`~mmp_kg.utils.property_scaling.scaling_report` says so in the note it
+writes beside the properties file. :mod:`mmp_kg.ml.scaling` refits them on the
+training split alone, and nothing in this package uses a stored ``z`` column as
+a label. The leak is quiet -- it lifts every arm of a comparison together, so
+nothing looks wrong and only the transferability of the figures is lost.
+
+**A rule's statistics contain the labels being predicted.** This is the one
+that would invalidate the experiment unaided. ``MMP_RULE_ENVIRONMENT.avg`` is
+the mean of that rule environment's deltas for that property, computed over
+every pair *including the ones held out*, so offering it as an input feature
+hands a model a fraction of its own label -- at ``count = 3``, a third of it; at
+``count = 1``, all of it. ``median``, ``std``, ``paired_t`` and ``p_value``
+carry the same label in different clothes.
+
+Two things close it. :func:`~mmp_kg.ml.export.export_graph` does not read the
+statistics at all unless asked, and
+:func:`~mmp_kg.ml.leakage.assert_no_stored_statistics` refuses any frame that
+has acquired one; and
+:func:`~mmp_kg.ml.leakage.training_rule_statistics` recomputes each rule
+environment's mean and count from the training pairs alone, returning
+**absence** rather than nought where a rule environment has no training pair.
+
+That recomputation is itself checked, because a recomputation that is merely
+self-consistent proves nothing.
+:func:`~mmp_kg.ml.leakage.audit_against_stored` recomputes every statistic over
+*all* pairs and compares it with mmpdb's own ``avg``. On the five-document
+build, 581,523 of the 740,221 exported rule environments have ``count > 0`` and
+so a statistic to compare; **581,467 of them (99.99%) agree to within 1e-9
+relative**, and all 56 that do not are rows where mmpdb's ``count`` exceeds the
+number of distinct unordered pairs -- the same unordered pair recorded under
+more than one constant, which mmpdb weights twice and the recomputation once.
+The remaining 158,698 exported relationships all carry ``count = 0``: they are
+the censored relationships, which hold no statistics to compare. That agreement
+is what licenses the training-only figures; it is also the control that makes
+the leakage test meaningful, since a guard which passes because its query
+returned nothing has shown nothing.
+
+**The labels are already a biased sample.** Censored measurements are dropped
+before the properties file is written, and a transformation that works well is
+what pushes a compound past an assay's limit, so the discarded pairs are
+disproportionately the ones where the chemistry mattered most. A model trained
+on what survives inherits that bias and its errors will be smallest where the
+effect was smallest. This cannot be fixed here, nothing is imputed, and the
+share is reported per endpoint instead -- see `The censored share`_.
+
+Which scale the labels are on
+-----------------------------
+
+Not one of the three the graph stores. The ``log`` column is written only where
+it would differ from ``raw``, so a property already on a log scale gets none:
+``LogD7.4`` has ``raw`` and ``z`` columns and no ``log`` column at all. Asking
+for ``log`` alone therefore drops the largest endpoint on this build silently
+-- 15,174 of the 57,316 raw-scale deltas. :data:`~mmp_kg.ml.export.MODELLING_SCALE`
+takes the ``log`` column where one exists and the ``raw`` column where it does
+not, giving one row per (pair, assay) on the scale the quantity belongs on:
+57,241 deltas over 47 property columns and 34 endpoints. Errors are therefore
+in log10 units for the quantities that have a log column, and in the property's
+own units for the rest, which the ``scale`` column on the export records.
+
+The two splits, and what each asks
+----------------------------------
+
+================ ======================================= ==========================
+Split            Grouping                                Question
+================ ======================================= ==========================
+``scaffold``     The largest scaffold a compound holds    Can it generalise to new
+                 constant (``Constant``, ``HAS_CONSTANT``) chemistry?
+``document``     The ChEMBL document a compound was       Can it generalise to a new
+                 measured in (``MEASURED_IN``)             assay campaign?
+================ ======================================= ==========================
+
+Neither subsumes the other. The document split is leave **one campaign** out --
+one fold per document rather than documents dealt into hashed folds, which on
+five documents left two folds holding none -- and it is much the harder of the
+two, for a structural reason worth stating plainly:
+
+**A property column belongs to exactly one ChEMBL document.** A column's name is
+built from its ``assay_id`` and an assay belongs to one document, so on a
+leave-one-document-out split every held-out column has *no training rows at
+all*, and a baseline fitted per column cannot answer a single held-out pair of
+it. Pooling on ``endpoint_key`` is the only thing that lets such a fold be
+predicted, and then only where another document measured the same endpoint: on
+this build **6 of the 34 endpoints** are predictable at all under a document
+split, and **4 of those 6 only when the assays are pooled**. That is the
+(b)/(d) question of issue #19 arriving a stage earlier than expected, and it is
+why the tables below carry each baseline twice -- once fitted per assay column
+and once per endpoint.
+
+The four baselines
+------------------
+
+Ordered by how much they know. The second is the one that matters.
+
+``global_mean``
+    (a) The mean training delta of the property column. The floor: anything
+    that cannot beat it is broken rather than weak.
+
+``fragment_pair_mean``
+    (b) The mean delta of the pair's own rule environment, recomputed on the
+    training pairs and chosen with mmpdb's radius back-off (the first cutoff of
+    ``10, 5, 0`` is tried at every radius before the next, so ten pairs of
+    evidence anywhere beat four at the finest radius). This is close to what
+    mmpdb itself does, needs no model, and uses most of what the graph knows.
+
+``descriptor_gbm``
+    (c) A gradient-boosted regressor on RDKit descriptors of both compounds and
+    their difference, one model per column, with nothing from the graph. It
+    says what structure alone buys.
+
+``mmpdb_predict``
+    (d) mmpdb's own answer through its own command line, against a database
+    indexed over the **training compounds only**. ``mmpdb index --properties``
+    computes a rule environment's statistics over the pairs whose two compounds
+    both have a value, so withholding the held-out compounds' *values* -- while
+    leaving the compounds themselves in the fragdb, so that the same pairs
+    exist -- gives a database whose statistics saw no held-out pair.
+
+The censored share
+------------------
+
+``MMP_RULE_ENVIRONMENT.censored_pairs`` counts the pairs a rule environment lost
+to a detection limit. Those pairs are not in the labels at all, so the share is
+not a correction to anything; it is the size of the bias the labels carry.
+Summed in mmpdb ``pair`` rows over the **radius-0** rule environments the
+training pairs occupy, because every pair has an environment at each radius it
+was indexed at and summing over all six would multiply both counts by about six
+while leaving the ratio looking unchanged.
+
 Configuration
 =============
 
