@@ -22,7 +22,13 @@ part. 0 skips it. Whatever it is set to is recorded in the output and belongs
 beside any figure read from it, because that baseline is then measured on a
 subset and the other three are measured on the whole test set. The subset table
 re-scores the other three on exactly the rows mmpdb answered, so the comparison
-with mmpdb is like for like.
+with mmpdb is like for like. A second subset table does the same for the rows
+where the per-assay rule mean found a training rule at all, which is the
+comparison that says whether the transformation helps.
+
+Beside the JSON the run writes one ``.predictions.csv.gz`` per split, holding
+every arm's prediction for every scored row, so that a question these tables
+do not answer can be put to the same run rather than to a second one.
 """
 
 from __future__ import annotations
@@ -39,6 +45,7 @@ import pandas as pd
 
 from mmp_kg.ml import baselines, export, leakage, report, scaling, splits
 from mmp_kg.settings import Settings
+from mmp_kg.utils import neo4j_loader
 
 _logger = logging.getLogger("run_ml_baselines")
 
@@ -50,14 +57,27 @@ ARMS = {
     "mmpdb_predict": "pred_mmpdb_predict",
 }
 
+#: The fragment-pair mean with no fallback, scored only on the rows where the
+#: transformation was seen in training at all. It answers a different question
+#: from arm (b) and both are worth having: (b) says how good a usable
+#: prediction is over the whole held-out set, including the rows where the rule
+#: mean had nothing to say and the property mean stood in for it; this one says
+#: how good the rule mean is *where it exists*, and its ``n`` is the coverage.
+COVERED_ARMS = {
+    "fragment_pair_mean (covered)": "covered_fragment_pair_mean",
+    "fragment_pair_mean (endpoint, covered)": "covered_pooled_fragment_pair_mean",
+}
+
 #: The same three arms fitted on the endpoint rather than on the assay column.
 #: They exist because of a structural fact about this graph rather than as an
-#: extra: a property column belongs to exactly one ChEMBL document, so on a
-#: leave-one-document-out split every held-out column has **no training rows
-#: at all** and a per-assay baseline cannot answer. Pooling on the endpoint is
-#: the only way such a fold can be predicted, which is the (b)/(d) question
-#: arriving a stage earlier than expected. ``mmpdb predict`` has no endpoint
-#: form: its property is an mmpdb column, so it is per assay by construction.
+#: extra: a property column is an assay column and an assay belongs to one
+#: ChEMBL document, so on a leave-one-document-out split a held-out column has
+#: training rows only where some of its compounds were measured in another
+#: document too, and a per-assay baseline can otherwise not answer at all.
+#: Pooling on the endpoint is the only way such a fold can be predicted, which
+#: is the (b)/(d) question arriving a stage earlier than expected.
+#: ``mmpdb predict`` has no endpoint form: its property is an mmpdb column, so
+#: it is per assay by construction.
 POOLED_ARMS = {
     "global_mean (endpoint)": "pooled_global_mean",
     "fragment_pair_mean (endpoint)": "pooled_fragment_pair_mean",
@@ -105,11 +125,15 @@ def run_split(
     crossing = splits.crossing_report(split, deltas)
     _logger.info("%s split rows per fold:\n%s", name, crossing.to_string(index=False))
 
-    columns = list(ARMS.values()) + list(POOLED_ARMS.values())
+    columns = (
+        list(ARMS.values()) + list(POOLED_ARMS.values()) + list(COVERED_ARMS.values())
+    )
     predictions = pd.DataFrame(
         {column: np.nan for column in columns}, index=deltas.index
     )
-    notes: dict[str, list] = {arm: [] for arm in list(ARMS) + list(POOLED_ARMS)}
+    notes: dict[str, list] = {
+        arm: [] for arm in list(ARMS) + list(POOLED_ARMS) + list(COVERED_ARMS)
+    }
     scaler_summary = []
     mmpdb_rows: list[pd.Index] = []
 
@@ -155,6 +179,19 @@ def run_split(
         )
         for arm, prediction in zip(POOLED_ARMS, pooled, strict=True):
             predictions.loc[test.index, POOLED_ARMS[arm]] = prediction.predicted
+            notes[arm].append({"fold": fold, **prediction.notes})
+
+        covered = (
+            baselines.fragment_pair_mean(
+                train, test, graph.pair_rules, fall_back_to_global=False
+            ),
+            baselines.fragment_pair_mean(
+                train, test, graph.pair_rules, fall_back_to_global=False,
+                label_column="endpoint_key",
+            ),
+        )
+        for arm, prediction in zip(COVERED_ARMS, covered, strict=True):
+            predictions.loc[test.index, COVERED_ARMS[arm]] = prediction.predicted
             notes[arm].append({"fold": fold, **prediction.notes})
 
         if mmpdb_sample > 0 and fragdb is not None:
@@ -211,7 +248,7 @@ def run_split(
     )
     arms_present = {
         arm: column
-        for arm, column in {**ARMS, **POOLED_ARMS}.items()
+        for arm, column in {**ARMS, **POOLED_ARMS, **COVERED_ARMS}.items()
         if scored[column].notna().any()
     }
     scores = report.per_endpoint(scored, arms_present)
@@ -230,6 +267,32 @@ def run_split(
                 subset_scores, censoring, split=f"{name} (mmpdb subset)"
             )
 
+    # The same like-for-like treatment for the covered arms. Arm (b)'s figure
+    # over the whole test set is diluted by the rows where no training rule
+    # existed and the property mean stood in; its covered figure is measured on
+    # a different row set again, so neither can be read against arm (a)'s
+    # column. This table re-scores every arm on exactly the rows where the
+    # per-assay rule mean had a rule, which is the comparison the question
+    # "does the transformation help?" actually needs.
+    # Once per level, because the two levels are covered on different rows and
+    # on the document split the per-assay one is covered on none at all: a
+    # single table keyed on the per-assay arm would simply be absent there,
+    # which is where the pooling question is most worth asking.
+    covered_tables = {}
+    for arm, column in COVERED_ARMS.items():
+        covered = scored[scored[column].notna()]
+        if covered.empty:
+            continue
+        covered_tables[arm] = report.baseline_table(
+            report.per_endpoint(covered, arms_present),
+            censoring,
+            split=f"{name} (rows covered by {arm})",
+        )
+    covered_table = covered_tables.get("fragment_pair_mean (covered)")
+    pooled_covered_table = covered_tables.get(
+        "fragment_pair_mean (endpoint, covered)"
+    )
+
     return {
         "split": name,
         "seed": split.seed,
@@ -244,8 +307,18 @@ def run_split(
         "mmpdb_subset_table": (
             subset_table.to_dict("records") if subset_table is not None else None
         ),
+        "covered_subset_table": (
+            covered_table.to_dict("records") if covered_table is not None else None
+        ),
+        "pooled_covered_subset_table": (
+            pooled_covered_table.to_dict("records")
+            if pooled_covered_table is not None
+            else None
+        ),
         "_table": table,
         "_subset_table": subset_table,
+        "_covered_table": covered_table,
+        "_pooled_covered_table": pooled_covered_table,
         "_scored": scored,
     }
 
@@ -278,6 +351,19 @@ def main(argv: list[str] | None = None) -> int:
              "independent and is written back under its own index, so this "
              "changes the wall clock and not the result.",
     )
+    parser.add_argument(
+        "--audit", action="store_true",
+        help="Also read the stored rule statistics once and check the "
+             "recomputation against mmpdb's own 'avg' over every pair. This is "
+             "the control for the leakage guard: a training-only recomputation "
+             "means nothing unless the same code over all pairs reproduces what "
+             "mmpdb stored. Off by default because it is the one read in this "
+             "package that touches the statistics at all.",
+    )
+    parser.add_argument(
+        "--audit-only", action="store_true",
+        help="Run the audit and write its figures, without the baselines.",
+    )
     parser.add_argument("-v", "--verbose", action="count", default=0)
     args = parser.parse_args(argv)
 
@@ -298,6 +384,41 @@ def main(argv: list[str] | None = None) -> int:
     leakage.assert_no_stored_statistics(graph.rule_statistics, "rule_statistics export")
 
     deltas = graph.with_endpoints()
+
+    audit = None
+    if args.audit or args.audit_only:
+        driver = neo4j_loader.connect(settings)
+        try:
+            with export.session_on(driver, settings) as session:
+                stored = export.read_rule_statistics(
+                    session, scale=args.scale, include_stored_statistics=True
+                )
+        finally:
+            driver.close()
+        audit = leakage.audit_against_stored(deltas, graph.pair_rules, stored)
+        # How the disagreements arise, counted rather than asserted: mmpdb
+        # weights a pair once per constant it was found under, the
+        # recomputation once per unordered pair.
+        audit["stored_rows_with_no_statistic"] = int((stored["count"] == 0).sum())
+
+    if args.audit_only:
+        args.output.write_text(
+            json.dumps(
+                {
+                    "provenance": {**graph.provenance, "runs": 1,
+                                   "seconds": round(time.time() - started, 1)},
+                    "counts": graph.counts,
+                    "deltas_on_scale": len(deltas),
+                    "rule_statistic_audit": audit,
+                },
+                indent=2, default=str,
+            ),
+            encoding="utf-8",
+        )
+        print(json.dumps(audit, indent=2, default=str))
+        print(f"\nWrote {args.output}")
+        return 0
+
     smiles = pd.Series(
         graph.compounds["smiles"].to_numpy(),
         index=graph.compounds["public_id"].to_numpy(),
@@ -336,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
             "runs": 1,
         },
         "counts": graph.counts,
+        "rule_statistic_audit": audit,
         "deltas_on_scale": len(deltas),
         "endpoints": int(deltas["endpoint_key"].nunique()),
         "property_columns": int(deltas["property_name"].nunique()),
@@ -347,12 +469,31 @@ def main(argv: list[str] | None = None) -> int:
     }
     args.output.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
+    # Every arm's prediction for every scored row, beside the JSON. The run
+    # takes half an hour, most of it in mmpdb subprocesses, and without this a
+    # question the tables do not already answer -- any other subset of the rows,
+    # for instance -- would mean running it again and reporting figures from a
+    # second run. One file per split, named after the output.
+    for result in results:
+        path = args.output.with_suffix(f".{result['split']}.predictions.csv.gz")
+        result["_scored"].to_csv(path, index=True, compression="gzip")
+        _logger.info("wrote %s (%d rows)", path, len(result["_scored"]))
+
     for result in results:
         print(f"\n== {result['split']} split ==")
         print(report.as_markdown(result["_table"]))
         if result["_subset_table"] is not None:
             print(f"\n-- {result['split']} split, rows mmpdb predict answered --")
             print(report.as_markdown(result["_subset_table"]))
+        if result["_covered_table"] is not None:
+            print(f"\n-- {result['split']} split, rows with a training rule --")
+            print(report.as_markdown(result["_covered_table"]))
+        if result["_pooled_covered_table"] is not None:
+            print(
+                f"\n-- {result['split']} split, rows with a training rule "
+                "when the assays are pooled --"
+            )
+            print(report.as_markdown(result["_pooled_covered_table"]))
     print(f"\nWrote {args.output}")
     return 0
 

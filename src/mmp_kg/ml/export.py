@@ -311,8 +311,13 @@ def _run(session, query: str, **parameters) -> pd.DataFrame:
     return pd.DataFrame([record.data() for record in result], columns=result.keys())
 
 
-def _session(driver, settings: Settings):
-    """A session that does not warn about labels this graph may lack."""
+def session_on(driver, settings: Settings):
+    """A session that does not warn about labels this graph may lack.
+
+    Public because a caller that wants one frame rather than a whole export --
+    the rule-statistic audit, which reads the statistics this package otherwise
+    refuses to read -- needs the same session settings this module uses.
+    """
     try:
         return driver.session(
             database=settings.neo4j_database,
@@ -425,7 +430,7 @@ def export_graph(
     own_driver = driver is None
     driver = driver or neo4j_loader.connect(settings)
     try:
-        with _session(driver, settings) as session:
+        with session_on(driver, settings) as session:
             counts = {
                 name: int(_run(session, query).iloc[0, 0])
                 for name, query in COUNT_QUERIES.items()

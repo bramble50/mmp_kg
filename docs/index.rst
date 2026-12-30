@@ -1302,17 +1302,25 @@ environment's mean and count from the training pairs alone, returning
 That recomputation is itself checked, because a recomputation that is merely
 self-consistent proves nothing.
 :func:`~mmp_kg.ml.leakage.audit_against_stored` recomputes every statistic over
-*all* pairs and compares it with mmpdb's own ``avg``. On the five-document
-build, 581,523 of the 740,221 exported rule environments have ``count > 0`` and
-so a statistic to compare; **581,467 of them (99.99%) agree to within 1e-9
-relative**, and all 56 that do not are rows where mmpdb's ``count`` exceeds the
-number of distinct unordered pairs -- the same unordered pair recorded under
-more than one constant, which mmpdb weights twice and the recomputation once.
-The remaining 158,698 exported relationships all carry ``count = 0``: they are
-the censored relationships, which hold no statistics to compare. That agreement
-is what licenses the training-only figures; it is also the control that makes
-the leakage test meaningful, since a guard which passes because its query
-returned nothing has shown nothing.
+*all* pairs and compares it with mmpdb's own ``avg``::
+
+    python tools/run_ml_baselines.py -o audit.json --audit-only
+
+On the five-document build that reads 1,310,676 ``MMP_RULE_ENVIRONMENT``
+relationships on the ``log`` and ``raw`` scales, of which 316,188 carry
+``count = 0`` -- the censored relationships, which hold no statistic to compare.
+The recomputation produces 581,523 rule-environment means from the deltas, and
+every one of them matched a stored row with a statistic. **581,467 of the
+581,523 (99.99%) agree to within 1e-9 relative.** All 56 that do not are rows
+where mmpdb's ``count`` is larger than the number of distinct unordered pairs
+-- the same pair recorded under more than one constant, which mmpdb weights
+twice and the recomputation once -- and **none** disagree on a row where the
+two counts match, which is the shape a wrong sign convention or a wrong join
+would have. The audit reports those two kinds separately for that reason.
+
+That agreement is what licenses the training-only figures; it is also the
+control that makes the leakage test meaningful, since a guard which passes
+because its query returned nothing has shown nothing.
 
 **The labels are already a biased sample.** Censored measurements are dropped
 before the properties file is written, and a transformation that works well is
@@ -1328,8 +1336,10 @@ Which scale the labels are on
 Not one of the three the graph stores. The ``log`` column is written only where
 it would differ from ``raw``, so a property already on a log scale gets none:
 ``LogD7.4`` has ``raw`` and ``z`` columns and no ``log`` column at all. Asking
-for ``log`` alone therefore drops the largest endpoint on this build silently
--- 15,174 of the 57,316 raw-scale deltas. :data:`~mmp_kg.ml.export.MODELLING_SCALE`
+for ``log`` alone therefore returns 41,457 deltas rather than the 57,316 the
+``raw`` scale holds, and the largest endpoint on this build is among what it
+leaves out: 15,784 of those deltas are on properties with no ``log`` column at
+all, 13,421 of them ``LogD7.4``'s. :data:`~mmp_kg.ml.export.MODELLING_SCALE`
 takes the ``log`` column where one exists and the ``raw`` column where it does
 not, giving one row per (pair, assay) on the scale the quantity belongs on:
 57,241 deltas over 47 property columns and 34 endpoints. Errors are therefore
@@ -1339,31 +1349,43 @@ own units for the rest, which the ``scale`` column on the export records.
 The two splits, and what each asks
 ----------------------------------
 
-================ ======================================= ==========================
-Split            Grouping                                Question
-================ ======================================= ==========================
-``scaffold``     The largest scaffold a compound holds    Can it generalise to new
-                 constant (``Constant``, ``HAS_CONSTANT``) chemistry?
-``document``     The ChEMBL document a compound was       Can it generalise to a new
-                 measured in (``MEASURED_IN``)             assay campaign?
-================ ======================================= ==========================
+================ ============================================ ===================================
+Split            Grouping                                     Question
+================ ============================================ ===================================
+``scaffold``     The largest scaffold constant a compound      Can it generalise to new
+                 holds (``Constant``, ``HAS_CONSTANT``)        chemistry?
+``document``     The ChEMBL document a compound was measured   Can it generalise to a new assay
+                 in (``MEASURED_IN``)                          campaign?
+================ ============================================ ===================================
 
 Neither subsumes the other. The document split is leave **one campaign** out --
 one fold per document rather than documents dealt into hashed folds, which on
 five documents left two folds holding none -- and it is much the harder of the
 two, for a structural reason worth stating plainly:
 
-**A property column belongs to exactly one ChEMBL document.** A column's name is
-built from its ``assay_id`` and an assay belongs to one document, so on a
-leave-one-document-out split every held-out column has *no training rows at
-all*, and a baseline fitted per column cannot answer a single held-out pair of
-it. Pooling on ``endpoint_key`` is the only thing that lets such a fold be
-predicted, and then only where another document measured the same endpoint: on
-this build **6 of the 34 endpoints** are predictable at all under a document
-split, and **4 of those 6 only when the assays are pooled**. That is the
-(b)/(d) question of issue #19 arriving a stage earlier than expected, and it is
-why the tables below carry each baseline twice -- once fitted per assay column
-and once per endpoint.
+**A property column is an assay column, and an assay belongs to one ChEMBL
+document.** A column's name is built from its ``assay_id``, so on a
+leave-one-document-out split a held-out column has training rows only where
+some of its compounds were measured in another document as well -- and a
+baseline fitted per column can otherwise not answer a single held-out pair of
+it. Pooling on ``endpoint_key`` is what lets such a fold be predicted, and then
+only where another document measured the same endpoint: on this build **6 of
+the 34 endpoints** can be answered at all under a document split, and **4 of
+those 6 only when the assays are pooled**. That is the (b)/(d) question of
+issue #19 arriving a stage earlier than expected, and it is why the tables
+below carry each baseline twice -- once fitted per assay column and once per
+endpoint.
+
+The exception is worth measuring rather than waving at, because it is thinner
+than it looks. Two of the 5,294 compounds were measured in two documents, which
+is enough to leave two assay columns -- ``3431936_LogD_none_none`` and
+``3431937_Permeability_nm_s-1_none__log``, both from CHEMBL3431459 -- with rows
+on each side of the CHEMBL3301361/CHEMBL3431459 boundary. They are the only
+reason the per-assay arms answer anything at all on this split, and of the
+3,886 rows they answer, 3,884 are predicted from a *single* training pair. A
+coverage figure that counts those rows without saying so would be reporting an
+accident of two compounds as evidence that a per-assay baseline transfers
+between campaigns.
 
 The four baselines
 ------------------
@@ -1393,6 +1415,162 @@ Ordered by how much they know. The second is the one that matters.
     both have a value, so withholding the held-out compounds' *values* -- while
     leaving the compounds themselves in the fragdb, so that the same pairs
     exist -- gives a database whose statistics saw no held-out pair.
+
+What the baselines score
+------------------------
+
+One run, seed 0, five folds per split, the ``log_or_raw`` scale, nothing tuned
+and nothing repeated::
+
+    python tools/run_ml_baselines.py -o baselines.json \
+        --mmpdb-sample 120 --workers 4 --fragdb fragments.fragdb
+    python tools/render_ml_table.py baselines.json --format rst --min-n 150
+
+``mmpdb predict`` is capped at 120 test rows per endpoint and fold, so its
+column is measured on a sample and carries its own ``n``; the other three are
+measured on the whole held-out set. Every figure below was read from that one
+run's JSON by ``tools/render_ml_table.py``, which is why the two are separate
+scripts.
+
+scaffold split, 16827 rows scored
+
+=========================================== ==== ======== ============ ============= ============ ============= =========== ============ =========== ============= ==============
+endpoint_key                                n    censored MAE (a) mean RMSE (a) mean MAE (b) rule RMSE (b) rule MAE (c) GBM RMSE (c) GBM n (d) mmpdb MAE (d) mmpdb RMSE (d) mmpdb
+=========================================== ==== ======== ============ ============= ============ ============= =========== ============ =========== ============= ==============
+logd7.4|(unknown)|(unknown)                 3868 0        0.8501       1.148         0.7926       1.113         0.6217      0.863        190         0.395         0.5721
+ic50|nm|homo sapiens                        2581 0.05375  0.3895       0.5017        0.389        0.5072        0.417       0.5508       208         0.3777        0.503
+solubility|nm|(unknown)                     1909 0.001585 0.7065       0.9627        0.6763       0.929         0.6073      0.8036       195         0.6106        0.8049
+inhibition|%|mammarenavirus lassaense       1122 0        1.056        1.427         1.107        1.495         1.237       1.612        95          1.191         1.597
+ic50|nm|rattus norvegicus                   854  0.06952  0.3796       0.4898        0.3812       0.4984        0.3797      0.485        150         0.4           0.5222
+ic50|nm|mus musculus                        829  0.003658 0.2874       0.3748        0.2908       0.3763        0.3102      0.4084       163         0.2649        0.3274
+ppb|%|homo sapiens                          819  0        0.497        0.6676        0.4811       0.6679        0.437       0.5823       218         0.3844        0.5584
+permeability|nm s-1|(unknown)               598  0        0.2841       0.4049        0.2945       0.4286        0.3214      0.4548       110         0.3253        0.5461
+solubility|ug.ml-1|(unknown)                548  0.1723   0.6064       0.7656        0.5994       0.7594        0.5743      0.7357       109         0.6028        0.7825
+logd|(unknown)|(unknown)                    473  0.003285 0.6995       0.9838        0.6604       0.8968        0.5914      0.8481       86          0.7221        1.042
+ec50|nm|mammarenavirus lassaense            307  0.06177  0.4291       0.5411        0.4602       0.5844        0.5434      0.7012       57          0.5071        0.6638
+ec50|nm|mammarenavirus juninense            292  0.04817  0.3939       0.5025        0.4039       0.5074        0.4952      0.6202       44          0.403         0.4974
+ec50|nm|mammarenavirus machupoense          277  0.06712  0.3544       0.4434        0.3915       0.4944        0.4149      0.5153       53          0.471         0.6174
+permeability|10^-6 cm/s|(unknown)           268  0.2016   0.8797       1.102         0.8852       1.096         0.6091      0.7695       46          0.7118        0.8439
+cl|ml.min-1.g-1|homo sapiens                228  0.1739   0.3241       0.4268        0.3467       0.4703        0.3423      0.443        47          0.4795        0.6545
+permeability|10'-6 cm/s|(unknown)           224  0.05885  0.3858       0.5393        0.4046       0.5571        0.4331      0.5573       68          0.4922        0.645
+ec50|nm|homo sapiens                        223  0.005917 0.1723       0.2168        0.1842       0.2279        0.208       0.2654       100         0.2043        0.2533
+ppb|%|rattus norvegicus                     186  0        0.4015       0.525         0.3968       0.5221        0.4153      0.5499       37          0.2194        0.2781
+t1/2|hr|rattus norvegicus                   170  0.2644   0.3894       0.4762        0.4008       0.4826        0.4268      0.5241       26          0.403         0.471
+cl|ul.min-1.(10^6cells)-1|rattus norvegicus 159  0.04     0.3383       0.4447        0.3696       0.4817        0.3562      0.4537       40          0.4624        0.562
+inhibition|%|homo sapiens                   154  0        8.203        16.96         8.539        17.12         9.406       18.18        52          8.192         14.8
+=========================================== ==== ======== ============ ============= ============ ============= =========== ============ =========== ============= ==============
+
+Read down the ``n`` column first. LogD7.4 holds 3,868 of the 16,827 scored rows
+and ``pka_a2`` holds two, so no row of this table may be averaged into any
+other, and there is no pooled figure anywhere in this package for that reason.
+The table is cut at 150 rows; the thin endpoints are in the run's JSON.
+
+On the whole held-out set the fragment-pair mean is *diluted*: a training rule
+was found for 4,922 of the 16,827 rows, and on the other 11,905 the property
+mean stood in for it. Its column therefore mixes two different predictions and
+cannot be read against the property mean's. Scored on exactly the rows where a
+rule existed, with every arm re-scored on those same rows:
+
+scaffold split, rows with a per-assay training rule, 4922 rows scored
+
+===================================== ==== ======== ============ ============= ===================== ====================== =========== ============ =========== ============= ==============
+endpoint_key                          n    censored MAE (a) mean RMSE (a) mean MAE (b) rule, covered RMSE (b) rule, covered MAE (c) GBM RMSE (c) GBM n (d) mmpdb MAE (d) mmpdb RMSE (d) mmpdb
+===================================== ==== ======== ============ ============= ===================== ====================== =========== ============ =========== ============= ==============
+logd7.4|(unknown)|(unknown)           1236 0        0.5588       0.7608        0.3786                0.5715                 0.4146      0.5846       190         0.395         0.5721
+ic50|nm|homo sapiens                  821  0.05375  0.374        0.4878        0.3724                0.5055                 0.376       0.517        208         0.3777        0.503
+solubility|nm|(unknown)               610  0.001585 0.6688       0.8919        0.5741                0.772                  0.5552      0.7373       195         0.6106        0.8049
+ppb|%|homo sapiens                    313  0        0.419        0.5438        0.3773                0.5445                 0.3934      0.5187       218         0.3844        0.5584
+ic50|nm|rattus norvegicus             252  0.06952  0.3842       0.5022        0.3895                0.5299                 0.3469      0.4597       150         0.4           0.5222
+ic50|nm|mus musculus                  229  0.003658 0.2713       0.357         0.2838                0.3627                 0.3106      0.4111       163         0.2649        0.3274
+inhibition|%|mammarenavirus lassaense 192  0        1.112        1.492         1.409                 1.84                   1.157       1.572        95          1.191         1.597
+permeability|nm s-1|(unknown)         154  0        0.2625       0.4243        0.3028                0.5066                 0.2694      0.4261       110         0.3253        0.5461
+===================================== ==== ======== ============ ============= ===================== ====================== =========== ============ =========== ============= ==============
+
+That is the question the graph is here to answer, and the answer is partial.
+Where a transformation has been seen before, its mean beats the property mean
+on LogD7.4 (0.379 against 0.559 MAE, n 1,236), on solubility in nM (0.574
+against 0.669, n 610) and on human plasma-protein binding (0.377 against 0.419,
+n 313). On the potency endpoints it does not: IC50 against human targets is a
+wash, and on IC50 in rat, IC50 in mouse, Lassa inhibition and permeability the
+property mean is better. Those IC50 columns pool several assays against
+different targets under one endpoint key, which is reason enough on its own to
+distrust a transformation mean over them.
+
+The descriptor model is the control for "could structure alone have done
+this?", and on LogD7.4 it could not: 0.415 against the rule mean's 0.379 on the
+covered rows, and 0.622 against 0.793 over the whole set, where it has no
+coverage problem at all.
+
+``mmpdb predict`` is the external check on arm (b). Scored on the rows mmpdb
+answered, with the others re-scored on the same rows:
+
+scaffold split, rows 'mmpdb predict' answered, 2316 rows scored
+
+===================================== === ======== ============ ============= ============ ============= =========== ============ ============= ==============
+endpoint_key                          n   censored MAE (a) mean RMSE (a) mean MAE (b) rule RMSE (b) rule MAE (c) GBM RMSE (c) GBM MAE (d) mmpdb RMSE (d) mmpdb
+===================================== === ======== ============ ============= ============ ============= =========== ============ ============= ==============
+ppb|%|homo sapiens                    218 0        0.4404       0.5589        0.3909       0.5647        0.3946      0.5131       0.3844        0.5584
+ic50|nm|homo sapiens                  208 0.05375  0.3899       0.5176        0.3922       0.5343        0.3888      0.5532       0.3777        0.503
+solubility|nm|(unknown)               195 0.001585 0.6497       0.8602        0.6057       0.7986        0.59        0.7472       0.6106        0.8049
+logd7.4|(unknown)|(unknown)           190 0        0.5758       0.7566        0.392        0.5738        0.3968      0.5577       0.395         0.5721
+ic50|nm|mus musculus                  163 0.003658 0.2655       0.3462        0.2677       0.3259        0.3029      0.398        0.2649        0.3274
+ic50|nm|rattus norvegicus             150 0.06952  0.3896       0.5283        0.4033       0.5482        0.3646      0.4863       0.4           0.5222
+permeability|nm s-1|(unknown)         110 0        0.2942       0.4689        0.3289       0.5625        0.2934      0.4632       0.3253        0.5461
+solubility|ug.ml-1|(unknown)          109 0.1723   0.6812       0.8579        0.5996       0.7837        0.6587      0.8278       0.6028        0.7825
+ec50|nm|homo sapiens                  100 0.005917 0.1674       0.2145        0.2121       0.2558        0.1962      0.2569       0.2043        0.2533
+ti|(unknown)|homo sapiens             97  0.0054   0.328        0.4022        0.3374       0.4228        0.3568      0.4749       0.3372        0.4292
+inhibition|%|mammarenavirus lassaense 95  0        1.023        1.398         1.268        1.657         0.8828      1.261        1.191         1.597
+===================================== === ======== ============ ============= ============ ============= =========== ============ ============= ==============
+
+The recomputed rule mean and mmpdb's own answer track each other to within a
+few thousandths on every endpoint (LogD7.4: 0.392 against 0.395), which is the
+evidence that arm (b) is mmpdb's method rather than an approximation of it. Its
+coverage is thinner than arm (b)'s because a database indexed over the training
+compounds' *values* holds no rule for 5,752 of the 8,068 pairs it was asked
+about.
+
+Then the harder split. Leave one campaign out, and the per-assay arms answer
+3,886 of 57,241 rows -- the accident of two compounds, described above. Pooled
+on the endpoint they answer 21,891, over six endpoints rather than two:
+
+document split, 57241 rows scored
+
+============================= ==== ======== ==================== ===================== ==================== ===================== =================== ==================== ========== ============ =============
+endpoint_key                  n    censored MAE (a) mean, pooled RMSE (a) mean, pooled MAE (b) rule, pooled RMSE (b) rule, pooled MAE (c) GBM, pooled RMSE (c) GBM, pooled n (a) mean MAE (a) mean RMSE (a) mean
+============================= ==== ======== ==================== ===================== ==================== ===================== =================== ==================== ========== ============ =============
+ic50|nm|homo sapiens          9210 0.05375  0.3981               0.518                 0.4081               0.5317                0.455               0.5817               0
+solubility|nm|(unknown)       6403 0.001585 0.6989               0.934                 0.6982               0.9315                0.6478              0.8417               0
+permeability|nm s-1|(unknown) 2133 0        0.3099               0.4476                0.3099               0.4476                0.3099              0.4476               2133       0.3099       0.4476
+solubility|ug.ml-1|(unknown)  1976 0.1723   0.5702               0.7355                0.5832               0.7511                0.6159              0.7815               0
+logd|(unknown)|(unknown)      1753 0.003285 1.726                1.931                 1.726                1.931                 1.726               1.931                1753       1.726        1.931
+inhibition|%|homo sapiens     416  0        8.871                15.45                 9.247                15.8                  10.42               16.18                0
+============================= ==== ======== ==================== ===================== ==================== ===================== =================== ==================== ========== ============ =============
+
+The two rows with an ``n (a) mean`` of their own are the per-assay accident;
+the other four are the endpoints that only pooling reaches. On every one of
+them **no arm that uses the graph beats the pooled property mean**: IC50 0.398
+against the pooled rule mean's 0.408, solubility in nM a wash at 0.699 against
+0.698, solubility in ug/ml 0.570 against 0.583, inhibition 8.87 against 9.25.
+The descriptor model takes solubility in nM (0.648) and loses the rest.
+Restricted to the 2,632 rows where a pooled training rule exists, the rule mean
+is worse still:
+
+document split, rows with a training rule when the assays are pooled, 2632 rows scored
+
+============================ ==== ======== ==================== ===================== ============================= ============================== =================== ====================
+endpoint_key                 n    censored MAE (a) mean, pooled RMSE (a) mean, pooled MAE (b) rule, pooled, covered RMSE (b) rule, pooled, covered MAE (c) GBM, pooled RMSE (c) GBM, pooled
+============================ ==== ======== ==================== ===================== ============================= ============================== =================== ====================
+ic50|nm|homo sapiens         1419 0.05375  0.3903               0.5093                0.4548                        0.5941                         0.4225              0.5441
+solubility|nm|(unknown)      1017 0.001585 0.5976               0.7836                0.5931                        0.7647                         0.5521              0.7105
+solubility|ug.ml-1|(unknown) 176  0.1723   0.5726               0.7429                0.718                         0.9006                         0.604               0.7845
+inhibition|%|homo sapiens    20   0        18.82                27.6                  26.63                         31.43                          23.04               28.96
+============================ ==== ======== ==================== ===================== ============================= ============================== =================== ====================
+
+So the honest summary of this split is that on a campaign the model has not
+seen, the graph's transformation statistics add nothing, and pooling the assays
+onto a shared endpoint is what makes a prediction possible at all. That is the
+baseline a graph network has to beat, and it is a low bar standing on very few
+rows.
 
 The censored share
 ------------------

@@ -138,8 +138,15 @@ to close them:
   chemistry worked best. Not fixable and not imputed; reported per endpoint
   from ``censored_pairs``.
 
-See `Predicting a property change <https://mmp-kg.readthedocs.io>`_ in the
-documentation for the baseline figures and what they say.
+The baselines are reported per endpoint with the test-set size beside every
+figure, and there is no pooled headline number: LogD7.4 holds 3,868 of the
+16,827 scored rows on the scaffold split and ``pka_a2`` holds two, so an
+average over the endpoints would be LogD7.4's figure wearing a hat. On the rows
+where a transformation has been seen before, the fragment-pair mean beats the
+property mean on LogD7.4, solubility and plasma-protein binding and loses on
+the potency endpoints; on a held-out assay campaign, nothing that uses the
+graph beats the pooled property mean at all. See `Predicting a property change
+<https://mmp-kg.readthedocs.io>`_ in the documentation for the tables.
 
 What the pipeline does
 ======================

@@ -1,0 +1,193 @@
+"""Tests for ``tools/render_ml_table.py``.
+
+The renderer is the last thing between a run's JSON and a figure quoted in a
+report, so a silent fault here is a misreported result rather than a crash: a
+column labelled with one arm and filled from another, or an arm's error shown
+beside a row count that belongs to a different arm. Both are tested.
+
+The script is loaded by path rather than imported, as the other ``tools``
+tests in this repository do, because ``tools`` is not a package.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+_PATH = Path(__file__).resolve().parents[1] / "tools" / "render_ml_table.py"
+
+
+def _load():
+    spec = importlib.util.spec_from_file_location("render_ml_table", _PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def renderer():
+    return _load()
+
+
+def _row(endpoint: str, baseline: str, n: int, mae: float, rmse: float) -> dict:
+    return {
+        "split": "scaffold",
+        "endpoint_key": endpoint,
+        "baseline": baseline,
+        "n": n,
+        "n_unanswered": 0,
+        "mae": mae,
+        "rmse": rmse,
+        "censored_share": 0.25,
+        "censored_pairs": 4,
+        "scope": "training rules",
+    }
+
+
+def test_each_arms_error_lands_under_its_own_heading(renderer):
+    table = pd.DataFrame([
+        _row("logd7.4|(unknown)|(unknown)", "global_mean", 100, 0.8, 1.1),
+        _row("logd7.4|(unknown)|(unknown)", "descriptor_gbm", 100, 0.6, 0.9),
+    ])
+    wide = renderer.wide(table, ["global_mean", "descriptor_gbm"])
+    assert wide.loc[0, "MAE (a) mean"] == 0.8
+    assert wide.loc[0, "MAE (c) GBM"] == 0.6
+    assert wide.loc[0, "RMSE (a) mean"] == 1.1
+    assert wide.loc[0, "RMSE (c) GBM"] == 0.9
+
+
+def test_an_arm_scored_on_fewer_rows_carries_its_own_count(renderer):
+    """``mmpdb predict`` runs on a capped sample and declines the pairs whose
+    rule it never saw, so its MAE is over a subset. Shown beside a single ``n``
+    taken from another arm it would read as the same comparison, which is the
+    one way this table can mislead without being wrong anywhere."""
+    table = pd.DataFrame([
+        _row("ppb|%|homo sapiens", "global_mean", 819, 0.497, 0.667),
+        _row("ppb|%|homo sapiens", "mmpdb_predict", 218, 0.384, 0.558),
+    ])
+    wide = renderer.wide(table, ["global_mean", "mmpdb_predict"])
+    assert wide.loc[0, "n"] == 819
+    assert wide.loc[0, "n (d) mmpdb"] == 218
+    assert "n (a) mean" not in wide.columns
+
+
+def test_the_arms_are_ordered_as_asked_and_absent_ones_dropped(renderer):
+    table = pd.DataFrame([
+        _row("a|b|c", "descriptor_gbm", 10, 0.1, 0.2),
+        _row("a|b|c", "global_mean", 10, 0.3, 0.4),
+    ])
+    wide = renderer.wide(table, ["descriptor_gbm", "global_mean", "mmpdb_predict"])
+    assert list(wide.columns) == [
+        "endpoint_key", "n", "censored",
+        "MAE (c) GBM", "RMSE (c) GBM",
+        "MAE (a) mean", "RMSE (a) mean",
+    ]
+
+
+def test_endpoints_are_ordered_by_test_set_size(renderer):
+    table = pd.DataFrame([
+        _row("small|b|c", "global_mean", 10, 0.1, 0.2),
+        _row("large|b|c", "global_mean", 900, 0.3, 0.4),
+    ])
+    wide = renderer.wide(table, ["global_mean"])
+    assert list(wide["endpoint_key"]) == ["large|b|c", "small|b|c"]
+
+
+def test_an_arm_whose_name_holds_a_comma_can_still_be_selected(
+    renderer, tmp_path, capsys
+):
+    """``fragment_pair_mean (endpoint, covered)`` has a comma in its name. An
+    arm the caller asked for and did not get is the one failure mode of this
+    script that leaves no trace in its output: the column is simply absent and
+    the table beneath the heading looks complete."""
+    payload = {
+        "splits": [
+            {
+                "split": "document",
+                "rows_scored": 50,
+                "table": [
+                    _row("a|b|c", "global_mean (endpoint)", 50, 1.0, 1.0),
+                    _row(
+                        "a|b|c", "fragment_pair_mean (endpoint, covered)",
+                        50, 2.0, 2.0,
+                    ),
+                ],
+            }
+        ]
+    }
+    results = tmp_path / "run.json"
+    results.write_text(json.dumps(payload), encoding="utf-8")
+    assert renderer.main([
+        str(results),
+        "--arms", "global_mean (endpoint);fragment_pair_mean (endpoint, covered)",
+    ]) == 0
+    printed = capsys.readouterr().out
+    assert "MAE (b) rule, pooled, covered" in printed
+    assert "| 50 | 0.25 | 1 | 1 | 2 | 2 |" in printed
+
+
+@pytest.mark.parametrize(
+    ("selection", "key"),
+    [
+        ("main", "table"),
+        ("mmpdb", "mmpdb_subset_table"),
+        ("covered", "covered_subset_table"),
+        ("covered-pooled", "pooled_covered_subset_table"),
+    ],
+)
+def test_each_table_selection_reads_its_own_records(
+    renderer, tmp_path, capsys, selection, key
+):
+    """The three tables are scored on three different row sets. Rendering one
+    under another's name would put a subset's figure where the whole held-out
+    set's belongs, with nothing in the output to show it."""
+    payload = {
+        "splits": [
+            {
+                "split": "scaffold",
+                "rows_scored": 100,
+                "table": [_row("a|b|c", "global_mean", 100, 1.0, 1.0)],
+                "mmpdb_subset_table": [_row("a|b|c", "global_mean", 20, 2.0, 2.0)],
+                "covered_subset_table": [_row("a|b|c", "global_mean", 30, 3.0, 3.0)],
+                "pooled_covered_subset_table": [
+                    _row("a|b|c", "global_mean", 40, 4.0, 4.0)
+                ],
+            }
+        ]
+    }
+    results = tmp_path / "run.json"
+    results.write_text(json.dumps(payload), encoding="utf-8")
+    rows, error = {
+        "table": (100, 1), "mmpdb_subset_table": (20, 2),
+        "covered_subset_table": (30, 3), "pooled_covered_subset_table": (40, 4),
+    }[key]
+    assert renderer.main([str(results), "--table", selection]) == 0
+    printed = capsys.readouterr().out
+    assert f"| {rows} | 0.25 | {error} | {error} |" in printed
+
+
+def test_a_missing_subset_table_says_so_rather_than_rendering_nothing(
+    renderer, tmp_path, capsys
+):
+    payload = {
+        "splits": [
+            {
+                "split": "document",
+                "rows_scored": 100,
+                "table": [_row("a|b|c", "global_mean", 100, 1.0, 1.0)],
+                "mmpdb_subset_table": None,
+                "covered_subset_table": None,
+            }
+        ]
+    }
+    results = tmp_path / "run.json"
+    results.write_text(json.dumps(payload), encoding="utf-8")
+    assert renderer.main([str(results), "--table", "mmpdb"]) == 0
+    assert "no mmpdb_subset_table" in capsys.readouterr().out

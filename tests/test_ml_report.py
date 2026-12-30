@@ -146,6 +146,17 @@ def test_the_rst_table_rules_match_the_widest_cell():
     assert "0.1235" in rendered
 
 
+def test_a_pipe_in_a_cell_is_escaped():
+    """An endpoint key is ``type|units|organism``, so every row of a table of
+    this graph's endpoints carries two pipes; unescaped they split the row into
+    the wrong number of cells and the table renders as rubble."""
+    table = pd.DataFrame([{"endpoint_key": "logd7.4|(unknown)|(unknown)", "mae": 0.5}])
+    rendered = report.as_markdown(table)
+    assert r"logd7.4\|(unknown)\|(unknown)" in rendered
+    row = rendered.splitlines()[-1]
+    assert row.replace(r"\|", "").count("|") == 3  # two columns, three cell walls
+
+
 def test_the_markdown_table_has_a_header_rule_per_column():
     table = pd.DataFrame([{"a": 1, "b": 2.0}])
     lines = report.as_markdown(table).splitlines()

@@ -95,6 +95,14 @@ _PREDICTED_DELTA = re.compile(r"predicted delta:\s*([-+0-9.eE]+)")
 #: a real answer -- "I cannot predict this pair" -- and not a failure to parse.
 _NO_RULES = "No rules found."
 
+#: What it writes when the property column is not in the database at all,
+#: which under a leave-one-document-out split is every held-out column: the
+#: training properties file holds no value for a column whose assay belongs to
+#: the held-out document, so ``mmpdb index`` wrote no such property. It exits 1
+#: and names the columns it does have, which is a different and more
+#: informative answer than "no rule for this pair".
+_NO_PROPERTY = "not available. Available properties"
+
 
 @dataclass(frozen=True)
 class Prediction:
@@ -355,6 +363,8 @@ def _predict_one(
         return float(match.group(1)), None
     if _NO_RULES in output:
         return float("nan"), "no_rule_in_the_training_database"
+    if _NO_PROPERTY in (completed.stderr or ""):
+        return float("nan"), "property_absent_from_the_training_database"
     if completed.returncode:
         return float("nan"), f"exit_{completed.returncode}"
     return float("nan"), "unparsed_output"

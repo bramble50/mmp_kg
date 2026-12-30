@@ -193,7 +193,13 @@ def as_rst(table: pd.DataFrame, columns: dict[str, str] | None = None) -> str:
 
 
 def as_markdown(table: pd.DataFrame, columns: dict[str, str] | None = None) -> str:
-    """Render a table as GitHub-flavoured Markdown, for a pull request body."""
+    """Render a table as GitHub-flavoured Markdown, for a pull request body.
+
+    Pipes in the cells are escaped. An endpoint key is
+    ``standard_type|standard_units|assay_organism``, so every row of a table of
+    this graph's endpoints carries two of them, and unescaped they split the
+    row into the wrong number of cells and the table renders as rubble.
+    """
     if columns:
         table = table[list(columns)].rename(columns=columns)
     rendered = table.copy()
@@ -203,8 +209,10 @@ def as_markdown(table: pd.DataFrame, columns: dict[str, str] | None = None) -> s
                 lambda value: "" if pd.isna(value) else f"{value:.4g}"
             )
     headings = [str(column) for column in rendered.columns]
-    lines = ["| " + " | ".join(headings) + " |"]
+    lines = ["| " + " | ".join(h.replace("|", "\\|") for h in headings) + " |"]
     lines.append("|" + "|".join("---" for _ in headings) + "|")
     for _, row in rendered.iterrows():
-        lines.append("| " + " | ".join(str(value) for value in row) + " |")
+        lines.append(
+            "| " + " | ".join(str(value).replace("|", "\\|") for value in row) + " |"
+        )
     return "\n".join(lines)

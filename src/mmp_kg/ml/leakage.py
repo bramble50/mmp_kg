@@ -298,6 +298,17 @@ def audit_against_stored(
         "disagree": int((~agree).sum()),
         "max_relative_difference": float(relative.max()) if len(relative) else 0.0,
         "count_equal": int((comparable["train_count"] == comparable["count"]).sum()),
+        # Of the rows that disagree, how many are rows where mmpdb counted more
+        # pairs than there are distinct unordered pairs. The same pair recorded
+        # under two constants is weighted twice by mmpdb and once here, so its
+        # mean legitimately differs; a disagreement *without* that is a fault in
+        # the join or the sign convention and is the one worth looking at.
+        "disagree_with_a_larger_stored_count": int(
+            (~agree & (comparable["count"] > comparable["train_count"])).sum()
+        ),
+        "disagree_with_an_equal_stored_count": int(
+            (~agree & (comparable["count"] == comparable["train_count"])).sum()
+        ),
         "tolerance": tolerance,
     }
     _logger.info("Rule-statistic audit: %s", report)

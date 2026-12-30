@@ -286,6 +286,32 @@ def test_the_audit_reports_a_disagreement_rather_than_raising():
     audited = leakage.audit_against_stored(deltas, pair_rules, stored)
     assert audited["disagree"] == 1
     assert audited["max_relative_difference"] == pytest.approx(1.0)
+    # mmpdb counted the same pair this recomputation did, so nothing about the
+    # weighting explains the difference: it is a fault, and the audit says
+    # which of the two kinds it is rather than leaving it to be assumed.
+    assert audited["disagree_with_an_equal_stored_count"] == 1
+    assert audited["disagree_with_a_larger_stored_count"] == 0
+
+
+def test_the_audit_separates_a_double_weighted_pair_from_a_fault():
+    """The same unordered pair can sit under two constants, which mmpdb weights
+    twice and this recomputation once. Such a row disagrees legitimately, and
+    counting it with a genuine sign or join fault would hide the fault."""
+    deltas = pd.DataFrame(
+        [{"from_id": "A1", "to_id": "A2", "property_name": "p_log", "delta": 0.5}]
+    )
+    pair_rules = pd.DataFrame(
+        [{"from_id": "A1", "to_id": "A2", "rule_environment_key": "r|e|0",
+          "radius": 0}]
+    )
+    stored = pd.DataFrame(
+        [{"rule_environment_key": "r|e|0", "property_name": "p_log", "radius": 0,
+          "count": 2, "avg": 0.75}]
+    )
+    audited = leakage.audit_against_stored(deltas, pair_rules, stored)
+    assert audited["disagree"] == 1
+    assert audited["disagree_with_a_larger_stored_count"] == 1
+    assert audited["disagree_with_an_equal_stored_count"] == 0
 
 
 # -------------------------------------------------------- integration tests
@@ -385,9 +411,15 @@ def test_the_export_does_not_carry_a_rule_statistic_that_would_betray_a_delta(
     leakage.assert_no_stored_statistics(guarded, "rule_statistics export")
     numeric = guarded.select_dtypes(include=[np.number])
     assert not (numeric == betraying_delta).to_numpy().any()
+    # Exactly the identifying columns, the two counts, and the scale the
+    # property is on. ``count`` and ``censored_pairs`` are sizes rather than
+    # summaries of the labels, and ``scale`` says which units the delta is in;
+    # none of the three can betray a held-out value. Pinned as an equality
+    # rather than a subset so that a statistic added to the query later has to
+    # be declared here, where this reasoning is.
     assert set(guarded.columns) == {
-        "rule_key", "property_name", "radius", "count", "censored_pairs",
-        "rule_environment_key",
+        "rule_key", "property_name", "scale", "radius", "count",
+        "censored_pairs", "rule_environment_key",
     }
     assert guarded["rule_environment_key"].iloc[0] == (
         f"{PREFIX}from>>{PREFIX}to|{PREFIX}env|0"
