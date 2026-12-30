@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -84,3 +85,112 @@ def test_each_run_gets_its_own_directory(runner, tmp_path):
     assert first.is_dir() and second.is_dir()
     assert not list(first.iterdir())
     assert first.parent == second.parent == (tmp_path / "work").resolve()
+
+
+def _tiny_graph():
+    """Four compounds, two scaffolds, one property, two rule environments.
+
+    Small enough to work out the right answer by hand, which is what makes the
+    scope of the censored share checkable: ``e1`` is reachable only from the
+    A-pair and ``e2`` only from the B-pair, so a fold that trains on one can
+    only ever see that one's censoring.
+    """
+    from mmp_kg.ml import export
+
+    deltas = pd.DataFrame(
+        [
+            {"from_id": "A1", "to_id": "A2", "property_name": "p_log",
+             "base_property": "p", "document_key": "d", "scale": "log",
+             "delta": 1.0, "endpoint_key": "p|unit|org"},
+            {"from_id": "B1", "to_id": "B2", "property_name": "p_log",
+             "base_property": "p", "document_key": "d", "scale": "log",
+             "delta": -1.0, "endpoint_key": "p|unit|org"},
+            # Crosses the scaffold boundary, so it belongs to no fold and is in
+            # no training set -- but it is in the build, and its rule
+            # environment is heavily censored. This is the row that separates
+            # "what the folds trained on" from "what the build holds".
+            {"from_id": "A1", "to_id": "B1", "property_name": "p_log",
+             "base_property": "p", "document_key": "d", "scale": "log",
+             "delta": 0.5, "endpoint_key": "p|unit|org"},
+        ]
+    )
+    graph = export.GraphExport(
+        compounds=pd.DataFrame(
+            [{"public_id": name, "smiles": smiles} for name, smiles in
+             [("A1", "CCO"), ("A2", "CCCO"), ("B1", "c1ccccc1"),
+              ("B2", "Cc1ccccc1")]]
+        ),
+        deltas=deltas,
+        pair_rules=pd.DataFrame(
+            [{"from_id": "A1", "to_id": "A2", "rule_environment_key": "e1",
+              "radius": 0, "constant": "[*:1]"},
+             {"from_id": "B2", "to_id": "B1", "rule_environment_key": "e2",
+              "radius": 0, "constant": "[*:1]"},
+             {"from_id": "A1", "to_id": "B1", "rule_environment_key": "e3",
+              "radius": 0, "constant": "[*:1]"}]
+        ),
+        rule_statistics=pd.DataFrame(
+            [{"rule_key": "e1|p_log", "rule_environment_key": "e1",
+              "property_name": "p_log", "radius": 0, "count": 1,
+              "censored_pairs": 9.0},
+             {"rule_key": "e2|p_log", "rule_environment_key": "e2",
+              "property_name": "p_log", "radius": 0, "count": 99,
+              "censored_pairs": 1.0},
+             {"rule_key": "e3|p_log", "rule_environment_key": "e3",
+              "property_name": "p_log", "radius": 0, "count": 1,
+              "censored_pairs": 999.0}]
+        ),
+        scaffolds=pd.DataFrame(
+            [{"public_id": "A1", "constant": "sA"}, {"public_id": "A2", "constant": "sA"},
+             {"public_id": "B1", "constant": "sB"}, {"public_id": "B2", "constant": "sB"}]
+        ),
+        documents=pd.DataFrame(
+            [{"public_id": name, "document_key": "d"} for name in
+             ("A1", "A2", "B1", "B2")]
+        ),
+        properties=pd.DataFrame(
+            [{"name": "p_log", "base_property": "p", "scale": "log",
+              "endpoint_key": "p|unit|org"}]
+        ),
+        values=pd.DataFrame(
+            [{"public_id": name, "property_name": "p_log", "scale": "log",
+              "base_property": "p", "value": value}
+             for name, value in [("A1", 1.0), ("A2", 2.0), ("B1", 3.0), ("B2", 2.0)]]
+        ),
+        counts={},
+    )
+    return deltas, graph
+
+
+def test_the_run_reports_the_censoring_of_the_folds_it_trained_on(runner, tmp_path):
+    """The scope of the censored share, at the call site rather than in a
+    docstring.
+
+    Each fold trains on one pair here, so each fold sees exactly one rule
+    environment's censoring: 9/10 in the fold that trains on the A-pair and
+    1/100 in the fold that trains on the B-pair, which pools to 10/110. The
+    third pair crosses the scaffold boundary, so it is in no fold's training
+    set, and its rule environment is 999/1000 censored: passing every delta
+    instead -- the whole build -- would report 1009/1110, eleven times the
+    figure, under the same words. That is the shape of the real case, where the
+    build-wide figure includes every rule environment the held-out pairs reach.
+    """
+    from mmp_kg.ml import baselines, splits
+
+    deltas, graph = _tiny_graph()
+    split = splits.scaffold_split(graph.scaffolds, seed=0, n_folds=2)
+    smiles = pd.Series(
+        graph.compounds["smiles"].to_numpy(),
+        index=graph.compounds["public_id"].to_numpy(),
+    )
+    result = runner.run_split(
+        "scaffold", split, deltas, graph, baselines.descriptors(smiles),
+        seed=0, mmpdb_sample=0, fragdb=None, work_dir=tmp_path,
+    )
+    censoring = result["_censoring"]
+    assert set(censoring["scope"]) == {"training rules, pooled over folds"}
+    assert int(censoring["folds"].iloc[0]) == 2
+    assert censoring["censored_share"].iloc[0] == pytest.approx(10 / 110)
+    # Every rule environment carried a count, so the figure speaks for the whole
+    # endpoint; an uncounted one would show here.
+    assert censoring["censoring_coverage"].iloc[0] == pytest.approx(1.0)

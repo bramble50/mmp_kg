@@ -86,6 +86,23 @@ A machine-learning layer, with its baselines
   pairs on the ordered pair rather than as stored -- ``MEASURED_PAIR`` keeps
   mmpdb's direction and ``PROPERTY_DELTA`` the string ordering of the two ids,
   and half the pair-rule rows disagree with that ordering.
+- **The stored** ``z`` **scale is refused at the modelling boundary.**
+  ``export_graph`` and ``--scale`` accept only ``log_or_raw``, ``raw`` and
+  ``log``; the stored ``__z`` columns were standardised over the whole build,
+  so a delta on that scale is a function of the held-out values -- changing one
+  held-out value from 3 to 300 moves the same training delta by a factor of 87.
+  A caller measuring the stored scale rather than training on it says so
+  explicitly.
+- **The censored share is computed fold by fold** from each fold's own
+  training pairs and pooled, rather than once from every delta in the build
+  under the label ``training rules``; a null ``censored_pairs`` is reported as
+  unknown rather than summed as nought, and ``censoring_coverage`` says how
+  much of each endpoint the figure speaks for.
+- **Each run gets its own scratch directory** and ``index_training_mmpdb``
+  refuses an output path that already holds a file, so two runs cannot write
+  one another's mmpdb training sets. Nonfinite values in the results JSON are
+  written as ``null``, which strict readers accept and which is what an
+  unanswered arm means.
 - **The export refuses to add two builds together.** ``PROPERTY_DELTA``,
   ``HAS_PROPERTY`` and ``MMP_RULE_ENVIRONMENT`` are merged on ``document_key``
   as well as their own identity, so a document indexed on its own and again

@@ -351,6 +351,10 @@ def run_split(
         "rows_per_fold": crossing.to_dict("records"),
         "rows_scored": int(held_out.sum()),
         "train_only_rescaling": scaler_summary,
+        # Per endpoint, from the folds' own training pairs: the scope, how many
+        # folds contributed and what fraction of each endpoint's rule
+        # environments carried a censoring count at all.
+        "censoring": censoring.to_dict("records"),
         "notes": notes,
         "table": table.to_dict("records"),
         "mmpdb_subset_table": (
@@ -369,6 +373,7 @@ def run_split(
         "_covered_table": covered_table,
         "_pooled_covered_table": pooled_covered_table,
         "_scored": scored,
+        "_censoring": censoring,
     }
 
 

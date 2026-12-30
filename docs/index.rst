@@ -1283,6 +1283,18 @@ training split alone, and nothing in this package uses a stored ``z`` column as
 a label. The leak is quiet -- it lifts every arm of a comparison together, so
 nothing looks wrong and only the transferability of the figures is lost.
 
+"Nothing uses it" is enforced rather than observed:
+:func:`~mmp_kg.ml.export.assert_scale_is_safe_for_modelling` refuses any scale
+outside :data:`~mmp_kg.ml.export.MODELLING_SCALES`, ``export_graph`` calls it,
+and ``--scale`` takes those three choices and no others. Before that guard the
+option was a free string, so ``--scale z`` read the standardised deltas and
+handed them to every arm while the fold-local refit was recorded beside them as
+though it had been applied. The size of it, on four values with ``ddof=1`` as
+the build computes the spread: changing one *held-out* value from 3 to 300
+moves the same training delta from 0.5855 to 0.006726, a factor of 87. A
+caller that is measuring the stored scale rather than training on it passes
+``allow_stored_standardised_scale=True`` and says so at the call site.
+
 **A rule's statistics contain the labels being predicted.** This is the one
 that would invalidate the experiment unaided. ``MMP_RULE_ENVIRONMENT.avg`` is
 the mean of that rule environment's deltas for that property, computed over
@@ -1438,25 +1450,25 @@ scaffold split, 16827 rows scored
 endpoint_key                                n    censored MAE (a) mean RMSE (a) mean MAE (b) rule RMSE (b) rule MAE (c) GBM RMSE (c) GBM n (d) mmpdb MAE (d) mmpdb RMSE (d) mmpdb
 =========================================== ==== ======== ============ ============= ============ ============= =========== ============ =========== ============= ==============
 logd7.4|(unknown)|(unknown)                 3868 0        0.8501       1.148         0.7926       1.113         0.6217      0.863        190         0.395         0.5721
-ic50|nm|homo sapiens                        2581 0.05613  0.3895       0.5017        0.389        0.5072        0.417       0.5508       208         0.3777        0.503
-solubility|nm|(unknown)                     1909 0.001425 0.7065       0.9627        0.6763       0.929         0.6073      0.8036       195         0.6106        0.8049
+ic50|nm|homo sapiens                        2581 0.05758  0.3895       0.5017        0.389        0.5072        0.417       0.5508       208         0.3777        0.503
+solubility|nm|(unknown)                     1909 0.001504 0.7065       0.9627        0.6763       0.929         0.6073      0.8036       195         0.6106        0.8049
 inhibition|%|mammarenavirus lassaense       1122 0        1.056        1.427         1.107        1.495         1.237       1.612        95          1.191         1.597
-ic50|nm|rattus norvegicus                   854  0.0776   0.3796       0.4898        0.3812       0.4984        0.3797      0.485        150         0.4           0.5222
-ic50|nm|mus musculus                        829  0.002154 0.2874       0.3748        0.2908       0.3763        0.3102      0.4084       163         0.2649        0.3274
+ic50|nm|rattus norvegicus                   854  0.0781   0.3796       0.4898        0.3812       0.4984        0.3797      0.485        150         0.4           0.5222
+ic50|nm|mus musculus                        829  0.003027 0.2874       0.3748        0.2908       0.3763        0.3102      0.4084       163         0.2649        0.3274
 ppb|%|homo sapiens                          819  0        0.497        0.6676        0.4811       0.6679        0.437       0.5823       218         0.3844        0.5584
 permeability|nm s-1|(unknown)               598  0        0.2841       0.4049        0.2945       0.4286        0.3214      0.4548       110         0.3253        0.5461
-solubility|ug.ml-1|(unknown)                548  0.1602   0.6064       0.7656        0.5994       0.7594        0.5743      0.7357       109         0.6028        0.7825
-logd|(unknown)|(unknown)                    473  0.007504 0.6995       0.9838        0.6604       0.8968        0.5914      0.8481       86          0.7221        1.042
-ec50|nm|mammarenavirus lassaense            307  0.0479   0.4291       0.5411        0.4602       0.5844        0.5434      0.7012       57          0.5071        0.6638
-ec50|nm|mammarenavirus juninense            292  0.04414  0.3939       0.5025        0.4039       0.5074        0.4952      0.6202       44          0.403         0.4974
-ec50|nm|mammarenavirus machupoense          277  0.06052  0.3544       0.4434        0.3915       0.4944        0.4149      0.5153       53          0.471         0.6174
-permeability|10^-6 cm/s|(unknown)           268  0.1417   0.8797       1.102         0.8852       1.096         0.6091      0.7695       46          0.7118        0.8439
-cl|ml.min-1.g-1|homo sapiens                228  0.1559   0.3241       0.4268        0.3467       0.4703        0.3423      0.443        47          0.4795        0.6545
-permeability|10'-6 cm/s|(unknown)           224  0.05066  0.3858       0.5393        0.4046       0.5571        0.4331      0.5573       68          0.4922        0.645
-ec50|nm|homo sapiens                        223  0.005212 0.1723       0.2168        0.1842       0.2279        0.208       0.2654       100         0.2043        0.2533
+solubility|ug.ml-1|(unknown)                548  0.1695   0.6064       0.7656        0.5994       0.7594        0.5743      0.7357       109         0.6028        0.7825
+logd|(unknown)|(unknown)                    473  0.007285 0.6995       0.9838        0.6604       0.8968        0.5914      0.8481       86          0.7221        1.042
+ec50|nm|mammarenavirus lassaense            307  0.05411  0.4291       0.5411        0.4602       0.5844        0.5434      0.7012       57          0.5071        0.6638
+ec50|nm|mammarenavirus juninense            292  0.04848  0.3939       0.5025        0.4039       0.5074        0.4952      0.6202       44          0.403         0.4974
+ec50|nm|mammarenavirus machupoense          277  0.06689  0.3544       0.4434        0.3915       0.4944        0.4149      0.5153       53          0.471         0.6174
+permeability|10^-6 cm/s|(unknown)           268  0.1674   0.8797       1.102         0.8852       1.096         0.6091      0.7695       46          0.7118        0.8439
+cl|ml.min-1.g-1|homo sapiens                228  0.1776   0.3241       0.4268        0.3467       0.4703        0.3423      0.443        47          0.4795        0.6545
+permeability|10'-6 cm/s|(unknown)           224  0.052    0.3858       0.5393        0.4046       0.5571        0.4331      0.5573       68          0.4922        0.645
+ec50|nm|homo sapiens                        223  0.005664 0.1723       0.2168        0.1842       0.2279        0.208       0.2654       100         0.2043        0.2533
 ppb|%|rattus norvegicus                     186  0        0.4015       0.525         0.3968       0.5221        0.4153      0.5499       37          0.2194        0.2781
-t1/2|hr|rattus norvegicus                   170  0.2088   0.3894       0.4762        0.4008       0.4826        0.4268      0.5241       26          0.403         0.471
-cl|ul.min-1.(10^6cells)-1|rattus norvegicus 159  0.04408  0.3383       0.4447        0.3696       0.4817        0.3562      0.4537       40          0.4624        0.562
+t1/2|hr|rattus norvegicus                   170  0.2386   0.3894       0.4762        0.4008       0.4826        0.4268      0.5241       26          0.403         0.471
+cl|ul.min-1.(10^6cells)-1|rattus norvegicus 159  0.05325  0.3383       0.4447        0.3696       0.4817        0.3562      0.4537       40          0.4624        0.562
 inhibition|%|homo sapiens                   154  0        8.203        16.96         8.539        17.12         9.406       18.18        52          8.192         14.8
 =========================================== ==== ======== ============ ============= ============ ============= =========== ============ =========== ============= ==============
 
@@ -1477,11 +1489,11 @@ scaffold split, rows with a per-assay training rule, 4922 rows scored
 endpoint_key                          n    censored MAE (a) mean RMSE (a) mean MAE (b) rule, covered RMSE (b) rule, covered MAE (c) GBM RMSE (c) GBM n (d) mmpdb MAE (d) mmpdb RMSE (d) mmpdb
 ===================================== ==== ======== ============ ============= ===================== ====================== =========== ============ =========== ============= ==============
 logd7.4|(unknown)|(unknown)           1236 0        0.5588       0.7608        0.3786                0.5715                 0.4146      0.5846       190         0.395         0.5721
-ic50|nm|homo sapiens                  821  0.05613  0.374        0.4878        0.3724                0.5055                 0.376       0.517        208         0.3777        0.503
-solubility|nm|(unknown)               610  0.001425 0.6688       0.8919        0.5741                0.772                  0.5552      0.7373       195         0.6106        0.8049
+ic50|nm|homo sapiens                  821  0.05758  0.374        0.4878        0.3724                0.5055                 0.376       0.517        208         0.3777        0.503
+solubility|nm|(unknown)               610  0.001504 0.6688       0.8919        0.5741                0.772                  0.5552      0.7373       195         0.6106        0.8049
 ppb|%|homo sapiens                    313  0        0.419        0.5438        0.3773                0.5445                 0.3934      0.5187       218         0.3844        0.5584
-ic50|nm|rattus norvegicus             252  0.0776   0.3842       0.5022        0.3895                0.5299                 0.3469      0.4597       150         0.4           0.5222
-ic50|nm|mus musculus                  229  0.002154 0.2713       0.357         0.2838                0.3627                 0.3106      0.4111       163         0.2649        0.3274
+ic50|nm|rattus norvegicus             252  0.0781   0.3842       0.5022        0.3895                0.5299                 0.3469      0.4597       150         0.4           0.5222
+ic50|nm|mus musculus                  229  0.003027 0.2713       0.357         0.2838                0.3627                 0.3106      0.4111       163         0.2649        0.3274
 inhibition|%|mammarenavirus lassaense 192  0        1.112        1.492         1.409                 1.84                   1.157       1.572        95          1.191         1.597
 permeability|nm s-1|(unknown)         154  0        0.2625       0.4243        0.3028                0.5066                 0.2694      0.4261       110         0.3253        0.5461
 ===================================== ==== ======== ============ ============= ===================== ====================== =========== ============ =========== ============= ==============
@@ -1510,15 +1522,15 @@ scaffold split, rows 'mmpdb predict' answered, 2316 rows scored
 endpoint_key                          n   censored MAE (a) mean RMSE (a) mean MAE (b) rule RMSE (b) rule MAE (c) GBM RMSE (c) GBM MAE (d) mmpdb RMSE (d) mmpdb
 ===================================== === ======== ============ ============= ============ ============= =========== ============ ============= ==============
 ppb|%|homo sapiens                    218 0        0.4404       0.5589        0.3909       0.5647        0.3946      0.5131       0.3844        0.5584
-ic50|nm|homo sapiens                  208 0.05613  0.3899       0.5176        0.3922       0.5343        0.3888      0.5532       0.3777        0.503
-solubility|nm|(unknown)               195 0.001425 0.6497       0.8602        0.6057       0.7986        0.59        0.7472       0.6106        0.8049
+ic50|nm|homo sapiens                  208 0.05758  0.3899       0.5176        0.3922       0.5343        0.3888      0.5532       0.3777        0.503
+solubility|nm|(unknown)               195 0.001504 0.6497       0.8602        0.6057       0.7986        0.59        0.7472       0.6106        0.8049
 logd7.4|(unknown)|(unknown)           190 0        0.5758       0.7566        0.392        0.5738        0.3968      0.5577       0.395         0.5721
-ic50|nm|mus musculus                  163 0.002154 0.2655       0.3462        0.2677       0.3259        0.3029      0.398        0.2649        0.3274
-ic50|nm|rattus norvegicus             150 0.0776   0.3896       0.5283        0.4033       0.5482        0.3646      0.4863       0.4           0.5222
+ic50|nm|mus musculus                  163 0.003027 0.2655       0.3462        0.2677       0.3259        0.3029      0.398        0.2649        0.3274
+ic50|nm|rattus norvegicus             150 0.0781   0.3896       0.5283        0.4033       0.5482        0.3646      0.4863       0.4           0.5222
 permeability|nm s-1|(unknown)         110 0        0.2942       0.4689        0.3289       0.5625        0.2934      0.4632       0.3253        0.5461
-solubility|ug.ml-1|(unknown)          109 0.1602   0.6812       0.8579        0.5996       0.7837        0.6587      0.8278       0.6028        0.7825
-ec50|nm|homo sapiens                  100 0.005212 0.1674       0.2145        0.2121       0.2558        0.1962      0.2569       0.2043        0.2533
-ti|(unknown)|homo sapiens             97  0.005327 0.328        0.4022        0.3374       0.4228        0.3568      0.4749       0.3372        0.4292
+solubility|ug.ml-1|(unknown)          109 0.1695   0.6812       0.8579        0.5996       0.7837        0.6587      0.8278       0.6028        0.7825
+ec50|nm|homo sapiens                  100 0.005664 0.1674       0.2145        0.2121       0.2558        0.1962      0.2569       0.2043        0.2533
+ti|(unknown)|homo sapiens             97  0.005215 0.328        0.4022        0.3374       0.4228        0.3568      0.4749       0.3372        0.4292
 inhibition|%|mammarenavirus lassaense 95  0        1.023        1.398         1.268        1.657         0.8828      1.261        1.191         1.597
 ===================================== === ======== ============ ============= ============ ============= =========== ============ ============= ==============
 
@@ -1593,6 +1605,29 @@ half the training pairs' rule environments and still labels the result
 permeability in 10^-6 cm/s, from 0.202 to 0.142. No error metric is affected:
 the censored share is reported beside the metrics and is not an input to any of
 them.
+
+The share is computed **fold by fold**, from each fold's own training pairs,
+and the folds' counts are then summed -- which makes the reported figure the
+mean of the folds' shares weighted by each fold's evidence, and is why the
+``scope`` column reads ``training rules, pooled over folds``. A
+cross-validated run has no single training set, and passing every delta
+instead gives the whole build's figure, including the rule environments only
+the held-out pairs reach: a number that is right for no fold, under a label
+that says otherwise. A rule environment two folds both train on is counted
+twice, which is what weighting by evidence means and is why this is a share
+and not a population.
+
+A null ``censored_pairs`` is not nought.
+:func:`mmp_kg.utils.censored_edges.clear_counts` gives the column three
+readings deliberately -- nought is *counted, nothing blocked*, a positive
+number is *counted*, and null is *not counted by the build that wrote these
+statistics* -- so summing a null as nought asserts that nothing was blocked,
+which is the imputation this whole section exists to avoid, in the one column
+meant to warn the reader. The share is therefore computed over the counted
+rows only; an endpoint with no counted row at all reports an unknown share
+rather than a clean one, and ``censoring_coverage`` says what fraction of each
+endpoint's rule environments carried a count, so a figure drawn from part of
+an endpoint cannot pass for the whole of it.
 
 Configuration
 =============
