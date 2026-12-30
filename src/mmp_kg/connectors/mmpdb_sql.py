@@ -36,8 +36,7 @@ carried the largest positive t statistic in the table.
 
 Nothing is lost. ``count > 1 AND std = 0`` selects exactly the rows mmpdb
 placeheld, ``avg`` still carries the size and direction of the change, and
-:data:`mmp_kg.connectors.mmpdb_sql.QUERIES`'
-``get_rule_environment_statistics`` -- which the agreement check reads -- is
+``get_rule_environment_statistics`` -- the query the agreement check reads -- is
 left raw, so the check still compares mmpdb's own values against the deltas.
 
 What this does **not** fix: ``ORDER BY r.paired_t DESC`` returns NULLs first in
