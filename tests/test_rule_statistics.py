@@ -1045,12 +1045,19 @@ def test_the_whole_suppressed_set_is_recoverable_from_count_and_a_null_t(
     assert (suppressed["std"] >= 0).all()
     assert (suppressed["std"] > 0).any(), "no clipped row: the two queries agree here"
 
-    # The audit route that does not depend on the export at all.
-    assert len(placeheld) == len(
-        stored_statistics[
-            stored_statistics["paired_t"] == rule_statistics.SENTINEL_PAIRED_T
-        ]
-    )
+    # The audit route the documentation gives, run as a reader would run it:
+    # against the mmpdb file itself, through neither the export nor this
+    # module's own query, so the count it returns is independent evidence that
+    # the Cypher recovery above finds the whole set.
+    import sqlite3
+
+    with sqlite3.connect(f"file:{statistics_mmpdb}?mode=ro", uri=True) as audit:
+        counted, = audit.execute(
+            "SELECT COUNT(*) FROM rule_environment_statistics "
+            "WHERE paired_t = 100000000"
+        ).fetchone()
+    assert counted == len(suppressed)
+
 
 def test_the_agreement_check_still_reads_mmpdbs_own_placeholder(statistics_mmpdb):
     """Suppressing it in the export must not weaken the check.
