@@ -333,9 +333,17 @@ def test_a_share_of_nothing_is_missing_rather_than_infinite():
     assert share.iloc[1] == pytest.approx(0.5)
     assert pd.isna(share.iloc[2])
 
-    # An object column of nulls is the shape that raised.
-    objects = pd.Series([None], dtype="object")
-    assert pd.isna(report._share(objects, pd.Series([0], dtype="object")).iloc[0])
+    # An object column is the shape that raised, and the numerator has to be
+    # present for the division to reach the zero: with a missing numerator the
+    # answer is NaN whether the mask is there or not, so that case alone would
+    # pass against a regression that divides first and masks afterwards.
+    present = pd.Series([1.0], dtype="object")
+    zero = pd.Series([0], dtype="object")
+    with pytest.raises(ZeroDivisionError):
+        present / zero
+    assert pd.isna(report._share(present, zero).iloc[0])
+    missing = pd.Series([None], dtype="object")
+    assert pd.isna(report._share(missing, zero).iloc[0])
 
     # ``counted`` overrides the arithmetic: unknown is not nought.
     counted = report._share(

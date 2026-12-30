@@ -269,3 +269,18 @@ def test_an_endpoint_no_selected_arm_answered_is_still_a_row(renderer):
     assert silent["n"] == 2
     assert silent["n (d) mmpdb"] == 0
     assert pd.isna(silent["MAE (d) mmpdb"])
+
+    # And the case where the one selected arm answered nothing anywhere, so
+    # every error pivot is empty rather than merely missing a row. Assigning a
+    # column to a frame built on an empty index restores the endpoints but
+    # leaves ``n`` missing, which reads as a table with no rows to score when
+    # the subset holds 1,419 of them.
+    nowhere = pd.DataFrame([
+        {**_row("big|b|c", "mmpdb_predict", 0, float("nan"), float("nan")),
+         "n_unanswered": 1419},
+        {**_row("small|b|c", "mmpdb_predict", 0, float("nan"), float("nan")),
+         "n_unanswered": 7},
+    ])
+    rendered = renderer.wide(nowhere, ["mmpdb_predict"])
+    assert list(rendered["n"]) == [1419, 7]
+    assert list(renderer.wide(nowhere, ["mmpdb_predict"], min_n=10)["n"]) == [1419]

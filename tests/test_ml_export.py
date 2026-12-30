@@ -124,6 +124,7 @@ def live_driver():
             session.run(
                 "MATCH (n) WHERE n.smiles STARTS WITH $p OR n.name STARTS WITH $p "
                 "OR n.public_id STARTS WITH $p OR n.chembl_id STARTS WITH $p "
+                "OR n.endpoint_key STARTS WITH $p "
                 "DETACH DELETE n",
                 p=PREFIX,
             ).consume()
@@ -295,7 +296,9 @@ def test_another_builds_log_column_does_not_empty_a_raw_build(live_driver):
     driver, settings = live_driver
     base = f"{PREFIX}scales"
     raw_column, log_column = base, f"{base}__log"
-    mine, theirs = f"{PREFIX}RAW-BUILD", f"{PREFIX}LOG-BUILD"
+    mine = f"{PREFIX}RAW-BUILD"
+    theirs = f"{PREFIX}LOG-BUILD"
+    both = f"{PREFIX}BOTH-BUILD"
 
     with driver.session(database=settings.neo4j_database) as session:
         session.run(
@@ -307,29 +310,51 @@ def test_another_builds_log_column_does_not_empty_a_raw_build(live_driver):
             """,
             raw_column=raw_column, log_column=log_column, base=base,
         ).consume()
+        # ``HAS_PROPERTY`` goes to the ``Property`` node, which is what
+        # ``_VALUES`` in src/mmp_kg/ml/export.py matches. Pointed at an
+        # ``Endpoint`` instead, every build's value frame comes back empty, the
+        # log lookup has nothing to find, and the raw assertion below passes
+        # whatever the lookup does -- a test that cannot fail.
         for column, scale, key in (
-            (raw_column, "raw", mine), (log_column, "log", theirs)
+            (raw_column, "raw", mine),
+            (log_column, "log", theirs),
+            (raw_column, "raw", both),
+            (log_column, "log", both),
         ):
             session.run(
                 """
                 MERGE (a:Compound {public_id: $left})
                 MERGE (b:Compound {public_id: $right})
+                MERGE (p:Property {name: $column})
                 MERGE (a)-[r:PROPERTY_DELTA {property_name: $column,
                                              document_key: $key}]->(b)
                 SET r.scale = $scale, r.base_property = $base, r.delta = 1.0
-                MERGE (e:Endpoint {endpoint_key: $base})
                 MERGE (a)-[v:HAS_PROPERTY {property_name: $column,
-                                           document_key: $key}]->(e)
+                                           document_key: $key}]->(p)
                 SET v.scale = $scale, v.base_property = $base, v.value = 1.0
                 """,
                 left=f"{PREFIX}SL", right=f"{PREFIX}SR",
                 column=column, scale=scale, base=base, key=key,
             ).consume()
 
+    # The raw-only build keeps its raw rows, and its values are really there:
+    # an empty value frame would satisfy the property assertions by accident.
     chosen = export.export_graph(settings, driver=driver, document_key=mine)
     mine_deltas = chosen.deltas[chosen.deltas["base_property"] == base]
     assert list(mine_deltas["property_name"]) == [raw_column]
     assert list(mine_deltas["scale"]) == ["raw"]
+    mine_values = chosen.values[chosen.values["base_property"] == base]
+    assert list(mine_values["property_name"]) == [raw_column]
+    assert list(mine_values["value"]) == [1.0]
+
+    # A build holding both scales for the same assay still prefers the log
+    # column, so the fix narrows where the decision is read, not what it is.
+    mixed = export.export_graph(settings, driver=driver, document_key=both)
+    mixed_deltas = mixed.deltas[mixed.deltas["base_property"] == base]
+    assert list(mixed_deltas["property_name"]) == [log_column]
+    assert list(mixed_deltas["scale"]) == ["log"]
+    mixed_values = mixed.values[mixed.values["base_property"] == base]
+    assert list(mixed_values["property_name"]) == [log_column]
 
 
 def test_another_builds_document_does_not_move_a_compound_out_of_its_fold(

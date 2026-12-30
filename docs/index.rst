@@ -1660,10 +1660,10 @@ twice, which is what weighting by evidence means and is why this is a share
 and not a population.
 
 An endpoint no arm could answer stays in the table as a row of blanks beside
-its row count, rather than disappearing: ``kd|nm|homo sapiens`` holds one
-held-out pair on the scaffold split and two on the document split, and no arm
-answers either. A table that drops such an endpoint reports a coverage failure
-as an absence, which is the one reading it must not have.
+its row count, rather than disappearing: ``kd|nm|homo sapiens`` holds a single
+held-out pair on each split, and no arm answers it. A table that drops such an
+endpoint reports a coverage failure as an absence, which is the one reading it
+must not have.
 
 A fold whose training pairs reach no rule environment at radius 0 reports
 **nothing** rather than the build's figure: the join is applied even when it
