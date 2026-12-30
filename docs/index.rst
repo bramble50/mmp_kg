@@ -1295,6 +1295,20 @@ moves the same training delta from 0.5855 to 0.006726, a factor of 87. A
 caller that is measuring the stored scale rather than training on it passes
 ``allow_stored_standardised_scale=True`` and says so at the call site.
 
+**Selecting a build selects its documents and its scales too.** ``Property``
+nodes carry no ``document_key``, and neither does ``MEASURED_IN``, so a second
+build in the same database could decide two things for the one being modelled:
+which assays count as having a ``log`` column -- dropping a ``--property-scale
+raw`` build's rows in favour of log rows it does not have, leaving that assay
+with no labels at all -- and which document a compound belongs to, moving it
+into a fold of its own so that every pair it is in crosses the boundary and
+leaves the evaluation unremarked. With ``document_key`` given, the log decision
+is read from that build's own ``HAS_PROPERTY`` rows and ``MEASURED_IN`` is
+restricted to the documents the key names (the key is its documents' ChEMBL ids
+joined with ``+``). On the five-document build the two derivations agree
+exactly, 43 assays either way, so nothing in this report depends on the
+change.
+
 **A rule's statistics contain the labels being predicted.** This is the one
 that would invalidate the experiment unaided. ``MMP_RULE_ENVIRONMENT.avg`` is
 the mean of that rule environment's deltas for that property, computed over
@@ -1616,6 +1630,13 @@ the held-out pairs reach: a number that is right for no fold, under a label
 that says otherwise. A rule environment two folds both train on is counted
 twice, which is what weighting by evidence means and is why this is a share
 and not a population.
+
+A fold whose training pairs reach no rule environment at radius 0 reports
+**nothing** rather than the build's figure: the join is applied even when it
+matches no key, so an endpoint no fold could speak for carries no row instead
+of a number borrowed from the whole build and labelled as the training rules.
+The scope a fold reports is carried through the pooling rather than overwritten,
+so a build-wide fallback stays visible as one.
 
 A null ``censored_pairs`` is not nought.
 :func:`mmp_kg.utils.censored_edges.clear_counts` gives the column three

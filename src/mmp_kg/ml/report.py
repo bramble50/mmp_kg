@@ -105,6 +105,27 @@ def per_endpoint(
     return pd.DataFrame(rows)
 
 
+def _share(
+    numerator: pd.Series,
+    denominator: pd.Series,
+    counted: pd.Series | None = None,
+) -> pd.Series:
+    """``numerator / denominator``, missing where the ratio would be a fiction.
+
+    The denominator is masked before the division rather than after it: a
+    vectorised ``where`` evaluates both branches, so dividing first and masking
+    second still divides by nought, which pandas raises on for an object column
+    and silently turns into infinity for a float one. Where ``counted`` is
+    given, a row with nothing counted is missing however the arithmetic came
+    out -- unknown is not nought.
+    """
+    safe = denominator.where(denominator > 0)
+    share = numerator / safe
+    if counted is not None:
+        share = share.where(counted > 0)
+    return share
+
+
 def _canonical_pair_ids(pair_rules: pd.DataFrame) -> pd.DataFrame:
     """``pair_rules`` with the two compound ids in string order.
 
@@ -162,11 +183,18 @@ def censored_share(
             )[["rule_environment_key", "property_name"]]
             .drop_duplicates()
         )
-        if not keys.empty:
-            statistics = statistics.merge(
-                keys, on=["rule_environment_key", "property_name"], how="inner"
-            )
-            scope = "training rules"
+        # Applied even when ``keys`` is empty. Skipping the join there leaves
+        # the whole build's statistics in place under a label that says
+        # "training rules": a fold whose training pairs reach no rule
+        # environment at radius 0 would report the build's censoring as its
+        # own. An empty join is the honest answer -- this fold saw no rule
+        # environment, so it has nothing to say about censoring -- and an
+        # endpoint that no fold could speak for then carries no row at all
+        # rather than a figure borrowed from the build.
+        statistics = statistics.merge(
+            keys, on=["rule_environment_key", "property_name"], how="inner"
+        )
+        scope = "training rules"
 
     statistics["endpoint_key"] = statistics["property_name"].map(endpoint_of)
     # A null ``censored_pairs`` is the build saying it did not count, which
@@ -178,15 +206,24 @@ def censored_share(
     # imputing a censored value -- quieter, because it lands in the column that
     # is meant to warn the reader. The share is therefore computed over the
     # counted rows only, and how many rows that was is reported beside it.
+    # Coerced because a column of nothing but nulls arrives as ``object``,
+    # which a sum turns into nought rather than leaving missing.
+    statistics["censored_pairs"] = pd.to_numeric(
+        statistics["censored_pairs"], errors="coerce"
+    )
+    statistics["count"] = pd.to_numeric(statistics["count"], errors="coerce")
     statistics["counted"] = statistics["censored_pairs"].notna()
     counted = statistics[statistics["counted"]]
     grouped = statistics.groupby("endpoint_key", sort=True).agg(
         rule_environments=("rule_key", "size"),
         rule_environments_counted=("counted", "sum"),
     )
+    # ``min_count=1`` keeps "no counted row" as missing instead of nought: the
+    # two mean different things here and the whole point of this column is the
+    # difference.
     tallies = counted.groupby("endpoint_key", sort=True).agg(
-        measured_pairs=("count", "sum"),
-        censored_pairs=("censored_pairs", "sum"),
+        measured_pairs=("count", lambda values: values.sum(min_count=1)),
+        censored_pairs=("censored_pairs", lambda values: values.sum(min_count=1)),
     )
     grouped = grouped.join(tallies)
     grouped["rule_environments_uncounted"] = (
@@ -195,12 +232,14 @@ def censored_share(
     grouped["censoring_coverage"] = (
         grouped["rule_environments_counted"] / grouped["rule_environments"]
     )
-    total = grouped["measured_pairs"] + grouped["censored_pairs"]
-    # NaN where the endpoint has no counted row at all: unknown, not nought.
-    grouped["censored_share"] = np.where(
-        (total > 0) & (grouped["rule_environments_counted"] > 0),
-        grouped["censored_pairs"] / total,
-        np.nan,
+    # Divided by a denominator masked where it is not positive, rather than
+    # divided and then masked: ``np.where`` evaluates both branches, so the
+    # division happens even for the rows the mask discards, and an all-null
+    # endpoint divides by nought.
+    grouped["censored_share"] = _share(
+        grouped["censored_pairs"],
+        grouped["measured_pairs"] + grouped["censored_pairs"],
+        grouped["rule_environments_counted"],
     )
     grouped["scope"] = scope
     grouped["radius"] = radius
@@ -244,24 +283,35 @@ def pooled_censored_share(per_fold: Sequence[pd.DataFrame]) -> pd.DataFrame:
         )
         return empty
     stacked = pd.concat(frames, ignore_index=True)
+    # ``min_count=1`` again: a sum over nothing but missing counts is missing,
+    # not nought. Nought would say the folds counted and found no blocked pair.
+    def _sum(values: pd.Series) -> float:
+        return values.sum(min_count=1)
+
     grouped = stacked.groupby("endpoint_key", sort=True).agg(
-        measured_pairs=("measured_pairs", "sum"),
-        censored_pairs=("censored_pairs", "sum"),
+        measured_pairs=("measured_pairs", _sum),
+        censored_pairs=("censored_pairs", _sum),
         rule_environments=("rule_environments", "sum"),
         rule_environments_counted=("rule_environments_counted", "sum"),
         rule_environments_uncounted=("rule_environments_uncounted", "sum"),
         folds=("endpoint_key", "size"),
     )
-    total = grouped["measured_pairs"] + grouped["censored_pairs"]
-    grouped["censoring_coverage"] = (
-        grouped["rule_environments_counted"] / grouped["rule_environments"]
+    grouped["censoring_coverage"] = _share(
+        grouped["rule_environments_counted"], grouped["rule_environments"]
     )
-    grouped["censored_share"] = np.where(
-        (total > 0) & (grouped["rule_environments_counted"] > 0),
-        grouped["censored_pairs"] / total,
-        np.nan,
+    grouped["censored_share"] = _share(
+        grouped["censored_pairs"],
+        grouped["measured_pairs"] + grouped["censored_pairs"],
+        grouped["rule_environments_counted"],
     )
-    grouped["scope"] = "training rules, pooled over folds"
+    # Taken from the frames rather than asserted over them: a frame that fell
+    # back to the whole build must not be relabelled as the training rules
+    # merely because it was pooled.
+    scopes = sorted({str(scope) for scope in stacked["scope"]})
+    grouped["scope"] = (
+        f"{scopes[0]}, pooled over folds" if len(scopes) == 1
+        else "mixed (" + "; ".join(scopes) + "), pooled over folds"
+    )
     grouped["radius"] = int(stacked["radius"].iloc[0])
     return grouped.reset_index()
 

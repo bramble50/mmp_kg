@@ -251,3 +251,66 @@ def test_an_endpoint_table_keeps_its_schema_when_no_arm_answers():
     table = report.baseline_table(scores, censoring, split="document")
     assert table.empty
     assert "censored_share" in table.columns
+
+
+def test_an_endpoint_nothing_counted_survives_pooling_as_unknown():
+    """An all-null censoring column must reach the output as unknown.
+
+    A column of nothing but nulls arrives as ``object``, a grouped sum turns it
+    into nought, and dividing by the nought total raised ``ZeroDivisionError``
+    and took the whole run with it. Masking the denominator before the division
+    rather than after it is what fixes that: a vectorised ``where`` evaluates
+    both branches, so the division happens even for the rows the mask discards.
+    """
+    statistics = pd.DataFrame(
+        [
+            {"rule_key": "r|e|0|p_log", "rule_environment_key": "r|e|0",
+             "property_name": "p_log", "radius": 0, "count": 4,
+             "censored_pairs": None},
+        ]
+    )
+    per_fold = report.censored_share(statistics, pd.Series({"p_log": "LogD"}))
+    pooled = report.pooled_censored_share([per_fold, per_fold])
+
+    assert pd.isna(pooled["censored_share"].iloc[0])
+    # Missing, not nought: nought would say the folds counted and found nothing
+    # blocked, which is the claim this column exists to avoid making.
+    assert pd.isna(pooled["censored_pairs"].iloc[0])
+    assert pd.isna(pooled["measured_pairs"].iloc[0])
+    assert pooled["censoring_coverage"].iloc[0] == pytest.approx(0.0)
+    assert int(pooled["rule_environments_uncounted"].iloc[0]) == 2
+
+
+def test_a_fold_whose_pairs_reach_no_rule_reports_nothing_not_the_build():
+    """Skipping the join on an empty key set reports the build as the fold.
+
+    A fold can have training pairs and still reach no rule environment at
+    radius 0. Leaving the statistics unfiltered there, and then pooling, labels
+    the whole build's censoring "training rules, pooled over folds" -- the
+    figure is eleven times out on a real split and nothing in the output says
+    so. An empty answer is the honest one: this fold saw no rule environment.
+    """
+    statistics = pd.DataFrame(
+        [
+            {"rule_key": "r|e|0|p_log", "rule_environment_key": "r|e|0",
+             "property_name": "p_log", "radius": 0, "count": 2,
+             "censored_pairs": 8},
+        ]
+    )
+    train = pd.DataFrame([{"from_id": "Z1", "to_id": "Z2", "property_name": "p_log"}])
+    unrelated = pd.DataFrame(
+        [{"from_id": "Q1", "to_id": "Q2", "rule_environment_key": "r|e|0",
+          "radius": 0}]
+    )
+    shares = report.censored_share(
+        statistics, pd.Series({"p_log": "LogD"}),
+        pair_rules=unrelated, train_pairs=train,
+    )
+    assert shares.empty
+
+    # And the scope a fold reports is carried through pooling rather than
+    # overwritten: a build-wide fallback stays a build-wide figure.
+    build_wide = report.censored_share(statistics, pd.Series({"p_log": "LogD"}))
+    assert list(build_wide["scope"]) == ["build"]
+    pooled = report.pooled_censored_share([build_wide])
+    assert list(pooled["scope"]) == ["build, pooled over folds"]

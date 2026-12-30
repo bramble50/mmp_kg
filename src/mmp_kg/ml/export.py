@@ -209,8 +209,16 @@ _SCAFFOLDS = """
     ORDER BY public_id, constant
 """
 
+# Restricted to the selected build's documents, because the document split is
+# defined by which campaign a compound was measured in *within the data being
+# modelled*. A compound measured in the selected build and also in another one
+# would otherwise take the other build's document as its primary -- it sorts
+# first by ChEMBL id about half the time -- which moves it into a fold of its
+# own and makes every pair it belongs to cross the boundary, so those pairs are
+# dropped from the evaluation without appearing anywhere as a loss.
 _DOCUMENTS = """
     MATCH (c:Compound)-[:MEASURED_IN]->(d:Document)
+    WHERE $documents IS NULL OR d.chembl_id IN $documents
     RETURN c.public_id AS public_id, d.chembl_id AS document
     ORDER BY public_id, document
 """
@@ -400,6 +408,20 @@ def base_properties_with_a_log_column(properties: pd.DataFrame) -> set[str]:
     return set(with_log["base_property"].dropna().astype(str))
 
 
+def _base_properties_with_a_log_value(values: pd.DataFrame) -> set[str]:
+    """Which assays this build actually measured on a ``log`` column.
+
+    Read from ``HAS_PROPERTY`` rather than from the ``Property`` nodes, so that
+    it is a fact about the rows being modelled. The two differ exactly when one
+    database holds several builds and they were written with different property
+    scales.
+    """
+    if values.empty or "scale" not in values.columns:
+        return set()
+    with_log = values[values["scale"] == "log"]
+    return set(with_log["base_property"].dropna().astype(str))
+
+
 def select_modelling_scale(
     frame: pd.DataFrame, with_log: set[str], *, scale: str = MODELLING_SCALE
 ) -> pd.DataFrame:
@@ -506,6 +528,15 @@ def export_graph(
         else [document_key] if isinstance(document_key, str)
         else list(document_key)
     )
+    # A build's document_key is its documents' ChEMBL ids joined with "+",
+    # which is how the loader writes it, so the selection names the documents
+    # as well as the build.
+    selected_documents = (
+        None if selected_keys is None
+        else sorted({
+            part for key in selected_keys for part in str(key).split("+") if part
+        })
+    )
     own_driver = driver is None
     driver = driver or neo4j_loader.connect(settings)
     try:
@@ -527,7 +558,7 @@ def export_graph(
                 document_keys=selected_keys,
             )
             scaffolds = _run(session, _SCAFFOLDS)
-            documents = _run(session, _DOCUMENTS)
+            documents = _run(session, _DOCUMENTS, documents=selected_documents)
             properties = _run(session, _PROPERTIES)
             values = _run(
                 session, _VALUES, scales=scales_for(scale),
@@ -547,7 +578,18 @@ def export_graph(
             "them is what you mean."
         )
 
-    with_log = base_properties_with_a_log_column(properties)
+    # Which assays have a log column is read from the selected build's own
+    # measured values when a build was selected, and from the Property nodes
+    # otherwise. A Property node is not keyed by a document, so another build's
+    # log column for the same base property would otherwise decide the scale
+    # for this one: a build written with --property-scale raw would have its
+    # raw rows dropped in favour of log rows it does not have, leaving the
+    # assay with no labels at all.
+    with_log = (
+        base_properties_with_a_log_column(properties)
+        if selected_keys is None
+        else _base_properties_with_a_log_value(values)
+    )
     deltas = select_modelling_scale(deltas, with_log, scale=scale)
     values = select_modelling_scale(values, with_log, scale=scale)
     rule_statistics = select_modelling_scale(

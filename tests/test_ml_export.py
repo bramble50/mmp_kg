@@ -13,7 +13,7 @@ import os
 import pandas as pd
 import pytest
 
-from mmp_kg.ml import export
+from mmp_kg.ml import export, splits
 from mmp_kg.settings import Settings
 from mmp_kg.utils import neo4j_loader
 
@@ -123,7 +123,8 @@ def live_driver():
             ).consume()
             session.run(
                 "MATCH (n) WHERE n.smiles STARTS WITH $p OR n.name STARTS WITH $p "
-                "OR n.public_id STARTS WITH $p DETACH DELETE n",
+                "OR n.public_id STARTS WITH $p OR n.chembl_id STARTS WITH $p "
+                "DETACH DELETE n",
                 p=PREFIX,
             ).consume()
         driver.close()
@@ -280,3 +281,92 @@ def test_a_held_out_value_moves_a_stored_z_delta_but_not_a_raw_one():
     # Nearly a hundredfold, from a value the model never sees. The same
     # training pair on the property's own scale is 1.0 both times.
     assert z_delta(3.0) / z_delta(300.0) == pytest.approx(87.1, rel=1e-2)
+
+
+def test_another_builds_log_column_does_not_empty_a_raw_build(live_driver):
+    """The modelling scale is this build's decision, not the database's.
+
+    ``Property`` nodes are not keyed by a document, so a second build's ``log``
+    column for the same base property used to decide the scale for a build
+    written with ``--property-scale raw``: its raw rows were dropped in favour
+    of log rows it does not have, and the assay lost every label it had. Read
+    from the selected build's own measured values instead.
+    """
+    driver, settings = live_driver
+    base = f"{PREFIX}scales"
+    raw_column, log_column = base, f"{base}__log"
+    mine, theirs = f"{PREFIX}RAW-BUILD", f"{PREFIX}LOG-BUILD"
+
+    with driver.session(database=settings.neo4j_database) as session:
+        session.run(
+            """
+            MERGE (p:Property {name: $raw_column})
+            SET p.base_property = $base, p.scale = 'raw'
+            MERGE (q:Property {name: $log_column})
+            SET q.base_property = $base, q.scale = 'log'
+            """,
+            raw_column=raw_column, log_column=log_column, base=base,
+        ).consume()
+        for column, scale, key in (
+            (raw_column, "raw", mine), (log_column, "log", theirs)
+        ):
+            session.run(
+                """
+                MERGE (a:Compound {public_id: $left})
+                MERGE (b:Compound {public_id: $right})
+                MERGE (a)-[r:PROPERTY_DELTA {property_name: $column,
+                                             document_key: $key}]->(b)
+                SET r.scale = $scale, r.base_property = $base, r.delta = 1.0
+                MERGE (e:Endpoint {endpoint_key: $base})
+                MERGE (a)-[v:HAS_PROPERTY {property_name: $column,
+                                           document_key: $key}]->(e)
+                SET v.scale = $scale, v.base_property = $base, v.value = 1.0
+                """,
+                left=f"{PREFIX}SL", right=f"{PREFIX}SR",
+                column=column, scale=scale, base=base, key=key,
+            ).consume()
+
+    chosen = export.export_graph(settings, driver=driver, document_key=mine)
+    mine_deltas = chosen.deltas[chosen.deltas["base_property"] == base]
+    assert list(mine_deltas["property_name"]) == [raw_column]
+    assert list(mine_deltas["scale"]) == ["raw"]
+
+
+def test_another_builds_document_does_not_move_a_compound_out_of_its_fold(
+    live_driver,
+):
+    """The document split is over the campaigns in the data being modelled.
+
+    A compound measured both in the selected build and somewhere else used to
+    take whichever document sorted first by ChEMBL id as its primary. Half the
+    time that is the other build's, which puts the compound in a fold of its own
+    and makes every pair it belongs to cross the boundary -- so those pairs
+    leave the evaluation, and nothing in the output says they went.
+    """
+    driver, settings = live_driver
+    # A build's document_key is its documents' ChEMBL ids joined with "+", as
+    # the loader writes it, so a one-document build's key is that document.
+    inside, outside = f"{PREFIX}MMM-DOC", f"{PREFIX}AAA-OTHER-DOC"
+    key = inside
+    compound = f"{PREFIX}DC"
+
+    with driver.session(database=settings.neo4j_database) as session:
+        session.run(
+            """
+            MERGE (c:Compound {public_id: $compound})
+            MERGE (d:Document {chembl_id: $inside})
+            MERGE (e:Document {chembl_id: $outside})
+            MERGE (c)-[:MEASURED_IN]->(d)
+            MERGE (c)-[:MEASURED_IN]->(e)
+            MERGE (c)-[r:PROPERTY_DELTA {property_name: $column,
+                                         document_key: $key}]->(c)
+            SET r.scale = 'raw', r.base_property = $column, r.delta = 0.0
+            """,
+            compound=compound, inside=inside, outside=outside,
+            column=f"{PREFIX}docs", key=key,
+        ).consume()
+
+    chosen = export.export_graph(settings, driver=driver, document_key=key)
+    mine = chosen.documents[chosen.documents["public_id"] == compound]
+    assert list(mine["document"]) == [inside]
+    assert splits.primary_document(chosen.documents)[compound] == inside

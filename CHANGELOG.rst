@@ -103,6 +103,12 @@ A machine-learning layer, with its baselines
   one another's mmpdb training sets. Nonfinite values in the results JSON are
   written as ``null``, which strict readers accept and which is what an
   unanswered arm means.
+- **A selected build brings its own documents and scales.** With
+  ``document_key`` given, the ``log``-or-``raw`` decision is read from that
+  build's ``HAS_PROPERTY`` rows rather than from ``Property`` nodes, which carry
+  no document, and ``MEASURED_IN`` is restricted to the documents the key names;
+  otherwise another build could empty a raw build's labels or move a compound
+  into a fold of its own, dropping every pair it belongs to.
 - **The export refuses to add two builds together.** ``PROPERTY_DELTA``,
   ``HAS_PROPERTY`` and ``MMP_RULE_ENVIRONMENT`` are merged on ``document_key``
   as well as their own identity, so a document indexed on its own and again

@@ -162,7 +162,9 @@ def _tiny_graph():
     return deltas, graph
 
 
-def test_the_run_reports_the_censoring_of_the_folds_it_trained_on(runner, tmp_path):
+def test_the_run_reports_the_censoring_of_the_folds_it_trained_on(
+    runner, tmp_path, monkeypatch
+):
     """The scope of the censored share, at the call site rather than in a
     docstring.
 
@@ -176,6 +178,20 @@ def test_the_run_reports_the_censoring_of_the_folds_it_trained_on(runner, tmp_pa
     build-wide figure includes every rule environment the held-out pairs reach.
     """
     from mmp_kg.ml import baselines, splits
+
+    # The gradient-boosted arm is stubbed, not exercised: it imports sklearn,
+    # which is in the optional ``ml`` extra and is deliberately absent from CI
+    # -- the test is about which pairs the censored share is computed over, and
+    # requiring the extra for that would make a leakage test skip on the only
+    # machine that runs every commit.
+    monkeypatch.setattr(
+        baselines, "descriptor_gbm",
+        lambda train, test, table, **kwargs: baselines.Prediction(
+            name="descriptor_gbm",
+            predicted=pd.Series(float("nan"), index=test.index),
+            notes={"stubbed": True},
+        ),
+    )
 
     deltas, graph = _tiny_graph()
     split = splits.scaffold_split(graph.scaffolds, seed=0, n_folds=2)
