@@ -828,6 +828,16 @@ matching a single average. The 165 statistics computed over 20 or more deltas
 agree exactly as well, which is the part of the check that carries weight. A
 disagreement is logged as a warning and does not stop the build.
 
+One statistic is **not** carried through: where mmpdb wrote
+``paired_t = 100000000``, its placeholder for a t statistic it could not
+compute, the graph stores nothing -- no ``paired_t`` and no ``p_value``. Those
+relationships are still selectable as ``count > 1 AND std = 0``, which is the
+condition mmpdb branched on, and ``avg`` still carries the size and direction of
+the change. Every other value is mmpdb's own. The documentation's "What the
+rule statistics mean" gives the reasoning in full, along with the
+``WHERE ... IS NOT NULL`` clause a ranking query needs -- NULL sorts *first* in
+a descending Neo4j order.
+
 Indexing PROPERTY_DELTA
 -----------------------
 
