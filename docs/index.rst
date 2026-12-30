@@ -360,11 +360,32 @@ relationships whose ``avg`` is negative carried the largest positive t statistic
 in the table.
 
 Nothing is lost, because the placeholder said nothing the other columns do not.
-To select exactly the relationships mmpdb placeheld::
+To select exactly the relationships whose statistic was suppressed::
 
     MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
-    WHERE r.count > 1 AND r.std = 0
+    WHERE r.count > 1 AND r.paired_t IS NULL
     RETURN r
+
+That is the whole set, and it rests on an invariant of mmpdb's own:
+``compute_aggregate_values`` writes ``paired_t = NULL`` only where ``count``
+is 1, so a null ``paired_t`` beside a count above 1 can only be a suppression.
+
+The narrower query, which is the one a reader is more likely to reach for::
+
+    MATCH ()-[r:MMP_RULE_ENVIRONMENT]->()
+    WHERE r.count > 1 AND r.std = 0            // the zero-spread rows only
+    RETURN r
+
+finds only the rows whose spread was nought -- 2,310 of the 2,323 on this
+build. It is the right query for "every pair moved by the same amount", which
+is the condition mmpdb branched on, but it is **not** the set of suppressions:
+the 13 rows whose computed t was clipped to the same ceiling have a real spread
+and it misses them. An audit that does not depend on the export at all can
+count them in the mmpdb file directly:
+
+.. code-block:: sql
+
+    SELECT COUNT(*) FROM rule_environment_statistics WHERE paired_t = 100000000;
 
 ``avg`` still carries the size and the direction of the change, which is what
 separates the two cases the placeholder reported with one number. Where ``avg``

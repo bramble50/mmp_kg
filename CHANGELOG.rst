@@ -23,9 +23,14 @@ The graph no longer stores mmpdb's paired_t placeholder
   feature eight orders of magnitude from any real value. It was also unsigned,
   so 1,121 relationships whose ``avg`` is negative carried the largest positive
   t statistic in the table.
-- **Nothing is lost.** ``count > 1 AND std = 0`` selects exactly the
-  relationships mmpdb placeheld, and ``avg`` still carries the size and the
-  direction of the change -- which is what separates the rows whose t statistic
+- **Nothing is lost.** ``count > 1 AND paired_t IS NULL`` selects exactly the
+  relationships whose statistic was suppressed -- mmpdb writes a null
+  ``paired_t`` only where ``count`` is 1, so nothing else can match it --
+  while ``count > 1 AND std = 0``, the condition mmpdb branched on, gives the
+  2,310 zero-spread rows and misses the 13 that were clipped. Counting the
+  suppressions against the mmpdb file is
+  ``WHERE paired_t = 100000000`` on ``rule_environment_statistics``. ``avg``
+  still carries the size and the direction of the change -- which is what separates the rows whose t statistic
   is genuinely infinite from the 111 whose ``avg`` is nought too, where the
   quantity is an undefined ``0 / 0`` and the row is evidence of no change at
   all. The stored ``rule_environment_statistics`` table is untouched and the

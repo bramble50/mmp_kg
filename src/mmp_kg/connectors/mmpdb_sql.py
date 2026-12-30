@@ -34,10 +34,15 @@ eight orders of magnitude from any real value, where NULL would be imputed or
 dropped. It is also unsigned, so 1,121 relationships whose ``avg`` is negative
 carried the largest positive t statistic in the table.
 
-Nothing is lost. ``count > 1 AND std = 0`` selects exactly the rows mmpdb
-placeheld, ``avg`` still carries the size and direction of the change, and
+Nothing is lost. ``count > 1 AND paired_t IS NULL`` selects exactly the rows
+whose statistic was suppressed, mmpdb writing a null ``paired_t`` only where
+``count`` is 1; ``count > 1 AND std = 0``, the condition mmpdb branched on,
+gives the zero-spread rows alone and misses the clipped ones. ``avg`` still
+carries the size and direction of the change, and
 ``get_rule_environment_statistics`` -- the query the agreement check reads -- is
-left raw, so the check still compares mmpdb's own values against the deltas.
+left raw, so the check still compares mmpdb's own values against the deltas,
+and ``WHERE paired_t = 100000000`` on the mmpdb file counts the suppressions
+without reference to the export at all.
 
 What this does **not** fix: ``ORDER BY r.paired_t DESC`` returns NULLs first in
 Neo4j, so a ranking query is led by the single-pair rows whatever is done here.
@@ -246,8 +251,9 @@ QUERIES: dict[str, str] = {
                -- The graph stores nothing where mmpdb stored its placeholder.
                -- See SENTINEL_PAIRED_T above for what the placeholder means and
                -- the module docstring for why it is not carried through. The
-               -- set is not lost: it is exactly ``count > 1 AND std = 0``, plus
-               -- the few rows whose computed t was clipped to the same ceiling.
+               -- set is not lost: ``count > 1 AND paired_t IS NULL`` is exactly
+               -- it, mmpdb writing a null paired_t only where count is 1.
+               -- ``count > 1 AND std = 0`` gives the zero-spread rows alone.
                --
                -- ``p_value`` goes with it. It is already NULL on every row
                -- whose ``std`` is nought, so this only reaches the clipped

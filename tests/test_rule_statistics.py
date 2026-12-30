@@ -961,13 +961,18 @@ def test_the_export_suppresses_mmpdbs_placeholder_and_nothing_else(
 def test_the_suppressed_rows_are_still_selectable_from_count_and_std(
     statistics_mmpdb, stored_statistics
 ):
-    """Nothing is lost: two stored columns name the set exactly.
+    """``count > 1 AND std = 0`` names the zero-spread rows, and only those.
 
-    This is the argument for suppressing rather than keeping the placeholder.
-    ``count > 1 AND std = 0`` is the condition mmpdb itself branched on, so a
-    reader who wants the perfectly reproducible transformations -- which are
-    some of the strongest evidence in the build -- can still have them, and
-    ``avg`` still tells them the size and direction of the change.
+    This is the condition mmpdb itself branched on, so a reader who wants the
+    perfectly reproducible transformations -- which are some of the strongest
+    evidence in the build -- can still have them, and ``avg`` still tells them
+    the size and direction of the change.
+
+    It is a **subset** of what the export suppresses, not the whole of it: the
+    rows whose computed t was clipped to the same ceiling have a real spread
+    and this query misses them. That is asserted below rather than glossed, and
+    ``test_the_whole_suppressed_set_is_recoverable_from_count_and_a_null_t``
+    gives the query that does recover all of them.
     """
     db = get_dbase("mmpdb", db_path=statistics_mmpdb)
     exported = db.make_query("get_fragment_fragment_edges")
@@ -997,6 +1002,55 @@ def test_the_suppressed_rows_are_still_selectable_from_count_and_std(
     assert (selected["avg"] < 0).any() and (selected["avg"] > 0).any()
     assert selected["avg"].notna().all()
 
+
+
+def test_the_whole_suppressed_set_is_recoverable_from_count_and_a_null_t(
+    statistics_mmpdb, stored_statistics
+):
+    """``count > 1 AND paired_t IS NULL`` is the suppressed set, exactly.
+
+    It rests on an invariant of mmpdb's own, asserted here: ``paired_t`` is
+    NULL in ``rule_environment_statistics`` for the single-pair rows and for no
+    others. ``compute_aggregate_values`` (``index_algorithm.py``, the
+    ``# "paired_t"`` block) writes ``t = None`` only in the ``else`` of
+    ``if n > 1``; every other row gets a number, the placeholder included. So
+    once the export has nulled the placeholder, a null ``paired_t`` on a
+    relationship with more than one pair can only be a suppression.
+
+    Worth pinning because the obvious query, ``std = 0``, finds only the rows
+    whose spread was nought, and a reader auditing the suppressions with it
+    would come up short by however many had their t clipped instead.
+    """
+    db = get_dbase("mmpdb", db_path=statistics_mmpdb)
+    exported = db.make_query("get_fragment_fragment_edges")
+
+    # mmpdb's invariant, which the recovery depends on.
+    assert (
+        stored_statistics["paired_t"].isna() == (stored_statistics["count"] == 1)
+    ).all()
+
+    suppressed = exported[
+        (exported["count"] > 1) & (exported["paired_t"].isna())
+    ]
+    placeheld = stored_statistics[
+        stored_statistics["paired_t"] == rule_statistics.SENTINEL_PAIRED_T
+    ]
+    assert len(suppressed) == len(placeheld)
+
+    # And it is strictly more than the zero-spread query finds, on a build that
+    # has rows of both kinds -- otherwise this test and the one above would be
+    # making the same assertion.
+    zero_spread = exported[(exported["count"] > 1) & (exported["std"] == 0)]
+    assert len(zero_spread) < len(suppressed)
+    assert (suppressed["std"] >= 0).all()
+    assert (suppressed["std"] > 0).any(), "no clipped row: the two queries agree here"
+
+    # The audit route that does not depend on the export at all.
+    assert len(placeheld) == len(
+        stored_statistics[
+            stored_statistics["paired_t"] == rule_statistics.SENTINEL_PAIRED_T
+        ]
+    )
 
 def test_the_agreement_check_still_reads_mmpdbs_own_placeholder(statistics_mmpdb):
     """Suppressing it in the export must not weaken the check.

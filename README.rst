@@ -831,9 +831,12 @@ disagreement is logged as a warning and does not stop the build.
 One statistic is **not** carried through: where mmpdb wrote
 ``paired_t = 100000000``, its placeholder for a t statistic it could not
 compute, the graph stores nothing -- no ``paired_t`` and no ``p_value``. Those
-relationships are still selectable as ``count > 1 AND std = 0``, which is the
-condition mmpdb branched on, and ``avg`` still carries the size and direction of
-the change. Every other value is mmpdb's own. The documentation's "What the
+relationships are still selectable, as ``count > 1 AND paired_t IS NULL``, and
+``avg`` still carries the size and direction of the change. Note that
+``count > 1 AND std = 0`` -- the condition mmpdb branched on -- gives only the
+zero-spread rows and misses the few whose computed t was clipped to the same
+ceiling; counting the suppressions against the mmpdb file means
+``WHERE paired_t = 100000000`` on ``rule_environment_statistics``. Every other value is mmpdb's own. The documentation's "What the
 rule statistics mean" gives the reasoning in full, along with the
 ``WHERE ... IS NOT NULL`` clause a ranking query needs -- NULL sorts *first* in
 a descending Neo4j order.
