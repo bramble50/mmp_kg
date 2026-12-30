@@ -74,6 +74,20 @@ _logger = logging.getLogger(__name__)
 MODELLING_SCALE = "log_or_raw"
 DEFAULT_SCALE = MODELLING_SCALE
 
+#: The scales a model may be trained and scored on here.
+#:
+#: ``z`` is absent on purpose, and the absence is trap 2 itself. The stored
+#: ``__z`` columns were standardised over the whole build, held-out rows
+#: included, so a delta on that scale is a function of values the model is not
+#: allowed to have seen -- changing one held-out value changes a training
+#: label. A fold-local refit (:func:`mmp_kg.ml.scaling.fit_train_only`) is the
+#: honest way to a standardised figure; reading the stored column is not, and a
+#: command-line option is no safer than an import.
+MODELLING_SCALES: tuple[str, ...] = (MODELLING_SCALE, "raw", "log")
+
+#: Scales whose stored values were fitted over the whole build.
+STORED_STANDARDISED_SCALES: tuple[str, ...] = ("z",)
+
 #: The statistics a rule environment carries that are computed *from the
 #: deltas*, and so are a leak when used as an input feature for a held-out
 #: pair. ``count`` and ``censored_pairs`` are not among them, being counts of
@@ -342,6 +356,28 @@ def _base_property_of(properties: pd.DataFrame) -> pd.Series:
     )
 
 
+def assert_scale_is_safe_for_modelling(scale: str) -> None:
+    """Raise unless ``scale`` can carry a label a model may be trained on.
+
+    Trap 2 in one line: the stored ``z`` deltas were standardised using the
+    mean and spread of every value in the build, so each one is a function of
+    the held-out values too. In a four-value example, changing only a held-out
+    value from 3 to 300 moves a *training* delta from 0.775 to 0.00669. The
+    refit in :func:`mmp_kg.ml.scaling.fit_train_only` is the fold-local answer;
+    this function is what stops the stored column reaching a model in the
+    meantime, whichever entry point asked for it.
+    """
+    if scale not in MODELLING_SCALES:
+        raise ValueError(
+            f"{scale!r} is not a scale a model may be trained on here; "
+            f"choose one of {', '.join(MODELLING_SCALES)}. The stored "
+            f"{', '.join(STORED_STANDARDISED_SCALES)} column(s) were "
+            "standardised over the whole build, held-out rows included, so a "
+            "delta on that scale is a function of values the model must not "
+            "have seen. Refit per fold with ml.scaling.fit_train_only instead."
+        )
+
+
 def scales_for(scale: str) -> list[str]:
     """The stored scales a requested scale has to read.
 
@@ -420,6 +456,7 @@ def export_graph(
     seed: int = 0,
     include_stored_statistics: bool = False,
     document_key: str | Sequence[str] | None = None,
+    allow_stored_standardised_scale: bool = False,
     driver=None,
 ) -> GraphExport:
     """Read the graph out of Neo4j into frames.
@@ -446,12 +483,23 @@ def export_graph(
     than one build rather than quietly adding them together; pass the key to
     choose one, or a sequence of keys to say that adding them is meant.
 
+    ``scale`` must be one of :data:`MODELLING_SCALES`. ``z`` is refused, since
+    the stored ``__z`` columns were standardised over the whole build and a
+    delta on that scale is a function of the held-out values --
+    :func:`assert_scale_is_safe_for_modelling` says it at more length.
+    ``allow_stored_standardised_scale`` lifts the refusal for a caller that is
+    *measuring* the stored scale rather than modelling on it, such as the
+    diagnostic behind :func:`mmp_kg.ml.scaling.stored_scale_is_a_leak`; nothing
+    that trains a model passes it.
+
     ``MEASURED_PAIR`` carries no ``document_key`` -- the loader does not key it
     on one -- so ``pair_rules`` is the whole database's, whatever is selected
     here. That is sound as it stands, because it is a structural statement
     about which transformation relates two compounds and is read with DISTINCT,
     but it does mean a selection narrows the labels and not the topology.
     """
+    if not allow_stored_standardised_scale:
+        assert_scale_is_safe_for_modelling(scale)
     settings = settings or get_settings()
     selected_keys = (
         None if document_key is None

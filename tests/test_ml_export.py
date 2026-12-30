@@ -241,3 +241,42 @@ def test_the_export_refuses_a_database_holding_two_builds(live_driver):
     assert len(mine) == 1
     assert set(mine["document_key"]) == {f"{PREFIX}BUILD-A"}
     assert chosen.provenance["builds_read"] == [f"{PREFIX}BUILD-A"]
+
+
+def test_the_stored_standardised_scale_is_refused_for_modelling():
+    """Trap 2, at the boundary rather than in a comment.
+
+    The stored ``__z`` columns were standardised over every value in the build,
+    so a delta on that scale is a function of the held-out values: changing one
+    held-out value changes a training label. ``export_graph`` therefore refuses
+    the scale outright, and the refusal says what to do instead, because a
+    command-line option is no safer than an import.
+    """
+    assert "z" not in export.MODELLING_SCALES
+    assert "z" in export.STORED_STANDARDISED_SCALES
+    with pytest.raises(ValueError, match="not a scale a model may be trained on"):
+        export.assert_scale_is_safe_for_modelling("z")
+    for scale in export.MODELLING_SCALES:
+        export.assert_scale_is_safe_for_modelling(scale)
+
+
+def test_a_held_out_value_moves_a_stored_z_delta_but_not_a_raw_one():
+    """Why the scale is refused, measured rather than asserted.
+
+    Four values, one pair, and the only thing that changes between the two
+    builds is a value the model would be holding out. The raw delta between the
+    training pair is unmoved; the standardised one is a different number.
+    """
+    import numpy as np
+
+    def z_delta(held_out: float) -> float:
+        values = np.array([1.0, 2.0, 5.0, held_out])
+        standardised = (values - values.mean()) / values.std(ddof=1)
+        return float(standardised[1] - standardised[0])
+
+    # ddof=1, as utils/property_scaling.py:427 computes the stored spread.
+    assert z_delta(3.0) == pytest.approx(0.58554004376912, rel=1e-9)
+    assert z_delta(300.0) == pytest.approx(0.006726017839817522, rel=1e-9)
+    # Nearly a hundredfold, from a value the model never sees. The same
+    # training pair on the property's own scale is 1.0 both times.
+    assert z_delta(3.0) / z_delta(300.0) == pytest.approx(87.1, rel=1e-2)

@@ -36,7 +36,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -83,6 +85,44 @@ POOLED_ARMS = {
     "fragment_pair_mean (endpoint)": "pooled_fragment_pair_mean",
     "descriptor_gbm (endpoint)": "pooled_descriptor_gbm",
 }
+
+
+def run_directory(work_dir: Path) -> Path:
+    """A directory of this run's own, under ``work_dir``.
+
+    The mmpdb files are named after the split and the fold, so two runs sharing
+    a directory -- a second seed, a different split selection, a rerun beside a
+    long one -- would write ``scaffold-fold0.properties`` and
+    ``scaffold-fold0.mmpdb`` at the same paths. One run's training properties
+    would then be indexed into the other's database, and its predictions would
+    come from a training set holding the held-out compounds: leakage that
+    nothing in either run's output would show.
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix="run-", dir=work_dir))
+
+
+def _json_safe(value):
+    """``value`` with every nonfinite float replaced by ``None``.
+
+    Walks the whole payload, the per-arm notes included, because a NaN is
+    produced wherever an arm declined to answer and those land in notes as
+    readily as in a table. ``numpy`` scalars are converted on the way, since
+    ``json`` encodes a ``numpy.float64`` only through ``default``, which cannot
+    tell a NaN from any other float by then.
+    """
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, (np.floating, float)):
+        number = float(value)
+        return None if not np.isfinite(number) else number
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    return value
 
 
 def _sample_for_mmpdb(
@@ -136,6 +176,8 @@ def run_split(
     }
     scaler_summary = []
     mmpdb_rows: list[pd.Index] = []
+    fold_censoring: list[pd.DataFrame] = []
+    endpoint_of = graph.endpoint_of()
 
     for fold in split.folds():
         train, test = split.split(deltas, fold)
@@ -144,6 +186,19 @@ def run_split(
                             name, fold, "training" if train.empty else "test")
             continue
         train_compounds = set(train["from_id"]) | set(train["to_id"])
+
+        # The censored share is a statement about the labels this fold trained
+        # on, so it is computed from this fold's training pairs. Passing every
+        # delta instead would describe the whole build -- including the rules
+        # only the held-out pairs reach -- under the words "training rules".
+        fold_censoring.append(
+            report.censored_share(
+                graph.rule_statistics,
+                endpoint_of,
+                pair_rules=graph.pair_rules,
+                train_pairs=train,
+            )
+        )
 
         # Trap 2: the stored z scale is fitted over the whole build. Refitting
         # here is what makes a standardised figure honest; the baselines below
@@ -239,13 +294,7 @@ def run_split(
     # the split, which is reported separately above.
     held_out = splits.fold_of_pairs(split, deltas) >= 0
     scored = deltas.join(predictions)[held_out]
-    endpoint_of = graph.endpoint_of()
-    censoring = report.censored_share(
-        graph.rule_statistics,
-        endpoint_of,
-        pair_rules=graph.pair_rules,
-        train_pairs=deltas,
-    )
+    censoring = report.pooled_censored_share(fold_censoring)
     arms_present = {
         arm: column
         for arm, column in {**ARMS, **POOLED_ARMS, **COVERED_ARMS}.items()
@@ -326,7 +375,13 @@ def run_split(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--output", type=Path, required=True)
-    parser.add_argument("--scale", default=export.DEFAULT_SCALE)
+    parser.add_argument(
+        "--scale", default=export.DEFAULT_SCALE, choices=export.MODELLING_SCALES,
+        help="Which stored scale the labels come from. 'z' is not offered: "
+             "the stored z columns were standardised over the whole build, so "
+             "a delta on that scale is a function of the held-out values. Refit "
+             "per fold instead -- the run already does, and reports it.",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--folds", type=int, default=splits.DEFAULT_FOLDS)
     parser.add_argument(
@@ -439,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
     descriptor_table = baselines.descriptors(smiles)
 
     work_dir = args.work_dir.expanduser().resolve()
-    work_dir.mkdir(parents=True, exist_ok=True)
+    run_dir = run_directory(work_dir)
 
     wanted = ("scaffold", "document") if args.split == "both" else (args.split,)
     results = []
@@ -455,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed=args.seed,
                 mmpdb_sample=args.mmpdb_sample,
                 fragdb=args.fragdb,
-                work_dir=work_dir,
+                work_dir=run_dir,
                 workers=args.workers,
             )
         )
@@ -480,7 +535,17 @@ def main(argv: list[str] | None = None) -> int:
             for result in results
         ],
     }
-    args.output.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    # ``NaN`` is not JSON: Python writes the bare token and a strict reader
+    # rejects the file. An unanswered arm is an ordinary outcome here -- mmpdb
+    # answers 2,316 of 8,068, and a per-assay arm answers nothing at all on some
+    # subsets -- so the payload carries nonfinite floats by design, and they are
+    # null rather than absent, which is what "not answered" means. ``default``
+    # does not see them: it is called for objects json cannot encode, and a
+    # float is one it can.
+    args.output.write_text(
+        json.dumps(_json_safe(payload), indent=2, default=str, allow_nan=False),
+        encoding="utf-8",
+    )
 
     # Every arm's prediction for every scored row, beside the JSON. The run
     # takes half an hour, most of it in mmpdb subprocesses, and without this a
@@ -507,6 +572,11 @@ def main(argv: list[str] | None = None) -> int:
                 "when the assays are pooled --"
             )
             print(report.as_markdown(result["_pooled_covered_table"]))
+    # Only this run's own directory, and only the files it put there: the
+    # mmpdb databases are already unlinked fold by fold, so what is left is the
+    # properties files.
+    shutil.rmtree(run_dir, ignore_errors=True)
+
     print(f"\nWrote {args.output}")
     return 0
 

@@ -32,6 +32,7 @@ pair counts. Radius 0 is the one environment every pair has exactly once.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
@@ -168,15 +169,38 @@ def censored_share(
             scope = "training rules"
 
     statistics["endpoint_key"] = statistics["property_name"].map(endpoint_of)
-    statistics["censored_pairs"] = statistics["censored_pairs"].fillna(0)
+    # A null ``censored_pairs`` is the build saying it did not count, which
+    # :func:`mmp_kg.utils.censored_edges.clear_counts` writes deliberately:
+    # nought means counted and nothing was blocked, a positive number means
+    # counted, and null means **not counted by the build that wrote these
+    # statistics**. Filling it with nought collapses the third reading into the
+    # first and asserts that nothing was blocked, which is the same mistake as
+    # imputing a censored value -- quieter, because it lands in the column that
+    # is meant to warn the reader. The share is therefore computed over the
+    # counted rows only, and how many rows that was is reported beside it.
+    statistics["counted"] = statistics["censored_pairs"].notna()
+    counted = statistics[statistics["counted"]]
     grouped = statistics.groupby("endpoint_key", sort=True).agg(
+        rule_environments=("rule_key", "size"),
+        rule_environments_counted=("counted", "sum"),
+    )
+    tallies = counted.groupby("endpoint_key", sort=True).agg(
         measured_pairs=("count", "sum"),
         censored_pairs=("censored_pairs", "sum"),
-        rule_environments=("rule_key", "size"),
+    )
+    grouped = grouped.join(tallies)
+    grouped["rule_environments_uncounted"] = (
+        grouped["rule_environments"] - grouped["rule_environments_counted"]
+    )
+    grouped["censoring_coverage"] = (
+        grouped["rule_environments_counted"] / grouped["rule_environments"]
     )
     total = grouped["measured_pairs"] + grouped["censored_pairs"]
+    # NaN where the endpoint has no counted row at all: unknown, not nought.
     grouped["censored_share"] = np.where(
-        total > 0, grouped["censored_pairs"] / total, np.nan
+        (total > 0) & (grouped["rule_environments_counted"] > 0),
+        grouped["censored_pairs"] / total,
+        np.nan,
     )
     grouped["scope"] = scope
     grouped["radius"] = radius
@@ -191,6 +215,57 @@ def censored_share(
     return frame
 
 
+def pooled_censored_share(per_fold: Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """One censoring row per endpoint from a share computed fold by fold.
+
+    A cross-validated run has no single training set: each fold has its own,
+    and the rule environments its pairs occupy differ. Passing every delta as
+    the training set instead -- which is the whole build -- gives a figure that
+    is labelled "training rules" and is not one, and it cannot be the right
+    figure for any fold, since it includes the rules only the held-out pairs
+    reach.
+
+    The counts are therefore summed across folds, which makes the share the
+    mean of the folds' shares weighted by each fold's own evidence, and the
+    scope says so. A rule environment two folds both train on is counted twice,
+    which is what weighting by evidence means and is why this is a share and
+    not a population.
+    """
+    frames = [frame for frame in per_fold if not frame.empty]
+    if not frames:
+        empty = censored_share(
+            pd.DataFrame(
+                columns=[
+                    "rule_key", "rule_environment_key", "property_name",
+                    "radius", "count", "censored_pairs",
+                ]
+            ).astype({"censored_pairs": "float64"}),
+            pd.Series(dtype="object"),
+        )
+        return empty
+    stacked = pd.concat(frames, ignore_index=True)
+    grouped = stacked.groupby("endpoint_key", sort=True).agg(
+        measured_pairs=("measured_pairs", "sum"),
+        censored_pairs=("censored_pairs", "sum"),
+        rule_environments=("rule_environments", "sum"),
+        rule_environments_counted=("rule_environments_counted", "sum"),
+        rule_environments_uncounted=("rule_environments_uncounted", "sum"),
+        folds=("endpoint_key", "size"),
+    )
+    total = grouped["measured_pairs"] + grouped["censored_pairs"]
+    grouped["censoring_coverage"] = (
+        grouped["rule_environments_counted"] / grouped["rule_environments"]
+    )
+    grouped["censored_share"] = np.where(
+        (total > 0) & (grouped["rule_environments_counted"] > 0),
+        grouped["censored_pairs"] / total,
+        np.nan,
+    )
+    grouped["scope"] = "training rules, pooled over folds"
+    grouped["radius"] = int(stacked["radius"].iloc[0])
+    return grouped.reset_index()
+
+
 def baseline_table(
     scores: pd.DataFrame, censoring: pd.DataFrame, *, split: str
 ) -> pd.DataFrame:
@@ -198,7 +273,12 @@ def baseline_table(
     table = scores.copy()
     table.insert(0, "split", split)
     merged = table.merge(
-        censoring[["endpoint_key", "censored_share", "censored_pairs", "scope"]],
+        censoring[
+            [
+                "endpoint_key", "censored_share", "censored_pairs",
+                "censoring_coverage", "scope",
+            ]
+        ],
         on="endpoint_key",
         how="left",
     )

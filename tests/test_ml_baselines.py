@@ -186,3 +186,31 @@ def test_indexing_a_training_mmpdb_raises_rather_than_returning_nothing(tmp_path
             tmp_path / "absent.properties",
             tmp_path / "out.mmpdb",
         )
+
+
+def test_indexing_refuses_to_replace_a_database_it_does_not_own(tmp_path):
+    """A database already at the output path holds a different training set.
+
+    Removing it silently either destroys whatever put it there -- another fold,
+    another run, a build someone keeps in that directory -- or, worse, lets a
+    prediction be read from whichever properties file won the race, which is a
+    training set with the held-out compounds in it.
+    """
+    existing = tmp_path / "out.mmpdb"
+    existing.write_bytes(b"not really a database")
+    with pytest.raises(FileExistsError, match="another training set"):
+        baselines.index_training_mmpdb(
+            tmp_path / "absent.fragdb", tmp_path / "absent.properties", existing
+        )
+    # Still there, untouched.
+    assert existing.read_bytes() == b"not really a database"
+
+    # With overwrite the call proceeds to mmpdb, which then fails on the absent
+    # fragdb -- the point being that the refusal is the guard, not the failure.
+    with pytest.raises(RuntimeError, match="mmpdb index failed"):
+        baselines.index_training_mmpdb(
+            tmp_path / "absent.fragdb",
+            tmp_path / "absent.properties",
+            existing,
+            overwrite=True,
+        )

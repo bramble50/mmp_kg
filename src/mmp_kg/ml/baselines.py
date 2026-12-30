@@ -307,10 +307,29 @@ def write_training_properties(
 
 
 def index_training_mmpdb(
-    fragdb: Path, properties: Path, output: Path, *, timeout: int = 3600
+    fragdb: Path,
+    properties: Path,
+    output: Path,
+    *,
+    timeout: int = 3600,
+    overwrite: bool = False,
 ) -> dict:
-    """Run ``mmpdb index`` over a fragdb with a training-only properties file."""
+    """Run ``mmpdb index`` over a fragdb with a training-only properties file.
+
+    Refuses an output path that already holds a file unless ``overwrite`` says
+    to replace it. A database at that path belongs to something else -- another
+    fold, another run, or a build someone keeps there -- and it holds a
+    different training set, so silently removing it either destroys work or,
+    worse, leaves a prediction to be read from whichever properties file won the
+    race. The caller gives each run its own directory, which is what makes the
+    refusal a guard rather than an obstacle.
+    """
     if output.exists():
+        if not overwrite:
+            raise FileExistsError(
+                f"{output} already exists and holds another training set; "
+                "index into a path of this run's own, or pass overwrite=True."
+            )
         output.unlink()
     command = [
         "mmpdb", "index", str(fragdb), "-o", str(output),

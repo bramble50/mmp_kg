@@ -79,9 +79,17 @@ def test_the_censored_share_is_summed_at_one_radius_only():
 
 
 def test_a_null_censoring_record_is_not_read_as_nought_lost():
-    """``censored_pairs`` is null where nothing counted it, which is not a
-    claim that nothing was lost -- but it cannot be summed either, so it
-    contributes nothing rather than stopping the sum."""
+    """``censored_pairs`` is null where the build did not count, which is not a
+    claim that nothing was blocked.
+
+    ``censored_edges.clear_counts`` gives the column three readings on purpose:
+    nought is counted and nothing was blocked, a positive number is counted,
+    and null is *not counted by the build that wrote these statistics*. Summing
+    a null as nought collapses the third into the first, and it does so in the
+    one column whose job is to warn the reader that the labels are a biased
+    sample -- so an endpoint with no counted row reports an unknown share, not
+    a clean one.
+    """
     statistics = pd.DataFrame(
         [
             {"rule_key": "r|e|0|p_log", "rule_environment_key": "r|e|0",
@@ -90,7 +98,34 @@ def test_a_null_censoring_record_is_not_read_as_nought_lost():
         ]
     )
     shared = report.censored_share(statistics, pd.Series({"p_log": "LogD"}))
-    assert shared["censored_share"].iloc[0] == pytest.approx(0.0)
+    assert pd.isna(shared["censored_share"].iloc[0])
+    assert shared["rule_environments_counted"].iloc[0] == 0
+    assert shared["rule_environments_uncounted"].iloc[0] == 1
+    assert shared["censoring_coverage"].iloc[0] == pytest.approx(0.0)
+
+
+def test_a_partly_counted_endpoint_is_scored_on_what_was_counted_and_flagged():
+    """Where some of an endpoint's rule environments were counted and some were
+    not, the share is what the counted ones say and the coverage says how much
+    of the endpoint that is. The uncounted rows are neither summed as nought
+    nor allowed to make the whole endpoint unknown."""
+    statistics = pd.DataFrame(
+        [
+            {"rule_key": "r|e|0|p_log", "rule_environment_key": "r|e|0",
+             "property_name": "p_log", "radius": 0, "count": 6,
+             "censored_pairs": 2},
+            {"rule_key": "s|e|0|p_log", "rule_environment_key": "s|e|0",
+             "property_name": "p_log", "radius": 0, "count": 90,
+             "censored_pairs": None},
+        ]
+    )
+    shared = report.censored_share(statistics, pd.Series({"p_log": "LogD"}))
+    assert shared["censored_share"].iloc[0] == pytest.approx(2 / 8)
+    assert shared["censoring_coverage"].iloc[0] == pytest.approx(0.5)
+    # The 90 measured pairs of the uncounted rule are not in the denominator:
+    # a share of 2/98 would read as a well-measured endpoint on the strength of
+    # rows that say nothing about censoring either way.
+    assert shared["measured_pairs"].iloc[0] == 6
 
 
 def test_the_censored_share_can_be_restricted_to_the_training_rules():
@@ -126,7 +161,7 @@ def test_the_baseline_table_carries_the_censored_share_beside_the_metric():
     )
     censoring = pd.DataFrame(
         [{"endpoint_key": "LogD", "censored_share": 0.2, "censored_pairs": 4,
-          "scope": "training rules"}]
+          "censoring_coverage": 1.0, "scope": "training rules"}]
     )
     table = report.baseline_table(scores, censoring, split="scaffold")
     assert table["split"].iloc[0] == "scaffold"
@@ -210,7 +245,7 @@ def test_an_endpoint_table_keeps_its_schema_when_no_arm_answers():
         pd.DataFrame(
             columns=["rule_key", "rule_environment_key", "property_name",
                      "radius", "count", "censored_pairs"]
-        ),
+        ).astype({"censored_pairs": "float64"}),
         pd.Series(dtype="object"),
     )
     table = report.baseline_table(scores, censoring, split="document")
