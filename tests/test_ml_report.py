@@ -314,3 +314,31 @@ def test_a_fold_whose_pairs_reach_no_rule_reports_nothing_not_the_build():
     assert list(build_wide["scope"]) == ["build"]
     pooled = report.pooled_censored_share([build_wide])
     assert list(pooled["scope"]) == ["build, pooled over folds"]
+
+
+def test_a_share_of_nothing_is_missing_rather_than_infinite():
+    """``_share``'s own contract, pinned where the reasoning is.
+
+    The denominator is masked before the division, not after it. Dividing first
+    and masking second still divides: a float column gives infinity, and an
+    object column -- which is what a censoring count of nothing but nulls
+    arrives as -- raises ``ZeroDivisionError`` and takes the run with it. The
+    callers coerce and keep missing counts missing, so this guard is the second
+    line rather than the first; it is tested here directly because an
+    end-to-end test of it now passes either way, which is exactly the kind of
+    guard that quietly stops being load-bearing.
+    """
+    share = report._share(pd.Series([1.0, 2.0, 0.0]), pd.Series([0.0, 4.0, 0.0]))
+    assert pd.isna(share.iloc[0])
+    assert share.iloc[1] == pytest.approx(0.5)
+    assert pd.isna(share.iloc[2])
+
+    # An object column of nulls is the shape that raised.
+    objects = pd.Series([None], dtype="object")
+    assert pd.isna(report._share(objects, pd.Series([0], dtype="object")).iloc[0])
+
+    # ``counted`` overrides the arithmetic: unknown is not nought.
+    counted = report._share(
+        pd.Series([0.0]), pd.Series([10.0]), pd.Series([0])
+    )
+    assert pd.isna(counted.iloc[0])
