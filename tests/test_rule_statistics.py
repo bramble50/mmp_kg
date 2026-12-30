@@ -836,9 +836,18 @@ def test_mmp_kg_never_negates_a_statistic(statistics_mmpdb, stored_statistics):
     )
     assert len(merged) == len(exported) == len(stored_statistics)
 
+    # One deliberate exception, and only one: where mmpdb wrote its placeholder
+    # the export stores nothing, which
+    # ``test_the_export_suppresses_mmpdbs_placeholder_and_nothing_else`` pins.
+    # Those rows are excluded here so that this test keeps saying what it is
+    # about -- that no value is negated on the way out.
+    placeheld = merged["paired_t_stored"] == rule_statistics.SENTINEL_PAIRED_T
+    assert placeheld.any(), "no placeheld row: this build cannot test the exception"
     for name in rule_statistics.RECOMPUTED_STATISTICS:
         stored, carried = merged[f"{name}_stored"], merged[name]
         same = (stored == carried) | (stored.isna() & carried.isna())
+        if name in ("paired_t", "p_value"):
+            same |= placeheld
         assert same.all(), f"{name} is not carried through unchanged"
 
     # The shape a negation would leave: a mean outside the range of its own
@@ -896,6 +905,115 @@ def test_mmpdbs_reverse_direction_queries_keep_the_t_statistics_sign():
         assert "-max, -q3, -median, -q1, -min" in select   # these are negated
         assert "-paired_t" not in select                   # and this is not
         assert "-skewness" not in select
+
+
+# ------------------------------------------- the one deliberate deviation
+#
+# ``get_fragment_fragment_edges`` stores nothing where mmpdb stored its
+# placeholder for a ``paired_t`` it could not compute. That is the only place
+# the graph does not carry mmpdb's value through, so it is tested as a
+# deviation -- what is suppressed, what is not, and that the set is still
+# selectable -- rather than left to the round-trip test above to tolerate.
+
+def test_the_export_suppresses_mmpdbs_placeholder_and_nothing_else(
+    statistics_mmpdb, stored_statistics
+):
+    """Every placeheld ``paired_t`` is gone, and no other value moved.
+
+    The placeholder is what ``compute_aggregate_values`` writes where ``std``
+    is nought and ``avg / std`` therefore has no value, and it is also the
+    ceiling a computed t is clipped to in the positive tail. Neither is a
+    measurement. What the test has to establish is that suppressing them took
+    nothing else with it: ten of the twelve columns are untouched, and the two
+    that are suppressed are suppressed on exactly the placeheld rows.
+    """
+    db = get_dbase("mmpdb", db_path=statistics_mmpdb)
+    exported = db.make_query("get_fragment_fragment_edges")
+    assert len(exported) == len(stored_statistics)
+
+    placeheld = stored_statistics[
+        stored_statistics["paired_t"] == rule_statistics.SENTINEL_PAIRED_T
+    ]
+    assert len(placeheld) > 100, "the build must hold the placeholder to test it"
+
+    # Gone from the export, wherever mmpdb put it.
+    assert not (exported["paired_t"] == rule_statistics.SENTINEL_PAIRED_T).any()
+    assert exported["paired_t"].isna().sum() == (
+        stored_statistics["paired_t"].isna().sum() + len(placeheld)
+    )
+    # And ``p_value`` goes with it, which only bites on the clipped rows: the
+    # rest already had none. A row asserting a significance with no statistic
+    # behind it would be worse than either.
+    clipped = placeheld[placeheld["p_value"].notna()]
+    assert exported["p_value"].isna().sum() == (
+        stored_statistics["p_value"].isna().sum() + len(clipped)
+    )
+    # Nothing else changed. ``min`` and ``max`` are checked here as well as in
+    # the direction test, because a CASE written against the wrong column is
+    # exactly the mistake this guards.
+    for name in ("count", "avg", "std", "kurtosis", "skewness",
+                 "min", "q1", "median", "q3", "max"):
+        a = exported[name].sort_values(ignore_index=True)
+        b = stored_statistics[name].sort_values(ignore_index=True)
+        assert ((a == b) | (a.isna() & b.isna())).all(), name
+
+
+def test_the_suppressed_rows_are_still_selectable_from_count_and_std(
+    statistics_mmpdb, stored_statistics
+):
+    """Nothing is lost: two stored columns name the set exactly.
+
+    This is the argument for suppressing rather than keeping the placeholder.
+    ``count > 1 AND std = 0`` is the condition mmpdb itself branched on, so a
+    reader who wants the perfectly reproducible transformations -- which are
+    some of the strongest evidence in the build -- can still have them, and
+    ``avg`` still tells them the size and direction of the change.
+    """
+    db = get_dbase("mmpdb", db_path=statistics_mmpdb)
+    exported = db.make_query("get_fragment_fragment_edges")
+    contexts = db.make_query("get_rule_environment_contexts")
+    keyed = stored_statistics.merge(contexts, on="rule_environment_id", how="left")
+    keyed["rule_key"] = censored_edges.rule_key(
+        keyed["start_id"], keyed["end_id"], keyed["environment_smarts"],
+        keyed["radius"], keyed["property_name"],
+    )
+    merged = exported.merge(
+        keyed, on="rule_key", suffixes=("", "_stored"), validate="one_to_one"
+    )
+
+    # The selection a reader would write, against the exported columns.
+    selected = merged[(merged["count"] > 1) & (merged["std"] == 0)]
+    assert len(selected) > 100
+    # It finds rows whose t statistic the graph does not carry ...
+    assert selected["paired_t"].isna().all()
+    # ... and only the clipped rows, which had a real spread, are missed by it.
+    missing = merged[
+        merged["paired_t"].isna() & merged["paired_t_stored"].notna()
+    ]
+    missed_by_the_selection = missing.drop(selected.index, errors="ignore")
+    assert (missed_by_the_selection["std"] > 0).all()
+    # ``avg`` is intact on the selection, in both directions, so the reader can
+    # still tell an increase from a decrease and from no change at all.
+    assert (selected["avg"] < 0).any() and (selected["avg"] > 0).any()
+    assert selected["avg"].notna().all()
+
+
+def test_the_agreement_check_still_reads_mmpdbs_own_placeholder(statistics_mmpdb):
+    """Suppressing it in the export must not weaken the check.
+
+    ``report_statistic_distribution_agreement`` reads
+    ``get_rule_environment_statistics``, not the export, so it still compares
+    what mmpdb wrote against the deltas -- placeholder included. If the
+    suppression had been applied there instead, every placeheld row would have
+    started disagreeing with its own recomputation, and the check would have
+    been measuring the export rather than mmpdb.
+    """
+    db = get_dbase("mmpdb", db_path=statistics_mmpdb)
+    stored = db.make_query(rule_statistics.STATISTICS_QUERY)
+    assert (stored["paired_t"] == rule_statistics.SENTINEL_PAIRED_T).any()
+    result = rule_statistics.report_statistic_distribution_agreement(db)
+    assert result["disagreeing"] == 0
+    assert result["statistics"] == len(stored)
 
 
 # --------------------------------------------------------- cross-build checks
@@ -1256,7 +1374,97 @@ def test_the_graph_serves_mmpdbs_own_numbers(statistics_driver):
             else:
                 assert read_back[name] == pytest.approx(written[name]), name
     # The sentinel survives as the number it is, on a relationship whose mean
-    # is negative: a reader ranking on paired_t meets it at the top.
+    # is negative. The loader is deliberately not where it is suppressed: it
+    # must carry whatever frame it is handed, so that a frame built by hand or
+    # by another export is not silently rewritten. The suppression belongs to
+    # the export query, where
+    # ``test_the_export_suppresses_mmpdbs_placeholder_and_nothing_else``
+    # pins it, and ``test_the_graph_holds_no_property_where_the_export_has_none``
+    # below shows what the loader then writes.
     assert served[sentinel["rule_key"]]["paired_t"] == rule_statistics.SENTINEL_PAIRED_T
     assert served[sentinel["rule_key"]]["avg"] < 0
     assert served[sentinel["rule_key"]]["p_value"] is None
+
+
+def test_the_graph_holds_no_property_where_the_export_has_none(statistics_driver):
+    """A suppressed statistic leaves no property, not a property set to null.
+
+    The distinction matters for anything reading ``keys(r)`` or a schema
+    listing, and it is the behaviour ``edge_query`` already relies on: a null
+    cell becomes ``SET r.paired_t = null``, which Cypher applies as a removal.
+    The test also pins the ordering the documentation warns about, because that
+    is the reason a reader meets these rows at all.
+    """
+    driver, settings = statistics_driver
+
+    measured = {
+        "start_id": f"{PREFIX}[*:1]C", "end_id": f"{PREFIX}[*:1]OC",
+        "rule_key": f"{PREFIX}measured|0|{PREFIX}p", "property_name": f"{PREFIX}p",
+        "environment_smarts": f"{PREFIX}env", "environment_pseudosmiles": "[*:1]",
+        "radius": 0, "num_pairs": 4, "count": 3, "avg": -0.75, "std": 0.25,
+        "kurtosis": -1.5, "skewness": 0.3, "min": -1.0, "q1": -0.9,
+        "median": -0.75, "q3": -0.6, "max": -0.5, "paired_t": -5.196, "p_value": 0.035,
+    }
+    # What the export now emits for a row mmpdb placeheld: the two columns
+    # absent, the rest as mmpdb computed them.
+    suppressed = {
+        **measured,
+        "rule_key": f"{PREFIX}suppressed|0|{PREFIX}p",
+        "std": 0.0, "kurtosis": None, "skewness": 0.0, "avg": -0.4,
+        "min": -0.4, "q1": -0.4, "median": -0.4, "q3": -0.4, "max": -0.4,
+        "paired_t": None, "p_value": None,
+    }
+    frames = {
+        "get_fragment_nodes": pd.DataFrame([
+            {"smiles": measured["start_id"], "num_heavies": 1},
+            {"smiles": measured["end_id"], "num_heavies": 2},
+        ]),
+        "get_environment_nodes": pd.DataFrame([
+            {"smarts": measured["environment_smarts"], "pseudosmiles": "[*:1]",
+             "parent_smarts": ""},
+        ]),
+        "get_fragment_fragment_edges": pd.DataFrame([measured, suppressed]),
+    }
+    neo4j_loader.load_frames(frames, settings, driver=driver)
+
+    with driver.session(database=settings.neo4j_database) as session:
+        keys = {
+            record["rule_key"]: set(record["keys"])
+            for record in session.run(
+                "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
+                "WHERE r.rule_key STARTS WITH $p "
+                "RETURN r.rule_key AS rule_key, keys(r) AS keys",
+                p=PREFIX,
+            )
+        }
+        # The ordering the docs warn about: NULL first on DESC, last on ASC.
+        descending = [
+            record["rule_key"]
+            for record in session.run(
+                "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
+                "WHERE r.rule_key STARTS WITH $p "
+                "RETURN r.rule_key AS rule_key ORDER BY r.paired_t DESC",
+                p=PREFIX,
+            )
+        ]
+        counted = session.run(
+            "MATCH ()-[r:MMP_RULE_ENVIRONMENT]->() "
+            "WHERE r.rule_key STARTS WITH $p "
+            "RETURN count(r) AS rows, count(r.paired_t) AS values",
+            p=PREFIX,
+        ).single()
+
+    assert set(keys) == {measured["rule_key"], suppressed["rule_key"]}
+    # Absent, not present and null.
+    assert "paired_t" not in keys[suppressed["rule_key"]]
+    assert "p_value" not in keys[suppressed["rule_key"]]
+    # And the columns that were not suppressed are still there, nought included.
+    assert {"avg", "std", "min", "max", "count"} <= keys[suppressed["rule_key"]]
+    assert "paired_t" in keys[measured["rule_key"]]
+
+    # The row with no statistic sorts ahead of the one that has it, which is
+    # why ``WHERE r.paired_t IS NOT NULL`` belongs in every ranking query.
+    assert descending[0] == suppressed["rule_key"]
+    # And why ``count(r)`` is not the number of values an aggregate used.
+    assert counted["rows"] == 2
+    assert counted["values"] == 1

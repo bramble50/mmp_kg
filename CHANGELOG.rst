@@ -5,6 +5,42 @@ Changelog
 Unreleased
 ==========
 
+The graph no longer stores mmpdb's paired_t placeholder
+-------------------------------------------------------
+
+- **``paired_t`` is now NULL where mmpdb wrote** ``100000000``, and ``p_value``
+  with it. That placeholder is what ``compute_aggregate_values`` writes when
+  ``std`` is nought and ``avg / std`` therefore has no value; it is not a
+  measurement, and NULL is already what this graph means by one -- mmpdb writes
+  NULL for all five spread statistics on a single-pair rule environment, and a
+  ``count = 0`` relationship carries its statistics as nulls on the principle
+  that a build which counted nothing can assert nothing. 2,323 relationships on
+  the CHEMBL3301361 build, 13 of which also lose a ``p_value`` of 6.4e-09 that
+  was computed from a t statistic the same placeholder replaced.
+- **Why it mattered**: the placeholder was included in ``avg()`` and the other
+  aggregations, which NULL is excluded from; it passed a threshold such as
+  ``WHERE r.paired_t > 5``, which NULL fails; and it reached a model as a
+  feature eight orders of magnitude from any real value. It was also unsigned,
+  so 1,121 relationships whose ``avg`` is negative carried the largest positive
+  t statistic in the table.
+- **Nothing is lost.** ``count > 1 AND std = 0`` selects exactly the
+  relationships mmpdb placeheld, and ``avg`` still carries the size and the
+  direction of the change -- which is what separates the rows whose t statistic
+  is genuinely infinite from the 111 whose ``avg`` is nought too, where the
+  quantity is an undefined ``0 / 0`` and the row is evidence of no change at
+  all. The stored ``rule_environment_statistics`` table is untouched and the
+  agreement check still reads it raw, so what mmpdb computed is still checked
+  against the deltas in full.
+- **This is the one place the export deliberately differs from mmpdb.** It is
+  applied in ``get_fragment_fragment_edges`` alone, and asserted as a deviation
+  rather than silently expected.
+- **Rankings over any statistic need the column constrained.** Neo4j returns
+  NULLs *first* in descending order, so ``ORDER BY r.paired_t DESC`` is led by
+  the 632,762 relationships that carry no ``paired_t`` -- mostly the 93.4% with
+  a single pair -- whatever is done about the placeholder. ``WHERE r.paired_t
+  IS NOT NULL`` is needed either way; documented in ``docs/index.rst`` with the
+  matching note on aggregations, which skip NULLs instead.
+
 Testing the rule statistics against mmpdb's own definitions
 -----------------------------------------------------------
 
