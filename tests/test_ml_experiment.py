@@ -1,0 +1,162 @@
+"""The experiment runner's own guards.
+
+Loaded by path, because ``tools/`` is a scripts directory rather than a
+package, and with the bytecode cache bypassed: a mutation run reloads the same
+path within the same second, and a stale ``.pyc`` would score a mutation
+against the previous bytes.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from mmp_kg.ml import splits
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load(name: str):
+    path = ROOT / "tools" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"_tools_{name}", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def runner():
+    return _load("run_ml_experiment")
+
+
+@pytest.fixture
+def split_and_rows():
+    """Ten compounds in five scaffold folds, one delta row per pair."""
+    scaffolds = pd.DataFrame(
+        [
+            {"public_id": f"C{index}", "constant": "C" * (index + 1)}
+            for index in range(10)
+        ]
+    )
+    split = splits.scaffold_split(scaffolds, seed=0, n_folds=5)
+    rows = []
+    for left in range(10):
+        for right in range(left + 1, 10):
+            rows.append(
+                {
+                    "from_id": f"C{left}", "to_id": f"C{right}",
+                    "property_name": "p", "endpoint_key": "e", "delta": 1.0,
+                }
+            )
+    return split, pd.DataFrame(rows)
+
+
+def test_the_validation_slice_never_holds_a_held_out_row(runner, split_and_rows):
+    """Early stopping is a hyperparameter, and this is where it is chosen.
+
+    A validation slice taken from the test rows would mean the epoch count --
+    and so every reported figure -- was chosen on the data being reported. The
+    slice is a whole training fold, so the compound-level guarantee holds too:
+    a compound is in one fold, hence in the inner training rows or the
+    validation rows, never both.
+    """
+    split, rows = split_and_rows
+    for fold in split.folds():
+        train, test = split.split(rows, fold)
+        if train.empty or test.empty:
+            continue
+        inner_train, validation = runner.inner_validation(split, train, fold)
+
+        test_pairs = set(zip(test["from_id"], test["to_id"], strict=True))
+        validation_pairs = set(zip(validation["from_id"], validation["to_id"], strict=True))
+        assert not (validation_pairs & test_pairs)
+
+        inner_compounds = set(inner_train["from_id"]) | set(inner_train["to_id"])
+        validation_compounds = set(validation["from_id"]) | set(validation["to_id"])
+        assert not (inner_compounds & validation_compounds)
+        # The crossing rows of the inner boundary are dropped, exactly as the
+        # outer splitter drops its own, so the two parts need not sum to the
+        # training rows -- but nothing may be counted twice.
+        assert len(inner_train) + len(validation) <= len(train)
+        assert not (set(inner_train.index) & set(validation.index))
+
+
+def test_the_validation_slice_comes_from_a_different_fold_each_time(
+    runner, split_and_rows
+):
+    """It is fold ``(f + 1) % n``, not a fixed fold.
+
+    A fixed validation fold would be absent from the training rows of every
+    other fold, so one fifth of the data would never be trained on at all and
+    every arm would be compared against baselines that had seen more.
+    """
+    split, rows = split_and_rows
+    chosen = []
+    for fold in split.folds():
+        train, _ = split.split(rows, fold)
+        if train.empty:
+            continue
+        _, validation = runner.inner_validation(split, train, fold)
+        if validation.empty:
+            continue
+        held = splits.fold_of_pairs(split, validation)
+        chosen.append(sorted(set(held.tolist())))
+    assert len(chosen) >= 2
+    assert chosen[0] != chosen[1]
+
+
+def test_a_fold_with_nothing_held_out_elsewhere_stops_on_its_training_rows(runner):
+    """A one-fold split has no other fold to validate on.
+
+    Rather than fall back to the test rows -- which is the failure this whole
+    file exists to make impossible -- the slice comes back empty and the arm
+    stops on its epoch ceiling.
+    """
+    split = splits.Split(
+        name="one", seed=0, n_folds=1,
+        fold_of_compound=pd.Series({"A": 0}),
+        group_of_compound=pd.Series({"A": "S"}),
+    )
+    rows = pd.DataFrame(
+        [{"from_id": "A", "to_id": "A", "property_name": "p",
+          "endpoint_key": "e", "delta": 1.0}]
+    )
+    inner_train, validation = runner.inner_validation(split, rows, 0)
+    assert validation.empty
+    assert len(inner_train) == len(rows)
+
+
+def test_every_arm_the_runner_declares_has_a_column_and_a_label(runner):
+    """A table reads its columns from these maps.
+
+    An arm present in one map and missing from another renders as a column of
+    blanks or vanishes from the table, which is the failure mode PR 5a's
+    renderer findings were about. Cheap to assert, and it fails the moment an
+    arm is added to one place only.
+    """
+    assert set(runner.GNN_ARMS) == set(runner.ARM_LABELS)
+    columns = list(runner.GNN_ARMS.values()) + list(runner.BASELINE_ARMS.values())
+    assert len(columns) == len(set(columns))
+    from mmp_kg.ml import gnn
+
+    assert set(runner.GNN_ARMS) == set(gnn.ARM_SCOPES)
+
+
+def test_an_unanswered_arm_is_written_as_null_rather_than_NaN(runner):
+    """``NaN`` is not JSON, and an arm declining a row is ordinary here.
+
+    An arm returns NaN for a row whose scope had no training spread, so the
+    payload carries nonfinite floats by design; written as the bare token they
+    make the whole results file unreadable to a strict parser.
+    """
+    payload = {"splits": [{"table": [{"mae": float("nan"), "n": np.int64(3)}]}]}
+    safe = runner._json_safe(payload)
+    assert safe["splits"][0]["table"][0]["mae"] is None
+    assert safe["splits"][0]["table"][0]["n"] == 3
+    assert isinstance(safe["splits"][0]["table"][0]["n"], int)

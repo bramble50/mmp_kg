@@ -80,22 +80,32 @@ def inner_validation(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Carve a validation slice out of the training rows of one fold.
 
-    The slice is the training rows held out in fold ``(f + 1) % n``: those rows
-    are training rows for fold ``f``, so using them to decide when to stop uses
-    no held-out data, and taking a whole fold rather than a random sample keeps
-    the compound-level guarantee -- a compound is in one fold, so it is either
-    in the inner training rows or in the validation rows, never both.
+    The slice is fold ``(f + 1) % n`` **of the training rows**, cut the way the
+    outer split cuts: a row joins the validation slice when both its compounds
+    are in that fold, joins the inner training rows when neither is, and is
+    dropped when one is -- the same price in crossing pairs the outer splitter
+    pays, for the same guarantee.
+
+    Selecting instead by the fold a row is *held out* in looks equivalent and
+    is not: a row whose two compounds sit in two different folds is held out in
+    neither, so it stays in the inner training rows while one of its compounds
+    appears in the validation slice. The model then stops on rows sharing
+    compounds with the rows it trained on, which stops it later than it should
+    and flatters it. No test row is involved either way, which is why nothing
+    would have shown it; ``tests/test_ml_experiment.py`` asserts the compound
+    guarantee rather than the fold arithmetic for that reason.
     """
     if train.empty:
         return train, train
-    held = splits.fold_of_pairs(split, train)
     chosen = (fold + 1) % split.n_folds
-    validation = train[held == chosen]
-    if validation.empty:
-        # Nothing was held out in that fold, so stop on the training loss
-        # instead of inventing a validation set out of the test rows.
+    labels = split.label(train, chosen)
+    validation = train[labels == "test"]
+    inner_train = train[labels == "train"]
+    if validation.empty or inner_train.empty:
+        # Nothing to validate on, or nothing left to train on. Stop on the
+        # epoch ceiling rather than invent a validation set out of test rows.
         return train, train.iloc[:0]
-    return train[held != chosen], validation
+    return inner_train, validation
 
 
 def run_split(
@@ -160,6 +170,13 @@ def run_split(
                     "fold": fold,
                     "seconds": round(time.time() - started, 1),
                     "properties_fitted": len(scaler.centre),
+                    # The rows lost at the inner boundary, counted for the same
+                    # reason the outer split counts its crossing pairs: they are
+                    # the price of the compound guarantee, and a price nobody
+                    # quotes is a price nobody checks.
+                    "inner_crossing_rows": (
+                        len(train) - len(inner_train) - len(validation)
+                    ),
                     **prediction.notes,
                 }
             )
