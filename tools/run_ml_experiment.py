@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""Run the three model arms against PR 5a's baselines, on identical folds.
+
+The question is whether the graph structure -- the transformations, the
+environments at six radii, the shared scaffolds -- predicts a property change
+better than methods that ignore it, and whether pooling assays onto a shared
+endpoint helps or hurts. Three arms answer the second question by construction:
+
+``gnn (assay)``
+    one task per assay, the target standardised within the assay;
+``gnn (endpoint + assay)``
+    the assays of one endpoint pooled, with the assay given as an input
+    feature;
+``gnn (endpoint)``
+    the same pooling with no assay covariate.
+
+The comparison is the point, so the two baselines that matter -- the global
+mean and the per-assay fragment-pair mean -- are **re-run here**, on the same
+folds, in the same process, and scored on exactly the rows the arms scored. A
+figure copied across from the 5a run would be a figure from a different set of
+rows: 5a scores every row of a fold, while an arm here can decline a row whose
+scope had no training spread.
+
+Nothing is tuned on a test split. The epoch count comes from early stopping on
+an inner validation slice taken from the training folds -- fold ``(f + 1) % n``
+of the training rows of fold ``f`` -- and every other hyperparameter is fixed
+in :data:`mmp_kg.ml.gnn.DEFAULT_HYPERPARAMETERS`.
+
+Usage::
+
+    python tools/run_ml_experiment.py -o experiment.json
+    python tools/run_ml_experiment.py --split scaffold --epochs 2 -o smoke.json
+
+Beside the JSON the run writes one ``.predictions.csv.gz`` per split, holding
+every arm's prediction for every scored row.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from mmp_kg.ml import baselines, export, leakage, report, scaling, splits
+from mmp_kg.settings import Settings
+
+_logger = logging.getLogger("run_ml_experiment")
+
+#: The model arms, and the column each writes into.
+GNN_ARMS = {
+    "assay": "pred_gnn_assay",
+    "endpoint_with_assay": "pred_gnn_endpoint_with_assay",
+    "endpoint": "pred_gnn_endpoint",
+}
+
+#: The baselines re-run here for the comparison, on exactly the arms' rows.
+BASELINE_ARMS = {
+    "global_mean": "pred_global_mean",
+    "fragment_pair_mean": "pred_fragment_pair_mean",
+    "global_mean (endpoint)": "pred_global_mean_endpoint",
+    "fragment_pair_mean (endpoint)": "pred_fragment_pair_mean_endpoint",
+}
+
+#: How a column is labelled in the rendered tables.
+ARM_LABELS = {
+    "assay": "gnn (assay)",
+    "endpoint_with_assay": "gnn (endpoint + assay)",
+    "endpoint": "gnn (endpoint)",
+}
+
+
+def inner_validation(
+    split: splits.Split, train: pd.DataFrame, fold: int
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Carve a validation slice out of the training rows of one fold.
+
+    The slice is the training rows held out in fold ``(f + 1) % n``: those rows
+    are training rows for fold ``f``, so using them to decide when to stop uses
+    no held-out data, and taking a whole fold rather than a random sample keeps
+    the compound-level guarantee -- a compound is in one fold, so it is either
+    in the inner training rows or in the validation rows, never both.
+    """
+    if train.empty:
+        return train, train
+    held = splits.fold_of_pairs(split, train)
+    chosen = (fold + 1) % split.n_folds
+    validation = train[held == chosen]
+    if validation.empty:
+        # Nothing was held out in that fold, so stop on the training loss
+        # instead of inventing a validation set out of the test rows.
+        return train, train.iloc[:0]
+    return train[held != chosen], validation
+
+
+def run_split(
+    name: str,
+    split: splits.Split,
+    deltas: pd.DataFrame,
+    graph: export.GraphExport,
+    *,
+    seed: int,
+    hyperparameters,
+) -> dict:
+    """Every arm and both baselines, every fold, one split."""
+    from mmp_kg.ml import gnn
+
+    splits.assert_no_compound_crosses(split, deltas)
+    crossing = splits.crossing_report(split, deltas)
+    _logger.info("%s split rows per fold:\n%s", name, crossing.to_string(index=False))
+
+    columns = list(GNN_ARMS.values()) + list(BASELINE_ARMS.values())
+    predictions = pd.DataFrame(
+        {column: np.nan for column in columns}, index=deltas.index
+    )
+    notes: dict[str, list] = {arm: [] for arm in list(GNN_ARMS) + list(BASELINE_ARMS)}
+    fold_censoring: list[pd.DataFrame] = []
+    endpoint_of = graph.endpoint_of()
+
+    for fold in split.folds():
+        train, test = split.split(deltas, fold)
+        if train.empty or test.empty:
+            _logger.warning(
+                "%s split fold %d has no %s rows; skipped",
+                name, fold, "training" if train.empty else "test",
+            )
+            continue
+        inner_train, validation = inner_validation(split, train, fold)
+        train_compounds = set(train["from_id"]) | set(train["to_id"])
+
+        fold_censoring.append(
+            report.censored_share(
+                graph.rule_statistics,
+                endpoint_of,
+                pair_rules=graph.pair_rules,
+                train_pairs=train,
+            )
+        )
+
+        # Recorded, not applied: the arms standardise their own target on the
+        # training deltas of this fold, and this is the compound-value scaler
+        # 5a reports, kept here so the two refits can be compared.
+        scaler = scaling.fit_train_only(graph.values, train_compounds)
+
+        for arm, column in GNN_ARMS.items():
+            started = time.time()
+            prediction = gnn.train_arm(
+                arm, inner_train, validation, test,
+                graph.pair_rules, graph.scaffolds,
+                seed=seed, hyperparameters=hyperparameters,
+            )
+            predictions.loc[test.index, column] = prediction.predicted
+            notes[arm].append(
+                {
+                    "fold": fold,
+                    "seconds": round(time.time() - started, 1),
+                    "properties_fitted": len(scaler.centre),
+                    **prediction.notes,
+                }
+            )
+
+        for prediction, column in (
+            (baselines.global_mean(train, test), BASELINE_ARMS["global_mean"]),
+            (
+                baselines.fragment_pair_mean(train, test, graph.pair_rules),
+                BASELINE_ARMS["fragment_pair_mean"],
+            ),
+            (
+                baselines.global_mean(train, test, column="endpoint_key"),
+                BASELINE_ARMS["global_mean (endpoint)"],
+            ),
+            (
+                baselines.fragment_pair_mean(
+                    train, test, graph.pair_rules, label_column="endpoint_key"
+                ),
+                BASELINE_ARMS["fragment_pair_mean (endpoint)"],
+            ),
+        ):
+            predictions.loc[test.index, column] = prediction.predicted
+
+        notes["global_mean"].append({"fold": fold, "train_rows": len(train)})
+
+    scored = deltas.join(predictions)
+    answered = scored[list(GNN_ARMS.values())].notna().any(axis=1)
+    scored = scored[answered | scored[list(BASELINE_ARMS.values())].notna().any(axis=1)]
+
+    arms = {**{ARM_LABELS[arm]: GNN_ARMS[arm] for arm in GNN_ARMS}, **BASELINE_ARMS}
+    table = report.per_endpoint(scored, arms)
+    censoring = report.pooled_censored_share(fold_censoring)
+    full = report.baseline_table(table, censoring, split=name)
+
+    # The rows every arm answered. An arm that declines a row is not wrong, but
+    # a mean error over a different set of rows is not a comparison, so the
+    # table that decides the headline is this one.
+    common = scored[scored[list(arms.values())].notna().all(axis=1)]
+    common_table = (
+        report.baseline_table(report.per_endpoint(common, arms), censoring, split=name)
+        if not common.empty
+        else None
+    )
+
+    return {
+        "split": name,
+        "folds": split.n_folds,
+        "rows_scored": len(scored),
+        "rows_every_arm_answered": len(common),
+        "dropped_crossing_pairs": int(crossing["crossing"].sum()),
+        "notes": {arm: entries for arm, entries in notes.items() if entries},
+        "censoring": censoring.to_dict(orient="records"),
+        "table": full.to_dict(orient="records"),
+        "table_rows_every_arm_answered": (
+            None if common_table is None else common_table.to_dict(orient="records")
+        ),
+        "_scored": scored,
+        "_table": full,
+        "_common_table": common_table,
+    }
+
+
+def _json_safe(value):
+    """Nonfinite floats as null, numpy scalars as Python ones.
+
+    An unanswered arm is an ordinary outcome here, so the payload carries
+    nonfinite floats by design; ``NaN`` is not JSON, and a strict reader
+    rejects the bare token.
+    """
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, np.generic):
+        value = value.item()
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-o", "--output", type=Path, required=True)
+    parser.add_argument(
+        "--scale", default=export.DEFAULT_SCALE, choices=export.MODELLING_SCALES,
+        help="Which stored scale the labels come from. 'z' is not offered: "
+             "those columns were standardised over the whole build, held-out "
+             "rows included.",
+    )
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--folds", type=int, default=splits.DEFAULT_FOLDS)
+    parser.add_argument(
+        "--split", choices=("scaffold", "document", "both"), default="both"
+    )
+    parser.add_argument(
+        "--epochs", type=int, default=None,
+        help="Ceiling on training epochs per fold; the default is the fixed "
+             "hyperparameter. Lower it for a smoke run, and say so beside any "
+             "figure it produces.",
+    )
+    parser.add_argument(
+        "--document-key", default=None,
+        help="Which build to read, where the database holds more than one.",
+    )
+    parser.add_argument("-v", "--verbose", action="count", default=0)
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose > 1 else
+        logging.INFO if args.verbose else logging.WARNING,
+        format="[%(asctime)s] %(levelname)s:%(name)s:%(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    from mmp_kg.ml import gnn
+
+    hyperparameters = (
+        gnn.hyperparameters_from(epochs=args.epochs)
+        if args.epochs is not None
+        else gnn.DEFAULT_HYPERPARAMETERS
+    )
+
+    settings = Settings()
+    started = time.time()
+    graph = export.export_graph(
+        settings, scale=args.scale, seed=args.seed, document_key=args.document_key
+    )
+    _logger.info("Counts read from Neo4j: %s", graph.counts)
+    leakage.assert_no_stored_statistics(graph.rule_statistics, "rule_statistics export")
+
+    deltas = graph.with_endpoints()
+    wanted = ("scaffold", "document") if args.split == "both" else (args.split,)
+    results = []
+    for name in wanted:
+        split = (
+            splits.scaffold_split(graph.scaffolds, seed=args.seed, n_folds=args.folds)
+            if name == "scaffold"
+            else splits.document_split(graph.documents, seed=args.seed)
+        )
+        results.append(
+            run_split(
+                name, split, deltas, graph,
+                seed=args.seed, hyperparameters=hyperparameters,
+            )
+        )
+
+    payload = {
+        "provenance": {
+            **graph.provenance,
+            "folds": args.folds,
+            "seconds": round(time.time() - started, 1),
+            "runs": 1,
+            "hyperparameters": vars(hyperparameters),
+            "torch": __import__("torch").__version__,
+        },
+        "counts": graph.counts,
+        "deltas_on_scale": len(deltas),
+        "endpoints": int(deltas["endpoint_key"].nunique()),
+        "property_columns": int(deltas["property_name"].nunique()),
+        "stored_scale_note": scaling.stored_scale_is_a_leak(graph.counts),
+        "splits": [
+            {key: value for key, value in result.items() if not key.startswith("_")}
+            for result in results
+        ],
+    }
+    args.output.write_text(
+        json.dumps(_json_safe(payload), indent=2, default=str, allow_nan=False),
+        encoding="utf-8",
+    )
+
+    for result in results:
+        path = args.output.with_suffix(f".{result['split']}.predictions.csv.gz")
+        result["_scored"].to_csv(path, index=True, compression="gzip")
+        _logger.info("wrote %s (%d rows)", path, len(result["_scored"]))
+
+    for result in results:
+        print(f"\n== {result['split']} split ==")
+        print(report.as_markdown(result["_table"]))
+        if result["_common_table"] is not None:
+            print(f"\n-- {result['split']} split, rows every arm answered --")
+            print(report.as_markdown(result["_common_table"]))
+
+    print(f"\nWrote {args.output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

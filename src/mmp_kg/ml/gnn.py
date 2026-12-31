@@ -1,0 +1,503 @@
+"""The model, in three arms, over the matched-pair graph.
+
+What the model is given
+=======================
+
+A pair's representation is assembled from the graph and from nothing else:
+
+* the two fragments of every rule environment the pair belongs to, in the
+  label's direction, embedded in one table shared by both sides;
+* the environment SMARTS of each of those rule environments, embedded in its
+  own table;
+* the constants the pair's two compounds share, which is the context the
+  transformation was measured in;
+* a task embedding, whose identity is what separates the three arms.
+
+The six radii are kept apart to the end: each contributes its own pooled
+vector and the head sees all six, so a model that only ever needs radius 0 can
+learn to ignore the rest, while a model that needs radius 5 can reach it. The
+alternative -- one vector averaged over the radii -- would make "the graph
+stores six radii on purpose" untestable, because the arms would have no way to
+use them differently.
+
+Before any of that, the fragments, SMARTS and constants are refined by two
+rounds of message passing over the graph :func:`mmp_kg.ml.features.message_passing_edges`
+builds from the fold's **training pairs only**. That is the part that makes
+this a graph model rather than an embedding lookup: a fragment is represented
+partly by the environments and contexts it was seen in, so a transformation
+that never occurred in training can still be placed by its parts. Whether that
+helps is the question; the answer this build gives is in the docs, and it is
+not the flattering one.
+
+What the model is not given
+===========================
+
+No rule statistic -- ``avg``, ``median``, ``paired_t`` -- reaches the model.
+Those are computed over every pair including the held-out ones, so feeding one
+as a feature hands the model a share of its own label.
+:func:`mmp_kg.ml.features.build_features` asserts their absence on the way in.
+
+No stored ``z`` column is used as a target. The target is the delta on the
+property's own scale, divided by a spread fitted on this fold's training deltas
+alone (:func:`mmp_kg.ml.features.target_scale`), and every reported error is
+multiplied back by that spread, so the figures are in the property's units and
+can sit beside mmpdb's.
+
+No descriptor, fingerprint or computed property of either compound. The
+descriptor arm in :mod:`mmp_kg.ml.baselines` is the comparison for that, and
+mixing the two would leave no way to say which part of an improvement came
+from the graph.
+
+The three arms
+==============
+
+``assay``
+    One task per assay: the target is standardised within ``property_name``
+    and the task embedding is the assay's. No two assays share a target scale,
+    so nothing learned about one assay's deltas transfers to another's as a
+    matter of scale -- the trunk is still shared, which is said plainly in the
+    docs because it means this arm is a per-assay *task*, not a per-assay
+    *model*.
+``endpoint_with_assay``
+    The assays measuring one endpoint are pooled: the target is standardised
+    within ``endpoint_key`` and the task embedding is the endpoint's, with the
+    assay supplied beside it as an input feature. This is the arm the prompt
+    asks for as (d): pooled, but told which assay each row came from.
+``endpoint``
+    Pooled exactly as above, with no assay covariate at all. The difference
+    between this arm and the one above is the whole value of knowing the
+    assay; the difference between this arm and ``assay`` is the whole cost or
+    benefit of pooling.
+
+All three see identical folds, identical vocabularies, identical
+hyperparameters and the same seed. Nothing is tuned on a test split: the
+epoch count is chosen by early stopping on an inner validation slice taken
+from the *training* folds, and every other hyperparameter is fixed in
+:data:`DEFAULT_HYPERPARAMETERS` before any test figure was computed.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, replace
+
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+
+from mmp_kg.ml import features
+
+_logger = logging.getLogger(__name__)
+
+#: The arms, and what each one's task identity and target scope is.
+ARM_SCOPES: dict[str, str] = {
+    "assay": "property_name",
+    "endpoint_with_assay": "endpoint_key",
+    "endpoint": "endpoint_key",
+}
+
+#: Which arms are told the assay a row came from.
+ARMS_WITH_ASSAY_COVARIATE: frozenset[str] = frozenset({"assay", "endpoint_with_assay"})
+
+
+@dataclass(frozen=True)
+class Hyperparameters:
+    """Fixed before any test figure was computed, and the same for every arm.
+
+    The values are deliberately modest: the five-document build holds 16,827
+    scored rows on the scaffold split, so a larger model would be fitting the
+    folds rather than the chemistry. ``epochs`` is a ceiling, not a count --
+    training stops when the inner validation stops improving for ``patience``
+    epochs and the best weights are restored.
+
+    ``batch_size`` and ``learning_rate`` were chosen on the **inner
+    validation** of one training fold -- fold 0 of the scaffold split, whose
+    3,931 test rows were not read -- because the first value tried was slow
+    rather than wrong and a model given too few optimiser steps would have
+    lost the comparison for a reason that has nothing to do with the graph.
+    The four configurations tried, by inner-validation MSE after early
+    stopping: 512 at 3e-3 and 4,096 at 1e-2 were worse than both of the
+    entries below, 4,096 at 6e-3 reached 0.4465 in 44 epochs at 2.4 s an
+    epoch, and 2,048 at 4e-3 reached 0.4026 in 42 epochs at 3.5 s an epoch.
+    The last is what is set here. No test row entered that choice, and no
+    hyperparameter was changed after a test figure was computed.
+    """
+
+    dimension: int = 64
+    rounds: int = 2
+    hidden: int = 128
+    dropout: float = 0.1
+    epochs: int = 60
+    patience: int = 6
+    batch_size: int = 2048
+    learning_rate: float = 4e-3
+    weight_decay: float = 1e-5
+
+
+DEFAULT_HYPERPARAMETERS = Hyperparameters()
+
+
+def _scatter_mean(
+    values: torch.Tensor, index: torch.Tensor, size: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mean of ``values`` grouped by ``index``, and the count of each group.
+
+    The count comes back because an empty group's mean is nought here, and
+    nought is a value the model would otherwise read as a message. Every caller
+    uses the count to put a learned vector in an empty group's place instead.
+    """
+    width = values.shape[-1]
+    total = torch.zeros(size, width, dtype=values.dtype)
+    count = torch.zeros(size, dtype=values.dtype)
+    if index.numel():
+        total.index_add_(0, index, values)
+        count.index_add_(0, index, torch.ones(index.numel(), dtype=values.dtype))
+    return total / count.clamp(min=1.0).unsqueeze(-1), count
+
+
+class MatchedPairModel(nn.Module):
+    """Message passing over the transformation graph, then a head per pair."""
+
+    def __init__(
+        self,
+        sizes: dict[str, int],
+        *,
+        arm: str,
+        hyperparameters: Hyperparameters = DEFAULT_HYPERPARAMETERS,
+    ) -> None:
+        super().__init__()
+        if arm not in ARM_SCOPES:
+            raise ValueError(
+                f"{arm!r} is not an arm of this experiment; expected one of "
+                f"{sorted(ARM_SCOPES)}."
+            )
+        self.arm = arm
+        self.hyperparameters = hyperparameters
+        dimension = hyperparameters.dimension
+
+        self.fragment = nn.Embedding(sizes["fragment"], dimension)
+        self.smarts = nn.Embedding(sizes["smarts"], dimension)
+        self.constant = nn.Embedding(sizes["constant"], dimension)
+        self.task = nn.Embedding(
+            sizes["endpoint"] if ARM_SCOPES[arm] == "endpoint_key" else sizes["assay"],
+            dimension,
+        )
+        self.assay = (
+            nn.Embedding(sizes["assay"], dimension)
+            if arm == "endpoint_with_assay"
+            else None
+        )
+
+        self.fragment_update = nn.ModuleList(
+            nn.Linear(3 * dimension, dimension) for _ in range(hyperparameters.rounds)
+        )
+        self.smarts_update = nn.ModuleList(
+            nn.Linear(2 * dimension, dimension) for _ in range(hyperparameters.rounds)
+        )
+        self.constant_update = nn.ModuleList(
+            nn.Linear(2 * dimension, dimension) for _ in range(hyperparameters.rounds)
+        )
+
+        self.environment = nn.Linear(4 * dimension, dimension)
+        # One learned vector per radius for a pair that reaches no environment
+        # at that radius, and one for a pair whose compounds share no constant.
+        # A zero vector would be a message the model could not tell from a
+        # genuine neighbourhood that happens to average to nothing.
+        self.missing_radius = nn.Parameter(torch.zeros(len(features.RADII), dimension))
+        self.missing_constant = nn.Parameter(torch.zeros(dimension))
+
+        head_inputs = (len(features.RADII) + 2) * dimension
+        if arm == "endpoint_with_assay":
+            head_inputs += dimension
+        self.head = nn.Sequential(
+            nn.Linear(head_inputs, hyperparameters.hidden),
+            nn.ReLU(),
+            nn.Dropout(hyperparameters.dropout),
+            nn.Linear(hyperparameters.hidden, hyperparameters.hidden // 2),
+            nn.ReLU(),
+            nn.Linear(hyperparameters.hidden // 2, 1),
+        )
+
+    def propagate(self, edges: dict[str, tuple[torch.Tensor, torch.Tensor]]) -> dict:
+        """Refine the node tables over the training graph.
+
+        Returns the three node tables after ``rounds`` rounds. Called once per
+        forward pass rather than cached, so that the gradient reaches the
+        embeddings through the message passing and not only through the head.
+        """
+        fragment = self.fragment.weight
+        smarts = self.smarts.weight
+        constant = self.constant.weight
+        fragment_of_smarts, smarts_of_fragment = edges["fragment_smarts"]
+        fragment_of_constant, constant_of_fragment = edges["fragment_constant"]
+
+        for round_index in range(self.hyperparameters.rounds):
+            from_smarts, _ = _scatter_mean(
+                smarts[smarts_of_fragment], fragment_of_smarts, fragment.shape[0]
+            )
+            from_constant, _ = _scatter_mean(
+                constant[constant_of_fragment], fragment_of_constant, fragment.shape[0]
+            )
+            to_smarts, _ = _scatter_mean(
+                fragment[fragment_of_smarts], smarts_of_fragment, smarts.shape[0]
+            )
+            to_constant, _ = _scatter_mean(
+                fragment[fragment_of_constant], constant_of_fragment, constant.shape[0]
+            )
+            fragment_next = torch.relu(
+                self.fragment_update[round_index](
+                    torch.cat([fragment, from_smarts, from_constant], dim=-1)
+                )
+            )
+            smarts_next = torch.relu(
+                self.smarts_update[round_index](torch.cat([smarts, to_smarts], dim=-1))
+            )
+            constant_next = torch.relu(
+                self.constant_update[round_index](
+                    torch.cat([constant, to_constant], dim=-1)
+                )
+            )
+            fragment, smarts, constant = fragment_next, smarts_next, constant_next
+
+        return {"fragment": fragment, "smarts": smarts, "constant": constant}
+
+    def forward(
+        self,
+        batch: dict[str, torch.Tensor],
+        edges: dict[str, tuple[torch.Tensor, torch.Tensor]],
+    ) -> torch.Tensor:
+        """Predict a standardised delta for each row of ``batch``."""
+        tables = self.propagate(edges)
+        n_rows = int(batch["n_rows"].item())
+        dimension = self.hyperparameters.dimension
+        radii = len(features.RADII)
+
+        fragment_from = tables["fragment"][batch["environment_fragment_from"]]
+        fragment_to = tables["fragment"][batch["environment_fragment_to"]]
+        environment = torch.relu(
+            self.environment(
+                torch.cat(
+                    [
+                        fragment_from,
+                        fragment_to,
+                        fragment_to - fragment_from,
+                        tables["smarts"][batch["environment_smarts"]],
+                    ],
+                    dim=-1,
+                )
+            )
+        )
+        slot = batch["environment_row"] * radii + batch["environment_radius"]
+        pooled, counts = _scatter_mean(environment, slot, n_rows * radii)
+        missing = self.missing_radius.repeat(n_rows, 1)
+        pooled = torch.where((counts > 0).unsqueeze(-1), pooled, missing)
+        per_radius = pooled.reshape(n_rows, radii * dimension)
+
+        constant_pooled, constant_counts = _scatter_mean(
+            tables["constant"][batch["constant_index"]], batch["constant_row"], n_rows
+        )
+        constant_pooled = torch.where(
+            (constant_counts > 0).unsqueeze(-1),
+            constant_pooled,
+            self.missing_constant.expand(n_rows, dimension),
+        )
+
+        parts = [per_radius, constant_pooled, self.task(batch["task_index"])]
+        if self.assay is not None:
+            parts.append(self.assay(batch["assay_index"]))
+        return self.head(torch.cat(parts, dim=-1)).squeeze(-1)
+
+
+def _tensor(values, dtype: str) -> torch.Tensor:
+    """A tensor over a copy of ``values``.
+
+    The copy is not defensive tidiness: ``to_numpy`` on a pandas column can
+    hand back a read-only view, and ``torch.from_numpy`` on one of those gives
+    a tensor whose writes are undefined behaviour rather than an error.
+    """
+    return torch.from_numpy(np.array(values, dtype=dtype, copy=True))
+
+
+def _edge_tensors(edges: dict) -> dict[str, tuple[torch.Tensor, torch.Tensor]]:
+    return {
+        name: (_tensor(left, "int64"), _tensor(right, "int64"))
+        for name, (left, right) in edges.items()
+    }
+
+
+def _batch_of(
+    pair_features: features.PairFeatures, arm: str, rows: np.ndarray | None = None
+) -> dict[str, torch.Tensor]:
+    """Tensors for a subset of rows, renumbered to the subset.
+
+    ``rows`` are positions in ``pair_features``. The environment and constant
+    entries of rows outside the subset are dropped rather than masked, and the
+    ones that remain are renumbered, so a batch is exactly the same object as a
+    whole fold with fewer rows in it.
+    """
+    if rows is None:
+        rows = np.arange(pair_features.n_rows, dtype="int64")
+    renumber = np.full(pair_features.n_rows, -1, dtype="int64")
+    renumber[rows] = np.arange(len(rows), dtype="int64")
+
+    keep_environment = renumber[pair_features.environment_row] >= 0
+    keep_constant = renumber[pair_features.constant_row] >= 0
+    task = (
+        pair_features.endpoint_index
+        if ARM_SCOPES[arm] == "endpoint_key"
+        else pair_features.assay_index
+    )
+    return {
+        "n_rows": torch.tensor(len(rows)),
+        "environment_row": _tensor(renumber[pair_features.environment_row[keep_environment]], "int64"),
+        "environment_radius": _tensor(pair_features.environment_radius[keep_environment], "int64"),
+        "environment_fragment_from": _tensor(pair_features.environment_fragment_from[keep_environment], "int64"),
+        "environment_fragment_to": _tensor(pair_features.environment_fragment_to[keep_environment], "int64"),
+        "environment_smarts": _tensor(pair_features.environment_smarts[keep_environment], "int64"),
+        "constant_row": _tensor(renumber[pair_features.constant_row[keep_constant]], "int64"),
+        "constant_index": _tensor(pair_features.constant_index[keep_constant], "int64"),
+        "task_index": _tensor(task[rows], "int64"),
+        "assay_index": _tensor(pair_features.assay_index[rows], "int64"),
+    }
+
+
+@dataclass(frozen=True)
+class ArmPrediction:
+    """One arm's answer for one fold, on the property's own scale."""
+
+    name: str
+    predicted: pd.Series
+    notes: dict
+
+
+def train_arm(
+    arm: str,
+    train: pd.DataFrame,
+    validation: pd.DataFrame,
+    test: pd.DataFrame,
+    pair_rules: pd.DataFrame,
+    scaffolds: pd.DataFrame,
+    *,
+    seed: int,
+    hyperparameters: Hyperparameters = DEFAULT_HYPERPARAMETERS,
+) -> ArmPrediction:
+    """Fit one arm on one fold and predict its held-out rows.
+
+    ``validation`` must come from the training folds: it decides when to stop,
+    which is a hyperparameter, and a hyperparameter chosen on the test split is
+    a figure reported about data the model has already been fitted to.
+
+    The prediction comes back on the property's own scale -- the standardised
+    target is multiplied by the same training spread it was divided by -- so it
+    can be scored against the baselines without further thought. A row whose
+    scope had no spread in training, or whose scope training never saw, comes
+    back as NaN: there is no scale to return it on, and a nought would be a
+    confident answer nobody computed.
+    """
+    torch.manual_seed(seed)
+    scope = ARM_SCOPES[arm]
+    spread = features.target_scale(train, scope)
+
+    vocabularies = features.fit_vocabularies(train, pair_rules, scaffolds)
+    train_features = features.build_features(train, pair_rules, scaffolds, vocabularies)
+    validation_features = features.build_features(
+        validation, pair_rules, scaffolds, vocabularies
+    )
+    test_features = features.build_features(test, pair_rules, scaffolds, vocabularies)
+    edges = _edge_tensors(features.message_passing_edges(train_features))
+
+    model = MatchedPairModel(vocabularies.sizes(), arm=arm, hyperparameters=hyperparameters)
+    optimiser = torch.optim.Adam(
+        model.parameters(),
+        lr=hyperparameters.learning_rate,
+        weight_decay=hyperparameters.weight_decay,
+    )
+
+    def standardised(frame: pd.DataFrame) -> np.ndarray:
+        return (frame["delta"] / frame[scope].map(spread)).to_numpy(dtype="float64")
+
+    train_target = _tensor(standardised(train), "float32")
+    validation_target = _tensor(standardised(validation), "float32")
+    train_usable = np.isfinite(standardised(train))
+    validation_usable = np.isfinite(standardised(validation))
+
+    usable_rows = np.flatnonzero(train_usable)
+    generator = np.random.default_rng(seed)
+    best_loss, best_state, best_epoch, waited = float("inf"), None, 0, 0
+
+    validation_batch = _batch_of(validation_features, arm)
+    validation_rows = np.flatnonzero(validation_usable)
+
+    for epoch in range(1, hyperparameters.epochs + 1):
+        model.train()
+        order = generator.permutation(usable_rows)
+        for start in range(0, len(order), hyperparameters.batch_size):
+            rows = np.sort(order[start : start + hyperparameters.batch_size])
+            if rows.size == 0:
+                continue
+            optimiser.zero_grad()
+            predicted = model(_batch_of(train_features, arm, rows), edges)
+            loss = nn.functional.mse_loss(
+                predicted, train_target[_tensor(rows, "int64")]
+            )
+            loss.backward()
+            optimiser.step()
+
+        if validation_rows.size == 0:
+            best_epoch = epoch
+            continue
+        model.eval()
+        with torch.no_grad():
+            predicted = model(validation_batch, edges)
+            loss = nn.functional.mse_loss(
+                predicted[_tensor(validation_rows, "int64")],
+                validation_target[_tensor(validation_rows, "int64")],
+            )
+        current = float(loss.item())
+        if current < best_loss - 1e-6:
+            best_loss, best_epoch, waited = current, epoch, 0
+            best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+        else:
+            waited += 1
+            if waited >= hyperparameters.patience:
+                break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    model.eval()
+    with torch.no_grad():
+        predicted = model(_batch_of(test_features, arm), edges).numpy().astype("float64")
+    returned = predicted * test[scope].map(spread).to_numpy(dtype="float64")
+
+    notes = {
+        "arm": arm,
+        "scope": scope,
+        "train_rows": len(train),
+        "train_rows_usable": int(train_usable.sum()),
+        "validation_rows": len(validation),
+        "epochs_run": int(best_epoch),
+        "best_validation_mse": None if best_loss == float("inf") else best_loss,
+        "scopes_without_spread": int(spread.isna().sum()),
+        "test_rows_without_a_scale": int(
+            test[scope].map(spread).isna().sum()
+        ),
+        "parameters": int(sum(parameter.numel() for parameter in model.parameters())),
+        **{f"vocabulary_{name}": size for name, size in vocabularies.sizes().items()},
+        **{f"test_{name}": value for name, value in test_features.coverage.items()},
+    }
+    _logger.info("Arm %s: %s", arm, notes)
+    return ArmPrediction(
+        name=arm, predicted=pd.Series(returned, index=test.index), notes=notes
+    )
+
+
+def hyperparameters_from(**overrides) -> Hyperparameters:
+    """``DEFAULT_HYPERPARAMETERS`` with the named fields changed.
+
+    Used by the tests to shrink a model to something a second of CPU can fit,
+    and by the runner's ``--epochs`` so that a smoke run is possible without
+    editing the defaults the real run used.
+    """
+    return replace(DEFAULT_HYPERPARAMETERS, **overrides)
