@@ -109,17 +109,32 @@ class Hyperparameters:
     training stops when the inner validation stops improving for ``patience``
     epochs and the best weights are restored.
 
-    ``batch_size`` and ``learning_rate`` were chosen on the **inner
+    Two values were chosen rather than assumed, both on the **inner
     validation** of one training fold -- fold 0 of the scaffold split, whose
-    3,931 test rows were not read -- because the first value tried was slow
-    rather than wrong and a model given too few optimiser steps would have
-    lost the comparison for a reason that has nothing to do with the graph.
-    The four configurations tried, by inner-validation MSE after early
-    stopping: 512 at 3e-3 and 4,096 at 1e-2 were worse than both of the
-    entries below, 4,096 at 6e-3 reached 0.4465 in 44 epochs at 2.4 s an
-    epoch, and 2,048 at 4e-3 reached 0.4026 in 42 epochs at 3.5 s an epoch.
-    The last is what is set here. No test row entered that choice, and no
-    hyperparameter was changed after a test figure was computed.
+    3,931 test rows were never read -- because a model given too few optimiser
+    steps would lose the comparison for a reason that has nothing to do with
+    the graph. Two probes were run, and the first one's figures are worthless:
+    it predates the inner-validation fix, so its slice held rows whose two
+    compounds sat in different folds. Under it 512 at 3e-3 and 4,096 at 1e-2
+    were worse than the rest, 4,096 at 6e-3 reached 0.4465 in 44 epochs, and
+    2,048 at 4e-3 reached 0.4026 in 42. Those numbers are recorded here only so
+    that nobody re-derives them and believes them.
+
+    The second probe, on the same fold cut properly, found six configurations
+    that all bottom out at **epoch 1**, with inner-validation MSE between
+    1.0372 and 1.0518 on a target whose variance is 1 by construction: 2,048 at
+    4e-3 1.0518; 2,048 at 1e-3 1.0418; 512 at 1e-3 1.0460; 2,048 at 1e-3 with
+    ``dimension`` 32 and one round 1.0439; 2,048 at 1e-3 with
+    ``weight_decay`` 1e-3 and ``dropout`` 0.3 1.0408; 2,048 at 4e-4 with
+    ``dimension`` 32 and ``weight_decay`` 1e-3 1.0372. That spread is noise
+    rather than a ranking -- none of the six learned anything that transferred
+    across scaffolds -- so there was nothing to choose between them and the
+    values stayed as the first probe had left them. Shrinking the model does
+    not rescue the result, which is the point worth keeping: four of the six
+    configurations are smaller or more heavily regularised than this one.
+
+    No test row entered either probe, and no hyperparameter was changed after a
+    test figure was computed.
     """
 
     dimension: int = 64

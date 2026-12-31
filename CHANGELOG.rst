@@ -43,8 +43,18 @@ A model over the graph, in three arms
   rows sharing compounds with its training rows. No test row is involved, so
   nothing shows it but a test of the compound guarantee itself.
 - ``batch_size`` and ``learning_rate`` were chosen on the inner validation of
-  one training fold, whose test rows were not read, and are recorded with the
-  four configurations tried.
+  one training fold, whose test rows were never read. Both probes are recorded
+  on ``Hyperparameters``, including the first one's figures being worthless --
+  it predates the fix above -- and the second's six configurations all bottoming
+  out at the first epoch.
+- **The result is negative, per endpoint, with the test-set size beside every
+  figure.** No arm beats the fragment-pair mean on any endpoint where that mean
+  beats the global mean: eight such endpoints on the scaffold split, 10,497
+  rows, none beaten. Pooling the assays of an endpoint does help the model
+  (19 of 33 endpoints, 12,687 of 16,826 rows), and the assay covariate helps
+  less than pooling does. A control test fits a target the graph fully
+  determines, so the flat validation curve is a generalisation failure rather
+  than a broken model.
 
 A machine-learning layer, with its baselines
 --------------------------------------------

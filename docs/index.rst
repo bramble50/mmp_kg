@@ -1854,11 +1854,27 @@ beaten, and where it is beaten the global mean beats it too, which is a
 description of regression to the mean rather than of a model that learned
 chemistry.
 
-The document split says the same more bluntly. Of the four endpoints a pooled
-arm could answer, a graph arm beats the pooled fragment-pair mean on two
-(11,186 rows) and the pooled global mean on one (1,976 of 18,005), and on the
-one endpoint where the pooled rule mean beats the pooled global mean it is not
-beaten.
+The document split says the same more bluntly, and costs the model most of the
+set to say it. Of the four endpoints a pooled arm answered, three can be
+compared like for like -- the arms answered the same rows -- and on those three
+a graph arm beats both means on exactly one, ``solubility|ug.ml-1|(unknown)``
+at 0.5634 against 0.5702 and 0.5832, on 1,976 rows. On the one endpoint where
+the pooled rule mean beats the pooled global mean, ``solubility|nm|(unknown)``
+on 6,403 rows, no arm beats either. The fourth,
+``inhibition|%|homo sapiens``, is not a comparison at all: the means answered
+416 rows there and the arms 145, so the figures stand over different rows and
+the table shows both counts rather than inviting the subtraction.
+
+The coverage behind that is the second half of the document split's answer. A
+pooled arm answered 17,734 of the split's 57,241 scored rows, against 21,891
+for the pooled means, because the model declines a row whose endpoint had no
+spread in that fold's training rows: 39,507 rows over the five folds. The mean
+of a constant training slice is still that constant, so a mean answers where
+the model will not, and the model will not because the standardised target it
+was trained on does not exist there -- a nought spread is not a small spread.
+That is a limitation of standardising by the training spread, recorded here
+rather than papered over by returning the training mean under a model's
+name.
 
 **Pooling the assays of an endpoint helps the model, and hurts the rule mean.**
 ``gnn (endpoint)`` has the lower MAE than ``gnn (assay)`` on 19 of 33
