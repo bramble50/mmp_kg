@@ -42,6 +42,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -235,8 +236,12 @@ def predictions_of(results: dict, path: Path, split: str) -> pd.DataFrame:
     silently answering for it. Reusing one output path for a single split is
     the ordinary way to arrive there.
 
-    So: the split must be in the JSON, and the CSV must hold the number of rows
-    that split recorded as scored.
+    So: the split must be in the JSON, the CSV must carry the digest that split
+    recorded, and -- for a JSON from before digests were recorded -- it must at
+    least hold the number of rows that split recorded as scored. A row count is
+    the weaker check by a long way: the default and sensitivity runs cover the
+    same folds, so their predictions files match row for row in length and
+    differ only in the numbers, and one can stand in for the other unnoticed.
     """
     splits = {entry.get("split"): entry for entry in results.get("splits", [])}
     if split not in splits:
@@ -248,6 +253,15 @@ def predictions_of(results: dict, path: Path, split: str) -> pd.DataFrame:
     predictions = path.with_suffix(f".{split}.predictions.csv.gz")
     if not predictions.exists():
         raise SystemExit(f"{predictions} is missing; the run wrote no predictions there.")
+    recorded = splits[split].get("predictions_sha256")
+    if recorded is not None:
+        digest = hashlib.sha256(predictions.read_bytes()).hexdigest()
+        if digest != recorded:
+            raise SystemExit(
+                f"{predictions} has digest {digest[:12]} where {path} records "
+                f"{str(recorded)[:12]} for the {split} split. The predictions "
+                "are not the ones this run wrote."
+            )
     frame = pd.read_csv(predictions)
     scored = splits[split].get("rows_scored")
     if scored is not None and len(frame) != scored:
@@ -255,6 +269,13 @@ def predictions_of(results: dict, path: Path, split: str) -> pd.DataFrame:
             f"{predictions} holds {len(frame)} rows where {path} records "
             f"{scored} scored for the {split} split. The two are from "
             "different runs."
+        )
+    if recorded is None:
+        print(
+            f"warning: {path} records no digest for the {split} split, so the "
+            f"predictions are checked by row count alone ({len(frame)} rows). "
+            "A file of the same length from another run would pass.",
+            file=sys.stderr,
         )
     return frame
 

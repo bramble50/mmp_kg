@@ -38,6 +38,7 @@ every arm's prediction for every scored row.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import sys
@@ -270,6 +271,19 @@ def run_split(
     }
 
 
+def _digest_of(path: Path) -> str:
+    """The SHA-256 of a file, read in blocks rather than whole.
+
+    A predictions file is tens of megabytes; this runs on four cores and 15 GiB
+    with a graph export already in memory.
+    """
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def _json_safe(value):
     """Nonfinite floats as null, numpy scalars as Python ones.
 
@@ -434,15 +448,30 @@ def main(argv: list[str] | None = None) -> int:
             for result in results
         ],
     }
+    # The predictions are written before the summary that vouches for them, and
+    # each one's digest goes into that summary. Writing the summary first left a
+    # window -- an interruption, or a second run over the same output path -- in
+    # which a complete-looking JSON sat beside another run's predictions. A row
+    # count does not close it: the default and sensitivity runs share folds, so
+    # their files match in length row for row and differ only in the numbers.
+    digests: dict[str, str] = {}
+    for result in results:
+        path = args.output.with_suffix(f".{result['split']}.predictions.csv.gz")
+        result["_scored"].to_csv(path, index=True, compression="gzip")
+        digests[result["split"]] = _digest_of(path)
+        _logger.info(
+            "wrote %s (%d rows, sha256 %s)",
+            path,
+            len(result["_scored"]),
+            digests[result["split"]][:12],
+        )
+    for entry in payload["splits"]:
+        entry["predictions_sha256"] = digests.get(entry["split"])
+
     args.output.write_text(
         json.dumps(_json_safe(payload), indent=2, default=str, allow_nan=False),
         encoding="utf-8",
     )
-
-    for result in results:
-        path = args.output.with_suffix(f".{result['split']}.predictions.csv.gz")
-        result["_scored"].to_csv(path, index=True, compression="gzip")
-        _logger.info("wrote %s (%d rows)", path, len(result["_scored"]))
 
     for result in results:
         print(f"\n== {result['split']} split ==")

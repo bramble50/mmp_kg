@@ -8,7 +8,9 @@ against the previous bytes.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
+import json
 import sys
 from pathlib import Path
 
@@ -343,7 +345,7 @@ def test_one_independent_observation_has_no_interval_to_report(compare_arms):
     assert table["high"].isna().all()
 
 
-def test_the_resample_matrix_is_generated_in_batches(compare_arms):
+def test_the_resample_matrix_is_generated_in_batches(compare_arms, monkeypatch):
     """Memory, and the figures that must not change because of it.
 
     The whole ``(resamples, groups)`` index matrix and the two arrays indexed
@@ -357,8 +359,8 @@ def test_the_resample_matrix_is_generated_in_batches(compare_arms):
     whole = compare_arms._bootstrap_means(
         totals, sizes, resamples=997, seed=7, batch=10_000_000
     )
-    # 7 groups per batch of 35 index values, so 997 resamples is 142 batches
-    # and a last batch of 3.
+    # 5 groups per resample, so a batch of 35 index values takes 7 resamples at
+    # a time: 997 is 142 batches of 7 and a last batch of 3.
     batched = compare_arms._bootstrap_means(
         totals, sizes, resamples=997, seed=7, batch=35
     )
@@ -366,6 +368,34 @@ def test_the_resample_matrix_is_generated_in_batches(compare_arms):
     # The draws are one sequence from one seeded generator either way, so the
     # batched means are the unbatched means, in the same order.
     assert np.array_equal(whole, batched)
+
+    # And the batch is a bound on what is allocated, not only a loop. Asserting
+    # the two agree does not show that: a change making both calls unbatched
+    # keeps them equal. So watch the sizes actually asked for.
+    asked: list[int] = []
+
+    class Recording:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def integers(self, *args, size=None, **kwargs):
+            asked.append(int(np.prod(size)) if size is not None else 1)
+            return self._inner.integers(*args, size=size, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    real = np.random.default_rng
+    monkeypatch.setattr(
+        compare_arms.np.random, "default_rng", lambda seed=None: Recording(real(seed))
+    )
+    again = compare_arms._bootstrap_means(
+        totals, sizes, resamples=997, seed=7, batch=35
+    )
+    assert np.array_equal(again, batched)
+    assert asked, "the generator was never asked for draws"
+    assert max(asked) <= 35, f"one draw asked for {max(asked)} index values, over the batch"
+    assert len(asked) == 143
 
 
 def test_a_predictions_file_from_another_run_is_refused(compare_arms, tmp_path):
@@ -400,3 +430,79 @@ def test_a_predictions_file_from_another_run_is_refused(compare_arms, tmp_path):
         {"splits": [{"split": "document", "rows_scored": 1}]}, results, "document"
     )
     assert len(frame) == 1
+
+
+def test_a_same_length_predictions_file_from_another_run_is_refused(
+    compare_arms, tmp_path
+):
+    """The row count does not bind the numbers, and these runs share folds.
+
+    The default run and the sensitivity run cover the same five folds of the
+    same split, so their predictions files match row for row in length and
+    differ only in the predictions. Swapping one for the other left every
+    guard satisfied and every reported figure wrong -- the owner's case was a
+    301-row file of MAE 0.0332 answering for a 301-row summary of MAE 99.
+    """
+    rows = 301
+    frame = pd.DataFrame(
+        {
+            "endpoint_key": ["e1"] * rows,
+            "delta": np.zeros(rows),
+            "from_id": np.arange(rows),
+            "to_id": np.arange(rows) + rows,
+            "pred_gnn_endpoint": np.full(rows, 0.0332),
+            "pred_fragment_pair_mean": np.zeros(rows),
+        }
+    )
+    other = frame.assign(pred_gnn_endpoint=np.full(rows, 99.0))
+
+    results = tmp_path / "experiment.json"
+    predictions = tmp_path / "experiment.scaffold.predictions.csv.gz"
+    frame.to_csv(predictions, index=True, compression="gzip")
+    digest = hashlib.sha256(predictions.read_bytes()).hexdigest()
+    summary = {
+        "splits": [
+            {
+                "split": "scaffold",
+                "rows_scored": rows,
+                "predictions_sha256": digest,
+            }
+        ]
+    }
+    results.write_text(json.dumps(summary), encoding="utf-8")
+
+    # The file the run wrote passes.
+    kept = compare_arms.predictions_of(summary, results, "scaffold")
+    assert len(kept) == rows
+
+    # The other run's file, of exactly the same length, does not.
+    other.to_csv(predictions, index=True, compression="gzip")
+    assert len(pd.read_csv(predictions)) == rows
+    with pytest.raises(SystemExit, match="not the ones this run wrote"):
+        compare_arms.predictions_of(summary, results, "scaffold")
+
+
+def test_a_run_records_the_digest_of_what_it_wrote(tmp_path):
+    """The digest the runner records is the digest of the file on disk.
+
+    Read in blocks, because a predictions file is tens of megabytes and the run
+    already holds a graph export in memory. The ordering -- predictions first,
+    then the summary that carries their digests -- is not asserted here: it
+    could only be reached through ``main``, which starts a real run, so it is
+    checked instead against the JSON and CSV of the reported run, where the
+    recorded digest has to match the file beside it.
+    """
+    path = ROOT / "tools" / "run_ml_experiment.py"
+    spec = importlib.util.spec_from_file_location("_tools_runner_digest", path)
+    runner = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(runner)
+
+    target = tmp_path / "x.csv.gz"
+    pd.DataFrame({"a": range(3)}).to_csv(target, index=False, compression="gzip")
+    assert runner._digest_of(target) == hashlib.sha256(target.read_bytes()).hexdigest()
+
+    # Blocks, not the whole file: a short file and a long one both answer.
+    big = tmp_path / "big.bin"
+    big.write_bytes(b"x" * (3 << 20))
+    assert runner._digest_of(big) == hashlib.sha256(big.read_bytes()).hexdigest()
