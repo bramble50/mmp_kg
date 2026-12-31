@@ -71,26 +71,43 @@ A model over the graph, in three arms
   compound carry its measurement error and its fragments into their own error:
   one endpoint's 1,122 rows are 9 such components. Endpoints below twenty
   components are set aside rather than shown with an interval that resolves
-  nothing.
+  nothing, a single independent observation gets no interval rather than one of
+  width nought, the resample matrix is generated in bounded batches (1.5 GiB in
+  one allocation at the sizes reported here), and the predictions file is bound
+  to the run that wrote it, so a stale CSV beside a reused output path cannot
+  answer for a split the JSON never mentions.
 - **New** ``--batch-size`` and ``--learning-rate`` on the runner. The batch
   size and learning rate were chosen once on fold 0's inner validation slice,
   which is fold 1's test rows -- 2,687 of the scaffold split's 16,827 scored
   rows -- so a reader is entitled to see the conclusion under another
   configuration. Per fold the selection is clean: a fold's epoch count is
   chosen on another fold's rows and never its own.
+- **An unknown token contributes nothing after the rounds, not only before.**
+  Zeroing the embedding was not enough: index nought has no incident edge, so
+  both of its pooled neighbourhoods are nought and the round's update sees an
+  all-nought input, which a biased ``nn.Linear`` sends to ``relu(bias)``. That
+  was one arbitrary vector shared by every unknown token and compounded each
+  round -- on the document split, standing in for every held-out constant. The
+  slot is masked back to nought after each round.
+- **Coverage follows the endpoint column it was given.** It read
+  ``pairs["endpoint_key"]`` whatever ``endpoint_column`` said, so a frame with
+  a different endpoint column reported the share of a column the indices never
+  came from, or raised where the default column was absent. Both shares now
+  come from the indices already computed.
 - **The result is negative, per endpoint, with the test-set size beside every
   figure.** No graph arm beats the fragment-pair mean on a single endpoint
   where the difference can be told from noise. A graph arm has the lower MAE on
-  23 of 33 endpoints; of the 17 endpoints carrying twenty or more independent
-  components, not one has an interval wholly favouring an arm, and seven --
-  holding 10,421 of the scaffold split's 16,826 scored rows, the four largest
+  22 of 33 endpoints; of the 17 endpoints carrying twenty or more independent
+  components, not one has an interval wholly favouring an arm, and six --
+  holding 10,358 of the scaffold split's 16,826 scored rows, the three largest
   among them -- have one wholly against. Pooling the assays of an endpoint is a
-  wash, if anything a small loss, and the assay covariate is worth little and
-  not nothing: clear for it on three small endpoints of the scaffold split, and
-  on the document split not distinguishable at all, which is what a 94% unseen
-  share of held-out assays predicts. A control test fits a target the graph
-  fully determines, so the flat validation curve is a generalisation failure
-  rather than a broken model.
+  wash: clear for it on two endpoints (1,005 rows) and against it on four
+  (2,159). The assay covariate is worth little where it can be read at all --
+  clear for it on three small scaffold-split endpoints and against on one --
+  and on the document split its one clear endpoint is an architecture
+  difference, since 94% of held-out assays there are unseen. A control test
+  fits a target the graph fully determines, so the flat validation curve is a
+  generalisation failure rather than a broken model.
 
 A machine-learning layer, with its baselines
 --------------------------------------------
