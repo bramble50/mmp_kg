@@ -108,10 +108,24 @@ class Hyperparameters:
     epochs and the best weights are restored.
 
     Two values were chosen rather than assumed, both on the **inner
-    validation** of one training fold -- fold 0 of the scaffold split, whose
-    3,931 test rows were never read -- because a model given too few optimiser
-    steps would lose the comparison for a reason that has nothing to do with
-    the graph. Two probes were run, and the first one's figures are worthless:
+    validation** of one training fold -- fold 0 of the scaffold split --
+    because a model given too few optimiser steps would lose the comparison for
+    a reason that has nothing to do with the graph.
+
+    That slice is not fold 0's test rows, and it is not nothing either: it is
+    **fold 1's** test rows -- 2,687 of the scaffold split's 16,827 scored rows,
+    the same 2,687 the run logs as fold 0's ``validation_rows`` and fold 1's
+    test count --
+    which these two values were then used to predict. Per fold the selection is
+    clean -- the epoch count for a fold is chosen on another fold's rows and
+    never on its own, so no row is predicted by a model whose own selection saw
+    it -- but these two were chosen once and applied to every fold, so for fold
+    1 they were informed by the rows they went on to predict. The honest fix is
+    to select them inside each outer training set; it costs a run per
+    configuration per fold, and it is not what produced the figures reported
+    here. What is reported instead is a sensitivity run at the other end of the
+    probe's range (``--batch-size 4096 --learning-rate 6e-3``), so that a
+    reader can see what the conclusion does when these two values change. Two probes were run, and the first one's figures are worthless:
     it predates the inner-validation fix, so its slice held rows whose two
     compounds sat in different folds. Under it 512 at 3e-3 and 4,096 at 1e-2
     were worse than the rest, 4,096 at 6e-3 reached 0.4465 in 44 epochs, and
@@ -131,8 +145,7 @@ class Hyperparameters:
     not rescue the result, which is the point worth keeping: four of the six
     configurations are smaller or more heavily regularised than this one.
 
-    No test row entered either probe, and no hyperparameter was changed after a
-    test figure was computed.
+    No hyperparameter was changed after a test figure was computed.
     """
 
     dimension: int = 64

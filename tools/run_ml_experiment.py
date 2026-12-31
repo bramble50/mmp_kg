@@ -91,9 +91,17 @@ def inner_validation(
     neither, so it stays in the inner training rows while one of its compounds
     appears in the validation slice. The model then stops on rows sharing
     compounds with the rows it trained on, which stops it later than it should
-    and flatters it. No test row is involved either way, which is why nothing
-    would have shown it; ``tests/test_ml_experiment.py`` asserts the compound
-    guarantee rather than the fold arithmetic for that reason.
+    and flatters it. The outer fold's **own** test rows are not
+    involved either way, which is why nothing would have shown it;
+    ``tests/test_ml_experiment.py`` asserts the compound guarantee rather than
+    the fold arithmetic for that reason.
+
+    What the slice *is*, though, is another outer fold's test rows: fold
+    ``(f + 1) % n`` is held out when its own turn comes. Nothing a fold selects
+    here touches the rows that fold is scored on, so no row is predicted by a
+    model whose own selection saw it -- but a hyperparameter chosen **once** on
+    one fold's slice and then used for every fold is a different matter. See
+    :class:`mmp_kg.ml.gnn.Hyperparameters`, which records which two were.
     """
     if train.empty:
         return train, train
@@ -317,6 +325,16 @@ def main(argv: list[str] | None = None) -> int:
              "figure it produces.",
     )
     parser.add_argument(
+        "--batch-size", type=_positive, default=None,
+        help="Override the fixed batch size. For a sensitivity run: the fixed "
+             "value was chosen on one fold's inner validation, so a reader is "
+             "entitled to ask what the conclusion looks like under another.",
+    )
+    parser.add_argument(
+        "--learning-rate", type=float, default=None,
+        help="Override the fixed learning rate; see --batch-size.",
+    )
+    parser.add_argument(
         "--document-key", default=None,
         help="Which build to read, where the database holds more than one.",
     )
@@ -332,10 +350,19 @@ def main(argv: list[str] | None = None) -> int:
 
     from mmp_kg.ml import gnn
 
+    overrides = {
+        name: value
+        for name, value in (
+            ("epochs", args.epochs),
+            ("batch_size", args.batch_size),
+            ("learning_rate", args.learning_rate),
+        )
+        if value is not None
+    }
+    if args.learning_rate is not None and args.learning_rate <= 0:
+        parser.error(f"--learning-rate must be above nought, not {args.learning_rate}")
     hyperparameters = (
-        gnn.hyperparameters_from(epochs=args.epochs)
-        if args.epochs is not None
-        else gnn.DEFAULT_HYPERPARAMETERS
+        gnn.hyperparameters_from(**overrides) if overrides else gnn.DEFAULT_HYPERPARAMETERS
     )
 
     settings = Settings()

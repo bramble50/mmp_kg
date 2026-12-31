@@ -29,10 +29,18 @@ def compare_arms():
     return module
 
 
-def _frame(delta, left, right, endpoint="e1"):
+def _frame(delta, left, right, endpoint="e1", *, shared=False):
+    """Rows of one endpoint, each pair on its own two compounds by default.
+
+    ``shared=True`` instead puts every row on one compound, which makes the
+    whole endpoint a single component of the compound-sharing graph.
+    """
+    count = len(delta)
     return pd.DataFrame(
         {
             "endpoint_key": endpoint,
+            "from_id": ["C0"] * count if shared else [f"A{i}" for i in range(count)],
+            "to_id": ["C1"] * count if shared else [f"B{i}" for i in range(count)],
             "delta": delta,
             "pred_gnn_endpoint": left,
             "pred_fragment_pair_mean": right,
@@ -147,7 +155,119 @@ def test_an_endpoint_with_no_shared_rows_is_left_out_rather_than_scored(compare_
     result = compare_arms.paired_difference(
         frame, "gnn (endpoint)", "fragment_pair_mean", resamples=200, seed=0
     )
-    assert result == {"n": 0, "difference": None, "low": None, "high": None}
+    assert result == {
+        "n": 0, "groups": 0, "difference": None, "low": None, "high": None
+    }
     assert compare_arms.compare(
         frame, ["gnn (endpoint)"], "fragment_pair_mean", resamples=200, seed=0
     ).empty
+
+
+def test_rows_sharing_a_compound_are_one_group(compare_arms):
+    """The dependence the interval has to respect.
+
+    Pairs built from one compound carry that compound's measurement error and
+    its fragments into their own error, so their errors move together. The
+    grouping follows chains: A-B and B-C share B, so A-B, B-C and anything
+    reached from them are one group however long the chain.
+    """
+    frame = pd.DataFrame(
+        {
+            "from_id": ["A", "B", "C", "X", "P"],
+            "to_id": ["B", "C", "D", "Y", "Q"],
+        }
+    )
+    groups = compare_arms.compound_components(frame)
+    assert len(groups) == 5
+    # A-B, B-C and C-D are one chain; X-Y and P-Q are separate.
+    assert groups[0] == groups[1] == groups[2]
+    assert groups[3] != groups[0]
+    assert groups[4] not in {groups[0], groups[3]}
+    assert len(set(groups)) == 3
+
+
+def test_a_dependent_endpoint_gets_a_wider_interval_than_an_independent_one(
+    compare_arms,
+):
+    """The whole reason the unit is a group and not a row.
+
+    The same 60 errors, with the same mean, resampled two ways: as 60
+    independent pairs, and as 60 pairs that all share one compound. The second
+    is one observation repeated, not sixty, and the interval has to say so.
+    """
+    generator = np.random.default_rng(0)
+    delta = np.zeros(60)
+    noise = generator.normal(0.0, 1.0, 60)
+    left, right = np.abs(noise) + 0.1, np.abs(noise)
+
+    independent = compare_arms.paired_difference(
+        _frame(delta, left, right),
+        "gnn (endpoint)", "fragment_pair_mean", resamples=4000, seed=0,
+    )
+    dependent = compare_arms.paired_difference(
+        _frame(delta, left, right, shared=True),
+        "gnn (endpoint)", "fragment_pair_mean", resamples=4000, seed=0,
+    )
+
+    assert independent["groups"] == 60
+    assert dependent["groups"] == 1
+    assert independent["difference"] == pytest.approx(dependent["difference"])
+    # One group resampled with replacement is always the same group, so the
+    # interval collapses onto the point estimate: nothing is being estimated.
+    assert dependent["low"] == pytest.approx(dependent["high"])
+    assert independent["low"] < independent["high"]
+
+
+def test_resampling_rows_understates_the_uncertainty(compare_arms):
+    """What ``--cluster rows`` is kept for, and what it costs.
+
+    Forty rows in four groups of ten, each group carrying its own offset. Row
+    resampling treats the forty as forty observations and gives an interval far
+    tighter than the four groups support.
+    """
+    offsets = np.repeat([-1.0, -0.5, 0.5, 1.0], 10)
+    frame = pd.DataFrame(
+        {
+            "endpoint_key": "e1",
+            "from_id": np.repeat([f"G{i}" for i in range(4)], 10),
+            "to_id": [f"T{i}" for i in range(40)],
+            "delta": np.zeros(40),
+            "pred_gnn_endpoint": np.abs(offsets),
+            "pred_fragment_pair_mean": 0.0,
+        }
+    )
+    by_row = compare_arms.paired_difference(
+        frame, "gnn (endpoint)", "fragment_pair_mean",
+        resamples=4000, seed=0, cluster="rows",
+    )
+    by_group = compare_arms.paired_difference(
+        frame, "gnn (endpoint)", "fragment_pair_mean",
+        resamples=4000, seed=0, cluster="compounds",
+    )
+    assert by_row["groups"] == 40
+    assert by_group["groups"] == 4
+    assert (by_group["high"] - by_group["low"]) > 2 * (by_row["high"] - by_row["low"])
+
+
+def test_an_endpoint_of_too_few_groups_is_set_aside(compare_arms):
+    """A bootstrap over a handful of units is not evidence, and is not shown."""
+    delta = np.zeros(30)
+    frame = _frame(delta, np.full(30, 0.5), np.zeros(30), shared=True)
+    assert compare_arms.compare(
+        frame, ["gnn (endpoint)"], "fragment_pair_mean",
+        resamples=200, seed=0, min_groups=20,
+    ).empty
+    kept = compare_arms.compare(
+        frame, ["gnn (endpoint)"], "fragment_pair_mean",
+        resamples=200, seed=0, min_groups=1,
+    )
+    assert list(kept["groups"]) == [1]
+
+
+def test_an_unknown_cluster_unit_is_refused_rather_than_guessed(compare_arms):
+    frame = _frame(np.zeros(4), np.full(4, 0.5), np.zeros(4))
+    with pytest.raises(ValueError, match="cluster must be"):
+        compare_arms.paired_difference(
+            frame, "gnn (endpoint)", "fragment_pair_mean",
+            resamples=10, seed=0, cluster="scaffolds",
+        )

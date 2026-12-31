@@ -13,6 +13,26 @@ arms answered, with a bootstrap interval for its mean. Paired because the two
 arms answer the same rows and the rows differ enormously among themselves --
 the pairing removes that variance and leaves the difference between the arms.
 
+**The rows are not independent, and the resampling says so.** Matched pairs
+share compounds: every pair built from one compound carries that compound's
+measurement error and that compound's fragments into its own error, so the
+errors of the pairs around a well-measured compound move together. Resampling
+rows one at a time would count each of them as a fresh observation and make the
+interval narrower than the evidence warrants -- which is the direction that
+turns noise into a result. The unit resampled here is instead a **component of
+the compound-sharing graph**: rows are joined when they share a compound, the
+components are the groups that share no compound with each other, and whole
+components are drawn with replacement. ``--cluster rows`` asks for the
+row-level resampling, for comparison only.
+
+**And a resample over very few components settles nothing.** On this build one
+endpoint's 1,122 rows fall into 9 components, and a bootstrap over 9 units has
+no resolution to speak of -- with components of wildly unequal size the
+interval can even come out narrower than the row-level one, because whether the
+few big components were drawn is most of the variation. So the component count
+is reported for every comparison, and ``--min-groups`` (20 by default) leaves
+out the endpoints where the interval would be an invitation to over-read it.
+
 Usage::
 
     python tools/compare_arms.py experiment.json --split scaffold \\
@@ -41,6 +61,39 @@ def column_of(arm: str) -> str:
     return f"pred_{name}"
 
 
+def compound_components(frame: pd.DataFrame) -> np.ndarray:
+    """Group the rows into sets that share no compound with each other.
+
+    Two rows are in the same group when they name a compound in common, or are
+    joined through a chain of such rows -- the connected components of the graph
+    whose vertices are compounds and whose edges are the pairs. Within a group
+    the errors may move together; between groups they share no measurement and
+    no fragment drawn from a shared compound.
+
+    Union-find over ``from_id`` and ``to_id``, which is linear in the rows for
+    every practical purpose and needs no graph library.
+    """
+    parent: dict[str, str] = {}
+
+    def find(node: str) -> str:
+        root = node
+        while parent.setdefault(root, root) != root:
+            root = parent[root]
+        while parent[node] != root:  # Path compression, so a chain stays cheap.
+            parent[node], node = root, parent[node]
+        return root
+
+    left = frame["from_id"].astype("string").to_numpy()
+    right = frame["to_id"].astype("string").to_numpy()
+    for one, other in zip(left, right, strict=True):
+        a, b = find(one), find(other)
+        if a != b:
+            parent[a] = b
+    roots = [find(one) for one in left]
+    numbering = {root: index for index, root in enumerate(dict.fromkeys(roots))}
+    return np.array([numbering[root] for root in roots], dtype="int64")
+
+
 def paired_difference(
     frame: pd.DataFrame,
     arm: str,
@@ -48,27 +101,51 @@ def paired_difference(
     *,
     resamples: int,
     seed: int,
+    cluster: str = "compounds",
 ) -> dict:
     """One endpoint's paired comparison of ``arm`` against ``against``.
 
     The returned ``difference`` is ``arm``'s mean absolute error minus the
     other's, so a negative figure favours ``arm``. ``low`` and ``high`` are the
-    2.5th and 97.5th percentiles of that mean over bootstrap resamples of the
-    rows; an interval holding nought means the rows do not distinguish the two
-    arms.
+    2.5th and 97.5th percentiles of that mean over bootstrap resamples; an
+    interval holding nought means the rows do not distinguish the two arms.
+
+    ``cluster`` is what gets resampled: ``compounds`` draws whole components of
+    the compound-sharing graph, which is the honest unit because rows built
+    from one compound are not independent of each other, and ``rows`` draws
+    rows, which understates the uncertainty by as much as that dependence is
+    worth. ``groups`` reports how many components the rows fell into.
     """
     left, right = column_of(arm), column_of(against)
     both = frame[frame[left].notna() & frame[right].notna()]
     if both.empty:
-        return {"n": 0, "difference": None, "low": None, "high": None}
+        return {"n": 0, "groups": 0, "difference": None, "low": None, "high": None}
 
     error = (both[left] - both["delta"]).abs() - (both[right] - both["delta"]).abs()
     values = error.to_numpy(dtype="float64")
     generator = np.random.default_rng(seed)
-    draws = generator.integers(0, len(values), size=(resamples, len(values)))
-    means = values[draws].mean(axis=1)
+    if cluster == "rows":
+        groups = len(values)
+        draws = generator.integers(0, len(values), size=(resamples, len(values)))
+        means = values[draws].mean(axis=1)
+    elif cluster == "compounds":
+        membership = compound_components(both)
+        order = np.argsort(membership, kind="stable")
+        sizes = np.bincount(membership)
+        groups = len(sizes)
+        # The rows of each component, laid end to end, so a drawn component is
+        # a slice: its total error and its row count both come from one lookup.
+        starts = np.concatenate([[0], np.cumsum(sizes)])
+        totals = np.add.reduceat(values[order], starts[:-1])
+        draws = generator.integers(0, groups, size=(resamples, groups))
+        # A cluster resample draws as many components as there are, so the row
+        # count varies between resamples and the mean must be weighted by it.
+        means = totals[draws].sum(axis=1) / sizes[draws].sum(axis=1)
+    else:
+        raise ValueError(f"cluster must be 'compounds' or 'rows', not {cluster!r}")
     return {
         "n": len(values),
+        "groups": int(groups),
         "difference": float(values.mean()),
         "low": float(np.percentile(means, 2.5)),
         "high": float(np.percentile(means, 97.5)),
@@ -83,15 +160,22 @@ def compare(
     resamples: int = 10000,
     seed: int = 0,
     minimum: int = 1,
+    cluster: str = "compounds",
+    min_groups: int = 1,
 ) -> pd.DataFrame:
-    """One row per (endpoint, arm), largest endpoint first."""
+    """One row per (endpoint, arm), largest endpoint first.
+
+    An endpoint whose rows fall into fewer than ``min_groups`` independent
+    components is left out: its interval would be a bootstrap over a handful of
+    units, which says less than the count of units does.
+    """
     rows = []
     for endpoint, group in frame.groupby("endpoint_key", sort=False):
         for arm in arms:
             result = paired_difference(
-                group, arm, against, resamples=resamples, seed=seed
+                group, arm, against, resamples=resamples, seed=seed, cluster=cluster
             )
-            if result["n"] < minimum:
+            if result["n"] < minimum or result["groups"] < min_groups:
                 continue
             rows.append({"endpoint_key": endpoint, "arm": arm, "against": against, **result})
     table = pd.DataFrame(rows)
@@ -118,6 +202,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--min-n", type=int, default=1, help="Skip endpoints with fewer shared rows."
     )
+    parser.add_argument(
+        "--min-groups", type=int, default=20,
+        help="Skip endpoints whose rows fall into fewer independent components "
+        "than this: a bootstrap over a handful of units resolves nothing.",
+    )
+    parser.add_argument(
+        "--cluster", default="compounds", choices=("compounds", "rows"),
+        help="What the bootstrap resamples: components of the compound-sharing "
+        "graph (the default, and the honest unit) or rows.",
+    )
     args = parser.parse_args(argv)
 
     json.loads(args.results.read_text(encoding="utf-8"))
@@ -130,6 +224,8 @@ def main(argv: list[str] | None = None) -> int:
         resamples=args.resamples,
         seed=args.seed,
         minimum=args.min_n,
+        cluster=args.cluster,
+        min_groups=args.min_groups,
     )
     if table.empty:
         print("no endpoint had rows both arms answered", file=sys.stderr)
