@@ -72,10 +72,20 @@ A model over the graph, in three arms
   one endpoint's 1,122 rows are 9 such components. Endpoints below twenty
   components are set aside rather than shown with an interval that resolves
   nothing, a single independent observation gets no interval rather than one of
-  width nought, the resample matrix is generated in bounded batches (1.5 GiB in
-  one allocation at the sizes reported here), and the predictions file is bound
-  to the run that wrote it, so a stale CSV beside a reused output path cannot
-  answer for a split the JSON never mentions.
+  width nought, and the resample matrix is generated in bounded batches (1.5 GiB
+  in one allocation at the sizes reported here).
+- **Each predictions file is bound to the run that wrote it, by digest.** The
+  file is written before the summary that vouches for it, the summary carries
+  its SHA-256, and the comparison verifies that digest before reading a row. A
+  row count is far too weak a check: the default and sensitivity runs cover the
+  same folds, so their files match row for row in length and differ only in the
+  predictions.
+- **The seed does not make the run reproducible, and the docs say by how much.**
+  Two runs of identical code at seed 0 agree on every baseline column to the bit
+  and differ on all three model columns, by a median of 0.005 in standardised
+  units, because four threads reduce the scatter-mean in whatever order they
+  finish in. Per-endpoint MAE moves by a median of 0.0010 and at most 0.059 (a
+  two-row endpoint); not one directional conclusion moves.
 - **New** ``--batch-size`` and ``--learning-rate`` on the runner. The batch
   size and learning rate were chosen once on fold 0's inner validation slice,
   which is fold 1's test rows -- 2,687 of the scaffold split's 16,827 scored

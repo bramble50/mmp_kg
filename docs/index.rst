@@ -1851,13 +1851,13 @@ scaffold split, 16827 rows scored
 ===================================== ==== ======== ============ ============= ============ ============= ====================== ======================= =========================== ============================ =================== ====================
 endpoint_key                          n    censored MAE (a) mean RMSE (a) mean MAE (b) rule RMSE (b) rule MAE (e) gnn, per assay RMSE (e) gnn, per assay MAE (f) gnn, pooled + assay RMSE (f) gnn, pooled + assay MAE (g) gnn, pooled RMSE (g) gnn, pooled
 ===================================== ==== ======== ============ ============= ============ ============= ====================== ======================= =========================== ============================ =================== ====================
-logd7.4|(unknown)|(unknown)           3868 0        0.8501       1.148         0.7926       1.113         0.8501                 1.145                   0.8583                      1.152                        0.8509              1.141
-ic50|nm|homo sapiens                  2581 0.05758  0.3895       0.5017        0.389        0.5072        0.4083                 0.525                   0.4009                      0.5125                       0.3935              0.5063
-solubility|nm|(unknown)               1909 0.001504 0.7065       0.9627        0.6763       0.929         0.7037                 0.9454                  0.6991                      0.9471                       0.7014              0.9479
-inhibition|%|mammarenavirus lassaense 1122 0        1.056        1.427         1.107        1.495         1.1                    1.409                   1.151                       1.459                        1.174               1.483
-ic50|nm|rattus norvegicus             854  0.0781   0.3796       0.4898        0.3812       0.4984        0.3932                 0.4966                  0.4064                      0.5166                       0.4141              0.5247
-ic50|nm|mus musculus                  829  0.003027 0.2874       0.3748        0.2908       0.3763        0.3088                 0.3989                  0.3021                      0.3886                       0.298               0.3881
-ppb|%|homo sapiens                    819  0        0.497        0.6676        0.4811       0.6679        0.5036                 0.6662                  0.4997                      0.6613                       0.4927              0.6512
+logd7.4|(unknown)|(unknown)           3868 0        0.8501       1.148         0.7926       1.113         0.8515                 1.146                   0.8569                      1.151                        0.85                1.14
+ic50|nm|homo sapiens                  2581 0.05758  0.3895       0.5017        0.389        0.5072        0.4087                 0.5253                  0.4001                      0.5116                       0.3938              0.507
+solubility|nm|(unknown)               1909 0.001504 0.7065       0.9627        0.6763       0.929         0.7031                 0.945                   0.6986                      0.9464                       0.7021              0.9492
+inhibition|%|mammarenavirus lassaense 1122 0        1.056        1.427         1.107        1.495         1.099                  1.409                   1.151                       1.46                         1.177               1.486
+ic50|nm|rattus norvegicus             854  0.0781   0.3796       0.4898        0.3812       0.4984        0.3947                 0.4983                  0.4063                      0.5168                       0.414               0.5247
+ic50|nm|mus musculus                  829  0.003027 0.2874       0.3748        0.2908       0.3763        0.3094                 0.3994                  0.3019                      0.3883                       0.2993              0.389
+ppb|%|homo sapiens                    819  0        0.497        0.6676        0.4811       0.6679        0.5024                 0.6629                  0.4985                      0.6592                       0.4926              0.6508
 ===================================== ==== ======== ============ ============= ============ ============= ====================== ======================= =========================== ============================ =================== ====================
 
 On the document split the per-assay arms answer almost nothing -- every property
@@ -1874,13 +1874,13 @@ document split, 57241 rows scored
 endpoint_key                          n     censored n (a) mean, pooled MAE (a) mean, pooled RMSE (a) mean, pooled n (b) rule, pooled MAE (b) rule, pooled RMSE (b) rule, pooled n (f) gnn, pooled + assay MAE (f) gnn, pooled + assay RMSE (f) gnn, pooled + assay n (g) gnn, pooled MAE (g) gnn, pooled RMSE (g) gnn, pooled
 ===================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ========================= =========================== ============================ ================= =================== ====================
 logd7.4|(unknown)|(unknown)           13421 0        0                                                             0                                                             0                                                                                  0
-ic50|nm|homo sapiens                  9210  0.05613  9210               0.3981               0.518                 9210               0.4081               0.5317                9210                      0.4198                      0.5401                       9210              0.4304              0.5523
-solubility|nm|(unknown)               6403  0.001425 6403               0.6989               0.934                 6403               0.6982               0.9315                6403                      0.7077                      0.9396                       6403              0.7064              0.9417
+ic50|nm|homo sapiens                  9210  0.05613  9210               0.3981               0.518                 9210               0.4081               0.5317                9210                      0.4199                      0.5402                       9210              0.4297              0.5516
+solubility|nm|(unknown)               6403  0.001425 6403               0.6989               0.934                 6403               0.6982               0.9315                6403                      0.7075                      0.9393                       6403              0.7066              0.942
 inhibition|%|mammarenavirus lassaense 3271  0        0                                                             0                                                             0                                                                                  0
 ic50|nm|mus musculus                  3128  0.002154 0                                                             0                                                             0                                                                                  0
 ic50|nm|rattus norvegicus             2982  0.0776   0                                                             0                                                             0                                                                                  0
 ppb|%|homo sapiens                    2433  0        0                                                             0                                                             0                                                                                  0
-permeability|nm s-1|(unknown)         2133  0        2133               0.3099               0.4476                2133               0.3099               0.4476                1                         0.0653                      0.0653                       1                 0.02168             0.02168
+permeability|nm s-1|(unknown)         2133  0        2133               0.3099               0.4476                2133               0.3099               0.4476                1                         0.0677                      0.0677                       1                 0.0202              0.0202
 ===================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ========================= =========================== ============================ ================= =================== ====================
 
 Lower is not the same as better
@@ -1919,23 +1919,32 @@ endpoint of a single shared row gets a point estimate and no interval at all,
 rather than the interval of width nought that resampling one unit produces.
 
 Among those 17, with a positive figure meaning the graph arm's error minus the
-fragment-pair mean's:
+fragment-pair mean's. The arm shown is the *best* of the three on that endpoint,
+which is the generous reading; the last column asks the separate question of
+whether **any** of the three is distinguishably worse:
 
-========================================== ===== ========== ============== ====================
-endpoint                                   n     components best graph arm 95% interval
-========================================== ===== ========== ============== ====================
-``logd7.4|(unknown)|(unknown)``            3,868 755        +0.0583        [+0.0318, +0.0867]
-``ic50|nm|homo sapiens``                   2,581 126        +0.0040        [+0.0001, +0.0233]
-``solubility|nm|(unknown)``                1,909 349        +0.0226        [+0.0024, +0.0426]
-``ic50|nm|rattus norvegicus``                854 80         +0.0108        [+0.0024, +0.0268]
-``ic50|nm|mus musculus``                     829 30         +0.0045        [-0.0167, +0.0538]
-``ppb|%|homo sapiens``                       819 261        +0.0068        [-0.0191, +0.0321]
-``solubility|ug.ml-1|(unknown)``             548 82         -0.0108        [-0.0326, +0.0094]
-========================================== ===== ========== ============== ====================
+=================================== ===== ========== ============== ==================== ==========
+endpoint                            n     components best arm       its 95% interval     any worse
+=================================== ===== ========== ============== ==================== ==========
+``logd7.4|(unknown)|(unknown)``     3,868 755        endpoint       [+0.0293, +0.0903]   yes
+``ic50|nm|homo sapiens``            2,581 126        endpoint       [-0.0076, +0.0219]   yes
+``solubility|nm|(unknown)``         1,909 349        endpoint+assay [+0.0014, +0.0428]   yes
+``ic50|nm|rattus norvegicus``         854 80         assay          [-0.0092, +0.0262]   yes
+``ic50|nm|mus musculus``              829 30         endpoint       [-0.0091, +0.0510]   no
+``ppb|%|homo sapiens``                819 261        endpoint       [-0.0161, +0.0376]   no
+``permeability|nm s-1|(unknown)``     598 65         endpoint+assay [-0.0042, +0.0189]   yes
+``solubility|ug.ml-1|(unknown)``      548 82         assay          [-0.0322, +0.0259]   yes
+=================================== ===== ========== ============== ==================== ==========
 
 **Not one of the 17 endpoints has an interval wholly below nought for any arm.**
 Six of them have an interval wholly above nought for at least one arm, holding
 10,358 rows between them -- the three largest endpoints of the split among them.
+On two of those six, holding 5,777 rows, it is the *best* arm whose interval is
+wholly above nought: ``logd7.4`` and ``solubility|nm``. On the other four the
+claim is the weaker one, that at least one of the three arms is distinguishably
+worse while the best is not distinguishable either way. Both counts are given
+because they answer different questions, and the stronger-sounding one is the
+weaker claim.
 
 The document split says the same, from the three endpoints of twenty components
 or more that a pooled arm answered: nothing clear for a pooled graph arm, and
@@ -1964,19 +1973,21 @@ The answer
 the difference can be told from noise.** It has the lower figure on 22 of 33
 endpoints, and on none of the 17 endpoints that carry enough independent
 chemistry to bootstrap is that difference distinguishable from nought. Where
-the difference *is* distinguishable it runs the other way, on six endpoints
-holding 10,358 of the split's 16,826 scored rows.
+the difference *is* distinguishable it runs the other way: on six endpoints
+holding 10,358 of the split's 16,826 scored rows at least one arm is
+distinguishably worse, and on two of those, holding 5,777 rows, so is the best
+arm.
 
 **Pooling the assays of an endpoint is a wash.** ``gnn (endpoint)`` has the
-lower MAE than ``gnn (assay)`` on 17 of 33 endpoints, 8,746 of 16,824 shared
+lower MAE than ``gnn (assay)`` on 18 of 33 endpoints, 12,618 of 16,824 shared
 rows -- and among the eligible endpoints the interval is clear for pooling on
-two (1,005 rows, both plasma-protein-binding endpoints) and against it on four
-(2,159 rows). On the document split pooling is nonetheless the only reason a
-model arm answers more than two rows.
+one (``ppb|%|rattus norvegicus``, 186 rows) and against it on four (2,159
+rows). On the document split pooling is nonetheless the only reason a model arm
+answers more than two rows.
 
 **The assay covariate is worth little on the split where it can be read.** On
 the scaffold split, where no held-out assay is unseen, ``gnn (endpoint +
-assay)`` is lower than ``gnn (endpoint)`` on 18 of 33 endpoints, with the
+assay)`` is lower than ``gnn (endpoint)`` on 19 of 33 endpoints, with the
 interval clear for it on three (816 rows: two clearance endpoints and
 ``permeability|nm s-1``) and against it on one (186 rows). On the document
 split it is clear for the covariate on ``ic50|nm|homo sapiens``'s 9,210 rows --
@@ -1990,6 +2001,34 @@ arm answered 2, because a model declines a row whose scope had no spread in
 that fold's training rows. A nought spread is not a small spread, and returning
 the training mean under a model's name would make the model look like a mean on
 exactly the rows where it knows nothing.
+
+The seed does not make the run reproducible
+-------------------------------------------
+
+The same commit, the same seed and the same folds, run twice, do not give the
+same predictions. Measured: two runs of identical code at seed 0 agreed on every
+baseline column to the bit and differed on all three model columns, on 16,826 of
+the scaffold split's 16,827 rows, by a median of 0.005 and a maximum of 2.43 in
+standardised units. Four threads reduce the scatter-mean in whatever order they
+finish in, and floating-point addition is not associative, so the seed fixes the
+draws and not the sums.
+
+What that costs is precision in the last digits, not the answer. Across the 99
+endpoint-and-arm figures of the scaffold table the two runs' MAE differs by a
+median of 0.0010, a 90th percentile of 0.0048 and a maximum of 0.059 -- the
+maximum being a two-row endpoint. On the three largest endpoints every arm moves
+by less than 0.0015. And no directional conclusion moves at all: both runs have
+a graph arm lower on 22 of 33 endpoints, both have none of the 17 eligible
+endpoints clear for an arm, and both have the same six clear against, holding
+the same 10,358 rows.
+
+So the MAE figures on this page are quoted to four decimal places because that
+is what the tool prints, and the fourth is noise. Treat a difference of less
+than about 0.005 on a large endpoint, or 0.05 on a small one, as a difference
+between runs rather than between arms -- which is the same thing the intervals
+say, by another route. Where a figure has to be reproduced exactly, the
+predictions file carries its own digest in the run's summary, so at least the
+file the figures came from is identifiable.
 
 Is the model broken, or is the signal absent?
 ---------------------------------------------
