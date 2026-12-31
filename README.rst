@@ -108,6 +108,46 @@ Useful options:
 ``--write-csv``
     Also write each exported node/edge set as a CSV.
 
+Predicting a property change
+============================
+
+``mmp_kg.ml`` is the machine-learning layer over the graph, and it comes
+with its baselines rather than after them. Install it with the ``ml`` extra,
+which is kept out of ``dev`` so the main install and CI stay as they are:
+
+.. code-block:: console
+
+    $ pip install -e '.[dev,ml]'
+    $ python tools/run_ml_baselines.py -o baselines.json \
+        --mmpdb-sample 120 --workers 4 --fragdb mmpkg_work/fragments.fragdb
+
+Four things in this graph leak into a naive experiment, and the package exists
+to close them:
+
+- **A random split over matched pairs.** The two compounds of a pair differ by
+  one transformation, so a compound on both sides hands the model the answer.
+  ``mmp_kg.ml.splits`` has no random splitter and assigns every *compound* to
+  one fold, by scaffold or by document.
+- **The stored** ``z`` **scale**, whose centre and spread are fitted over the
+  whole build. ``mmp_kg.ml.scaling`` refits them on the training split alone.
+- **A rule's own statistics.** ``MMP_RULE_ENVIRONMENT.avg`` is the mean of the
+  deltas being predicted, held-out pairs included. ``mmp_kg.ml.leakage``
+  recomputes every statistic from the training pairs and refuses a frame
+  carrying a stored one.
+- **Censoring**, which removed disproportionately the pairs where the
+  chemistry worked best. Not fixable and not imputed; reported per endpoint
+  from ``censored_pairs``.
+
+The baselines are reported per endpoint with the test-set size beside every
+figure, and there is no pooled headline number: LogD7.4 holds 3,868 of the
+16,827 scored rows on the scaffold split and ``pka_a2`` holds two, so an
+average over the endpoints would be LogD7.4's figure wearing a hat. On the rows
+where a transformation has been seen before, the fragment-pair mean beats the
+property mean on LogD7.4, solubility and plasma-protein binding and loses on
+the potency endpoints; on a held-out assay campaign, nothing that uses the
+graph beats the pooled property mean at all. See `Predicting a property change
+<https://mmp-kg.readthedocs.io>`_ in the documentation for the tables.
+
 What the pipeline does
 ======================
 

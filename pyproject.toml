@@ -36,6 +36,14 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5", "ruff>=0.8"]
 notebook = ["jupyterlab>=4", "graphdatascience>=1.10", "bokeh>=3.4", "scikit-learn>=1.5"]
+# The graph-ML layer (mmp_kg.ml). Kept out of 'dev' deliberately so that the
+# main install and CI stay as they are -- a CI job that downloads PyTorch to
+# run the SQL tests is a CI job nobody waits for. Install it with
+#     pip install -e '.[dev,ml]'
+# and, on a machine with no GPU, take torch from the CPU wheel index:
+#     pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.4'
+# The tests that need these skip themselves where they are absent.
+ml = ["torch>=2.4", "scikit-learn>=1.5"]
 # sphinx.ext.apidoc, used by docs/conf.py, is built in from Sphinx 8.2.
 docs = ["sphinx>=8.2", "alabaster>=1.0"]
 

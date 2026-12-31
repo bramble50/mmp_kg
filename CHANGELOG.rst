@@ -5,6 +5,118 @@ Changelog
 Unreleased
 ==========
 
+A machine-learning layer, with its baselines
+--------------------------------------------
+
+- **New package** ``mmp_kg.ml``, and ``tools/run_ml_baselines.py`` to run it.
+  Installed with the ``ml`` extra (``pip install -e '.[dev,ml]'``), which is
+  deliberately not part of ``dev`` so that the main install and CI are
+  unchanged. The export reads the graph by Cypher into frames, deterministically
+  and with every count read from the server rather than from a loader report.
+- **No random splitter, by design.** The two compounds of a matched pair differ
+  by one transformation, so a random split over pairs puts a compound on both
+  sides and lets a model score by recognising compounds.
+  ``mmp_kg.ml.splits`` assigns every *compound* to exactly one fold -- by its
+  largest constant scaffold, or by the ChEMBL document it was measured in -- so
+  a pair whose compounds land in different folds is dropped rather than leaked,
+  and the dropped count is reported with the result.
+- **The rule-statistics leak is closed and tested.**
+  ``MMP_RULE_ENVIRONMENT.avg`` is the mean of that rule environment's deltas
+  for that property **including the held-out pairs**, so using it as an input
+  feature while predicting a held-out delta hands the model a fraction of its
+  own label -- all of it at ``count = 1``. The export carries no statistic
+  computed from the deltas unless explicitly asked, a guard refuses any frame
+  that has acquired one, and every statistic a model sees is recomputed from
+  the training pairs. The recomputation is checked against mmpdb's own ``avg``
+  over *all* pairs (``--audit-only``): 581,467 of the 581,523 comparable rule
+  environments on the five-document build agree to within 1e-9 relative, all 56
+  that do not are rows where mmpdb's ``count`` is larger than the number of
+  distinct unordered pairs, and none disagree where the two counts match --
+  which is the shape a wrong sign convention or a wrong join would have taken.
+- **The stored** ``z`` **columns are never used as labels.** Their centre and
+  spread are fitted over every compound in the build, evaluation rows included;
+  ``mmp_kg.ml.scaling`` refits them on the training split alone.
+- **Labels are read on the scale the quantity belongs on**, which is not one of
+  the three stored. The ``log`` column is only written where it would differ
+  from ``raw``, so ``LogD7.4`` has none at all and asking for ``log`` alone
+  drops the largest endpoint on the build silently: 41,457 deltas come back
+  rather than the 57,316 the ``raw`` scale holds, and 15,784 of those are on
+  properties with no ``log`` column at all, 13,421 of them ``LogD7.4``'s.
+  ``MODELLING_SCALE`` takes ``log`` where it exists and ``raw`` where it does
+  not.
+- **Four baselines**, each per endpoint on both splits, with MAE, RMSE, the
+  test-set size and the censored share of that endpoint's training data: the
+  global mean delta, the fragment-pair mean recomputed on training pairs with
+  mmpdb's radius back-off, a gradient-boosted regressor on RDKit descriptors,
+  and ``mmpdb predict`` through mmpdb's own command line against a database
+  indexed over the training compounds only. Two further tables re-score every
+  arm on the rows ``mmpdb predict`` answered and on the rows where a training
+  rule existed, because an arm measured on a subset cannot otherwise be read
+  against one measured on the whole held-out set. ``tools/render_ml_table.py``
+  redraws any of them from the run's JSON, and the run writes every arm's
+  prediction for every scored row beside it.
+- **A property column is an assay column and an assay belongs to one ChEMBL
+  document**, so under a leave-one-document-out split a held-out column has
+  training rows only where some of its compounds were measured in another
+  document too. Pooling on ``endpoint_key`` is what makes such a fold
+  predictable, and only where another document measured the same endpoint: 6 of
+  the 34 endpoints on the five-document build can be answered at all, 4 of them
+  only when the assays are pooled. Each baseline is therefore reported twice,
+  per assay column and per endpoint. On this build the exception is two
+  compounds wide: two assay columns straddle the boundary and account for all
+  3,886 rows the per-assay arms answer, 3,884 of them from a single training
+  pair.
+- **What the baselines score, from one run** (seed 0, five folds, nothing
+  tuned, ``runs: 1``), reported per endpoint with its test-set size beside it
+  and no pooled headline figure anywhere. On the scaffold split, scored on the
+  4,922 rows where a training rule exists and with every arm re-scored on those
+  same rows, the fragment-pair mean beats the property mean on LogD7.4 (0.379
+  against 0.559 MAE), solubility in nM (0.574 against 0.669) and human
+  plasma-protein binding (0.377 against 0.419), and loses on the potency
+  endpoints. On the document split **no arm that uses the graph beats the
+  pooled property mean on any endpoint**. Arm (b) and ``mmpdb predict`` agree
+  to within a few thousandths on the rows mmpdb answered, which is the evidence
+  that the recomputation is mmpdb's method rather than an approximation.
+- **Censoring is reported, not corrected.** Censored measurements were dropped
+  before the properties file was written and a transformation that works well
+  is what pushes a compound past an assay's limit, so the discarded pairs are
+  disproportionately the ones where the chemistry mattered most. Nothing here
+  imputes them; the share is reported per endpoint from ``censored_pairs``,
+  summed at radius 0 so each pair is counted once and matched to the training
+  pairs on the ordered pair rather than as stored -- ``MEASURED_PAIR`` keeps
+  mmpdb's direction and ``PROPERTY_DELTA`` the string ordering of the two ids,
+  and half the pair-rule rows disagree with that ordering.
+- **The stored** ``z`` **scale is refused at the modelling boundary.**
+  ``export_graph`` and ``--scale`` accept only ``log_or_raw``, ``raw`` and
+  ``log``; the stored ``__z`` columns were standardised over the whole build,
+  so a delta on that scale is a function of the held-out values -- changing one
+  held-out value from 3 to 300 moves the same training delta by a factor of 87.
+  A caller measuring the stored scale rather than training on it says so
+  explicitly.
+- **The censored share is computed fold by fold** from each fold's own
+  training pairs and pooled, rather than once from every delta in the build
+  under the label ``training rules``; a null ``censored_pairs`` is reported as
+  unknown rather than summed as nought, and ``censoring_coverage`` says how
+  much of each endpoint the figure speaks for.
+- **Each run gets its own scratch directory** and ``index_training_mmpdb``
+  refuses an output path that already holds a file, so two runs cannot write
+  one another's mmpdb training sets. Nonfinite values in the results JSON are
+  written as ``null``, which strict readers accept and which is what an
+  unanswered arm means.
+- **A selected build brings its own documents and scales.** With
+  ``document_key`` given, the ``log``-or-``raw`` decision is read from that
+  build's ``HAS_PROPERTY`` rows rather than from ``Property`` nodes, which carry
+  no document, and ``MEASURED_IN`` is restricted to the documents the key names;
+  otherwise another build could empty a raw build's labels or move a compound
+  into a fold of its own, dropping every pair it belongs to.
+- **The export refuses to add two builds together.** ``PROPERTY_DELTA``,
+  ``HAS_PROPERTY`` and ``MMP_RULE_ENVIRONMENT`` are merged on ``document_key``
+  as well as their own identity, so a document indexed on its own and again
+  inside a larger set is stored twice and reading both counts the same
+  measurement twice. ``export_graph(document_key=...)`` chooses one, and with
+  no selector a database holding more than one build is refused rather than
+  silently summed.
+
 The graph no longer stores mmpdb's paired_t placeholder
 -------------------------------------------------------
 
