@@ -47,14 +47,32 @@ A model over the graph, in three arms
   on ``Hyperparameters``, including the first one's figures being worthless --
   it predates the fix above -- and the second's six configurations all bottoming
   out at the first epoch.
+- **Two fits per arm per fold.** The first chooses the number of epochs on the
+  inner validation slice; the second refits from scratch on every outer
+  training row for that many epochs, rebuilding the target scales, the
+  vocabularies and the message-passing edges, and is the one that predicts.
+  Without it the arms were fitted on the inner training rows -- a third fewer
+  than the fold has, once the inner boundary's crossing pairs are gone -- while
+  every baseline they are compared against was fitted on all of them.
+- **The unseen slot starts at nought.** No training row carries it, so it takes
+  no gradient from any label; left at its initialisation it is a random vector
+  as long as a trained one, contributed identically by every held-out token
+  that falls in it, which on the document split is every constant.
+- **New** ``tools/compare_arms.py``: the paired difference in absolute error
+  between two arms, row by row over the rows both answered, with a bootstrap
+  interval. A table of mean errors says which figure is lower, not whether the
+  rows can tell the two apart.
 - **The result is negative, per endpoint, with the test-set size beside every
-  figure.** No arm beats the fragment-pair mean on any endpoint where that mean
-  beats the global mean: eight such endpoints on the scaffold split, 10,497
-  rows, none beaten. Pooling the assays of an endpoint does help the model
-  (19 of 33 endpoints, 12,687 of 16,826 rows), and the assay covariate helps
-  less than pooling does. A control test fits a target the graph fully
-  determines, so the flat validation curve is a generalisation failure rather
-  than a broken model.
+  figure.** No graph arm beats the fragment-pair mean on any endpoint where the
+  difference can be told from noise: the interval excludes nought for the arms
+  on five endpoints holding 453 rows, two of them holding 2 and 6 rows, and
+  against them on three holding 6,250, the largest of the split among them. On
+  the document split the pooled fragment-pair mean is ahead on 18,006 of the
+  18,007 rows a pooled arm answered. Pooling the assays of an endpoint is a
+  wash rather than a gain, and the assay covariate is worth about as little --
+  and cannot be read at all on the document split, where 94% of held-out assays
+  are unseen. A control test fits a target the graph fully determines, so the
+  flat validation curve is a generalisation failure rather than a broken model.
 
 A machine-learning layer, with its baselines
 --------------------------------------------
