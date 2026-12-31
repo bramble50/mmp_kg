@@ -123,9 +123,14 @@ intersphinx_mapping = {
 #     bare ``Path``/``SecretStr`` never match the ``pathlib.Path`` inventory
 #     entry.
 #   * pydantic-settings' own aliases appear via ``SettingsConfigDict``.
+#   * ``torch`` publishes an objects.inv, but adding it to the intersphinx map
+#     would make every docs build fetch it, and the ``ml`` extra is optional:
+#     these docs build on a machine with no torch, where the annotations are
+#     strings. The names are ignored instead.
 nitpick_ignore_regex = [
     ("py:class", r"neo4j\._sync\..*"),
     ("py:class", r"pydantic.*"),
+    ("py:class", r"torch\..*"),
 ]
 nitpick_ignore = [
     ("py:class", "Path"),

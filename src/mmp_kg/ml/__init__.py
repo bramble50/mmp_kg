@@ -44,6 +44,16 @@ wearing a hat. Every report in this package is per endpoint, with the test-set
 size beside the figure.
 """
 
-from mmp_kg.ml import baselines, export, leakage, report, scaling, splits
+from mmp_kg.ml import baselines, export, features, leakage, report, scaling, splits
 
-__all__ = ["baselines", "export", "leakage", "report", "scaling", "splits"]
+#: :mod:`mmp_kg.ml.gnn` is deliberately absent from this list. It imports
+#: PyTorch at module level, and CI installs the ``dev`` extra only, so
+#: importing it here would make every test in the suite depend on a wheel the
+#: main install does not carry. Import it directly -- ``from mmp_kg.ml import
+#: gnn`` -- in the places that need a model, as ``tools/run_ml_experiment.py``
+#: does inside the function that trains one. Everything the leakage guards rest
+#: on lives in :mod:`mmp_kg.ml.features`, which needs nothing but pandas and is
+#: therefore tested on every commit.
+__all__ = [
+    "baselines", "export", "features", "leakage", "report", "scaling", "splits",
+]

@@ -73,7 +73,8 @@ All three see identical folds, identical vocabularies, identical
 hyperparameters and the same seed. Nothing is tuned on a test split: the
 epoch count is chosen by early stopping on an inner validation slice taken
 from the *training* folds, and every other hyperparameter is fixed in
-:data:`DEFAULT_HYPERPARAMETERS` before any test figure was computed.
+:data:`mmp_kg.ml.gnn.DEFAULT_HYPERPARAMETERS` before any test figure was
+computed.
 """
 
 from __future__ import annotations
@@ -135,6 +136,9 @@ class Hyperparameters:
     weight_decay: float = 1e-5
 
 
+#: The configuration every arm of the reported run used, fixed before any test
+#: figure was computed. See :class:`Hyperparameters` for how the two that were
+#: chosen rather than assumed were chosen.
 DEFAULT_HYPERPARAMETERS = Hyperparameters()
 
 
@@ -429,9 +433,11 @@ def train_arm(
     validation_batch = _batch_of(validation_features, arm)
     validation_rows = np.flatnonzero(validation_usable)
 
+    training_curve: list[float] = []
     for epoch in range(1, hyperparameters.epochs + 1):
         model.train()
         order = generator.permutation(usable_rows)
+        epoch_loss, epoch_rows = 0.0, 0
         for start in range(0, len(order), hyperparameters.batch_size):
             rows = np.sort(order[start : start + hyperparameters.batch_size])
             if rows.size == 0:
@@ -443,6 +449,14 @@ def train_arm(
             )
             loss.backward()
             optimiser.step()
+            epoch_loss += float(loss.item()) * rows.size
+            epoch_rows += int(rows.size)
+        # The training loss is kept because a validation loss that never moves
+        # has two possible causes -- a model that cannot learn, and a signal
+        # that does not generalise -- and only the training curve tells them
+        # apart. Reporting the second without checking the first would be
+        # reporting a bug as a finding.
+        training_curve.append(epoch_loss / epoch_rows if epoch_rows else float("nan"))
 
         if validation_rows.size == 0:
             best_epoch = epoch
@@ -479,6 +493,9 @@ def train_arm(
         "validation_rows": len(validation),
         "epochs_run": int(best_epoch),
         "best_validation_mse": None if best_loss == float("inf") else best_loss,
+        "first_epoch_train_mse": training_curve[0] if training_curve else None,
+        "last_epoch_train_mse": training_curve[-1] if training_curve else None,
+        "epochs_trained": len(training_curve),
         "scopes_without_spread": int(spread.isna().sum()),
         "test_rows_without_a_scale": int(
             test[scope].map(spread).isna().sum()

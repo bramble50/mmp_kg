@@ -5,6 +5,47 @@ Changelog
 Unreleased
 ==========
 
+A model over the graph, in three arms
+-------------------------------------
+
+- **New modules** ``mmp_kg.ml.features`` and ``mmp_kg.ml.gnn``, and
+  ``tools/run_ml_experiment.py`` to run them. The model passes messages over
+  the fragment-environment-constant graph and predicts a pair's delta from the
+  rule environments it belongs to at each of the six radii, the constants its
+  two compounds share, and a task embedding. ``gnn`` is **not** imported by
+  ``mmp_kg.ml.__init__``: it imports PyTorch at module level, and CI installs
+  the ``dev`` extra only.
+- **Three arms, differing only in the task identity.** ``assay`` gives each
+  assay its own task and standardises the target within it; ``endpoint_with_assay``
+  pools the assays of one endpoint and supplies the assay as an input feature;
+  ``endpoint`` pools them with no assay covariate. Identical folds, identical
+  vocabularies, identical hyperparameters, one seed.
+- **Every vocabulary is fitted on the training pairs alone**, with index nought
+  reserved for the tokens training never saw, and the message-passing graph is
+  built from the training rows only. Passing messages over the whole graph
+  leaks no label but lets a held-out pair's own existence shape the
+  representation used to predict it.
+- **The six radii are six channels to the end.** Nothing averages radius 0 with
+  radius 5; several environments at one radius are pooled within that radius.
+- **The rule environment is read in the label's direction.** ``MEASURED_PAIR``
+  is stored in mmpdb's direction and ``PROPERTY_DELTA`` in the canonical
+  ordering, and the two disagree on about half the rows, so the two fragments
+  are swapped where they do. Reading the stored direction raises nothing: it
+  mirrors half the training signal.
+- **The target is standardised on the training deltas of the fold**, per assay
+  or per endpoint as the arm requires, and every reported error is multiplied
+  back into the property's own units so that it sits beside mmpdb's answer. A
+  scope whose training deltas have no spread is declined rather than guessed.
+- **Early stopping is chosen on an inner validation slice cut the way the outer
+  split cuts.** Selecting it by the fold a row is held out in leaves a row
+  whose compounds sit in two different folds in the inner training rows while
+  one of its compounds appears in the validation slice, so the model stops on
+  rows sharing compounds with its training rows. No test row is involved, so
+  nothing shows it but a test of the compound guarantee itself.
+- ``batch_size`` and ``learning_rate`` were chosen on the inner validation of
+  one training fold, whose test rows were not read, and are recorded with the
+  four configurations tried.
+
 A machine-learning layer, with its baselines
 --------------------------------------------
 

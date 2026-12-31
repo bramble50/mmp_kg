@@ -51,7 +51,7 @@ _logger = logging.getLogger(__name__)
 #: The radii the graph stores, each kept as its own channel.
 RADII: tuple[int, ...] = (0, 1, 2, 3, 4, 5)
 
-#: Index nought of every vocabulary: the token that training never saw.
+#: The index every vocabulary reserves for a token training never saw.
 UNSEEN = 0
 
 

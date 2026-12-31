@@ -279,3 +279,62 @@ def test_an_arm_records_what_its_held_out_rows_could_not_be_placed_from(fold, sm
     ):
         assert key in prediction.notes
     assert 0.0 <= prediction.notes["test_unseen_fragment_share"] <= 1.0
+
+
+def test_the_model_can_learn_a_signal_the_graph_does_carry(small):
+    """The control for every negative result this experiment reports.
+
+    On the real build no arm's inner validation improves past its first epoch,
+    which has two possible causes: a signal that does not generalise across
+    scaffolds, and a model that cannot learn. Only a task the graph *does*
+    determine tells them apart. Here the delta is a function of the pair's
+    transformation alone, every held-out transformation was seen in training,
+    and the model must beat the global mean by a wide margin. If this test
+    fails, the negative result in the docs is a bug report rather than a
+    finding, and should be read as one.
+    """
+    effects = {0: -3.0, 1: -1.0, 2: 1.0, 3: 3.0}
+    rows, rules, scaffolds = [], [], []
+    for index in range(60):
+        left, right = sorted((f"C{index:03d}a", f"C{index:03d}b"))
+        family = index % 4
+        rows.append(
+            {
+                "from_id": left, "to_id": right, "property_name": "p",
+                "endpoint_key": "e", "delta": effects[family],
+            }
+        )
+        for radius in features.RADII:
+            rules.append(
+                {
+                    "from_id": left, "to_id": right,
+                    "rule_environment_key": f"F{family}>>G{family}|S{family}|{radius}",
+                    "radius": radius,
+                }
+            )
+        scaffolds += [
+            {"public_id": left, "constant": f"K{family}"},
+            {"public_id": right, "constant": f"K{family}"},
+        ]
+    deltas = pd.DataFrame(rows)
+    train = deltas.iloc[:40]
+    validation = deltas.iloc[40:50]
+    test = deltas.iloc[50:]
+
+    hyperparameters = gnn.hyperparameters_from(
+        dimension=16, hidden=32, rounds=1, epochs=120, patience=20, batch_size=16
+    )
+    prediction = gnn.train_arm(
+        "endpoint", train, validation, test,
+        pd.DataFrame(rules), pd.DataFrame(scaffolds),
+        seed=0, hyperparameters=hyperparameters,
+    )
+    model_error = (prediction.predicted - test["delta"]).abs().mean()
+    global_mean_error = (train["delta"].mean() - test["delta"]).abs().mean()
+    assert model_error < global_mean_error / 2, (
+        f"model {model_error:.3f} against global mean {global_mean_error:.3f}"
+    )
+    # And the training loss moved, which is the other half of the control.
+    assert prediction.notes["last_epoch_train_mse"] < prediction.notes[
+        "first_epoch_train_mse"
+    ]
