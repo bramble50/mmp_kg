@@ -1780,12 +1780,16 @@ other end of the probe's range:
     $ python tools/run_ml_experiment.py --seed 0 --folds 5 --split scaffold \
         --batch-size 4096 --learning-rate 6e-3 -o sensitivity.json
 
-That run, 665.5 s over the same five folds, reaches the same conclusion by the
-same measure: a graph arm has the lower MAE on 21 of the 33 endpoints instead of
-23, the interval is clear for an arm on **one** endpoint -- ``ppb|%|mus
-musculus``, 23 rows in 21 components, -0.0880 [-0.1699, -0.0124] -- and clear
-against on six holding 7,727 rows, ``logd7.4`` and ``solubility|nm`` among them.
-One 23-row endpoint out of 51 comparisons is what chance gives.
+That run, 649.3 s over the same five folds, reaches the same conclusion without
+reaching it quite as flatly. A graph arm has the lower MAE on 22 of the 33
+endpoints, as at the reported defaults. Among the 17 eligible endpoints the
+interval is clear **for** an arm on two -- ``cl|ml.min-1.g-1|homo sapiens`` at
+228 rows and ``ppb|%|mus musculus`` at 23, 251 rows between them -- where the
+reported configuration has none, and clear **against** on three holding 6,596
+rows, where the reported configuration has six holding 10,358. Two clear
+intervals out of 51 comparisons is what chance gives, and the direction of the
+weight is unchanged: the rows that can tell the arms apart say the fragment-pair
+mean is ahead.
 
 Note also the direction of the bias. Anything these two values gained from
 seeing fold 1's rows can only flatter the model, and the model still loses, so
