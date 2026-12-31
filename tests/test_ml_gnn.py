@@ -119,16 +119,16 @@ def test_a_run_is_the_same_run_twice_under_one_seed(fold, small):
     meaningless -- and the drift would look like an effect.
     """
     first = gnn.train_arm(
-        "endpoint", fold["train"], fold["validation"], fold["test"],
+        "endpoint", fold["train"], fold["train"], fold["validation"], fold["test"],
         fold["pair_rules"], fold["scaffolds"], seed=7, hyperparameters=small,
     )
     second = gnn.train_arm(
-        "endpoint", fold["train"], fold["validation"], fold["test"],
+        "endpoint", fold["train"], fold["train"], fold["validation"], fold["test"],
         fold["pair_rules"], fold["scaffolds"], seed=7, hyperparameters=small,
     )
     pd.testing.assert_series_equal(first.predicted, second.predicted)
     different = gnn.train_arm(
-        "endpoint", fold["train"], fold["validation"], fold["test"],
+        "endpoint", fold["train"], fold["train"], fold["validation"], fold["test"],
         fold["pair_rules"], fold["scaffolds"], seed=8, hyperparameters=small,
     )
     assert not different.predicted.equals(first.predicted)
@@ -147,7 +147,7 @@ def test_the_prediction_comes_back_on_the_propertys_own_scale(fold, small):
     assert spread.notna().all()
 
     prediction = gnn.train_arm(
-        "endpoint", fold["train"], fold["validation"], fold["test"],
+        "endpoint", fold["train"], fold["train"], fold["validation"], fold["test"],
         fold["pair_rules"], fold["scaffolds"], seed=0, hyperparameters=small,
     )
     standardised = prediction.predicted / fold["test"]["endpoint_key"].map(spread)
@@ -172,7 +172,7 @@ def test_a_scope_with_no_training_spread_is_declined_rather_than_guessed(small):
     flat.loc[flat["endpoint_key"] == "e2", "delta"] = 5.0
     train = flat.iloc[:16]
     prediction = gnn.train_arm(
-        "endpoint", train, flat.iloc[16:20], flat.iloc[20:],
+        "endpoint", train, train, flat.iloc[16:20], flat.iloc[20:],
         graph["pair_rules"], graph["scaffolds"], seed=0, hyperparameters=small,
     )
     held = flat.iloc[20:]
@@ -258,7 +258,7 @@ def test_the_model_passes_messages_over_the_training_graph_only(fold, small):
     every unit test in ``test_ml_features.py`` passing.
     """
     prediction = gnn.train_arm(
-        "endpoint", fold["train"], fold["validation"], fold["test"],
+        "endpoint", fold["train"], fold["train"], fold["validation"], fold["test"],
         fold["pair_rules"], fold["scaffolds"], seed=0, hyperparameters=small,
     )
     # Vocabulary sizes are those of the training rows, so a held-out token
@@ -304,7 +304,7 @@ def test_an_arm_records_what_its_held_out_rows_could_not_be_placed_from(fold, sm
     the figures into the run's JSON.
     """
     prediction = gnn.train_arm(
-        "assay", fold["train"], fold["validation"], fold["test"],
+        "assay", fold["train"], fold["train"], fold["validation"], fold["test"],
         fold["pair_rules"], fold["scaffolds"], seed=0, hyperparameters=small,
     )
     for key in (
@@ -363,7 +363,7 @@ def test_the_model_can_learn_a_signal_the_graph_does_carry(small):
         dimension=16, hidden=32, rounds=1, epochs=120, patience=20, batch_size=16
     )
     prediction = gnn.train_arm(
-        "endpoint", train, validation, test,
+        "endpoint", train, train, validation, test,
         pd.DataFrame(rules), pd.DataFrame(scaffolds),
         seed=0, hyperparameters=hyperparameters,
     )
@@ -376,3 +376,116 @@ def test_the_model_can_learn_a_signal_the_graph_does_carry(small):
     assert prediction.notes["last_epoch_train_mse"] < prediction.notes[
         "first_epoch_train_mse"
     ]
+
+
+def test_the_model_is_refitted_on_the_rows_the_baselines_get(fold, small):
+    """The comparison must not hand the baselines more training data.
+
+    Early stopping needs an inner validation slice, and cutting that slice the
+    way the outer split cuts it costs the inner boundary's crossing pairs as
+    well -- on the reported build about a third of the training rows. A model
+    fitted on what is left, against baselines fitted on all of the training
+    rows, loses the comparison partly for that reason. So the epoch count is
+    chosen on the inner slice and the model is then refitted from scratch on
+    every outer training row, rebuilding the target scales, the vocabularies
+    and the message-passing edges from those rows.
+    """
+    # Three pairs: the fixture's fragments, SMARTS and constants cycle every
+    # four to six pairs, so a larger slice would hold every token the whole
+    # training frame holds and the vocabularies would coincide by accident.
+    inner_train = fold["train"].iloc[:9]
+    prediction = gnn.train_arm(
+        "endpoint", fold["train"], inner_train, fold["validation"], fold["test"],
+        fold["pair_rules"], fold["scaffolds"], seed=0, hyperparameters=small,
+    )
+
+    # What the final fit was built from: the whole training frame.
+    assert prediction.notes["train_rows"] == len(fold["train"])
+    assert prediction.notes["inner_train_rows"] == len(inner_train)
+    outer = features.fit_vocabularies(
+        fold["train"], fold["pair_rules"], fold["scaffolds"]
+    )
+    inner = features.fit_vocabularies(
+        inner_train, fold["pair_rules"], fold["scaffolds"]
+    )
+    assert inner.sizes()["fragment"] < outer.sizes()["fragment"]
+    for name, size in outer.sizes().items():
+        assert prediction.notes[f"vocabulary_{name}"] == size
+
+    outer_features = features.build_features(
+        fold["train"], fold["pair_rules"], fold["scaffolds"], outer
+    )
+    assert prediction.notes["edges_fragment_smarts"] == len(
+        features.message_passing_edges(outer_features)["fragment_smarts"][0]
+    )
+
+    # And the epoch count still came from the inner slice.
+    assert prediction.notes["epochs_chosen_on_inner_validation"] is True
+    assert 1 <= prediction.notes["epochs_selected"] <= small.epochs
+    assert prediction.notes["epochs_trained"] == prediction.notes["epochs_selected"]
+
+
+def test_an_epoch_ceiling_of_nought_is_refused_rather_than_scored(fold, small):
+    """A model that trained for no epochs still emits predictions.
+
+    They are a random projection of the vocabulary, and they would be scored
+    and reported as an arm's answer like any other column.
+    """
+    with pytest.raises(ValueError, match="at least 1"):
+        gnn.train_arm(
+            "endpoint", fold["train"], fold["train"], fold["validation"], fold["test"],
+            fold["pair_rules"], fold["scaffolds"], seed=0,
+            hyperparameters=gnn.hyperparameters_from(epochs=0),
+        )
+
+
+def test_the_unseen_assay_share_travels_with_the_figures(fold, small):
+    """An assay the training rows never saw cannot be a covariate.
+
+    Every unseen assay maps to index 0, so on a split where no held-out assay
+    appears in training the covariate is one constant on every row and tells
+    the arms nothing about which campaign a measurement came from. Any
+    difference between the covariate arm and the arm without one is then a
+    difference of architecture rather than evidence about assay identity, and
+    only this share says which case a run is in.
+    """
+    prediction = gnn.train_arm(
+        "endpoint_with_assay", fold["train"], fold["train"], fold["validation"],
+        fold["test"], fold["pair_rules"], fold["scaffolds"],
+        seed=0, hyperparameters=small,
+    )
+    assert "test_unseen_assay_share" in prediction.notes
+    assert prediction.notes["test_unseen_assay_share"] == 0.0
+
+    # And a held-out frame whose assays are all new reports every row unseen.
+    strangers = fold["test"].copy()
+    strangers["property_name"] = "an assay nobody measured"
+    vocabularies = features.fit_vocabularies(
+        fold["train"], fold["pair_rules"], fold["scaffolds"]
+    )
+    built = features.build_features(
+        strangers, fold["pair_rules"], fold["scaffolds"], vocabularies
+    )
+    assert built.coverage["unseen_assay_share"] == 1.0
+    assert set(built.assay_index) == {features.UNSEEN}
+
+
+def test_an_unknown_token_contributes_nothing_rather_than_something_arbitrary(small):
+    """The unseen slot gets no supervised gradient, so it cannot be left random.
+
+    No training row carries index 0 -- every training token sits above it and
+    the message-passing edges hold only those indices -- so the row keeps
+    whatever it was initialised to, and every held-out token that falls in the
+    slot contributes that same vector. ``nn.Embedding`` initialises from the
+    unit normal, which at ``dimension`` 64 is a vector as long as a trained one
+    pointing in an arbitrary direction; on the reported document split every
+    held-out constant lands there. Starting at nought makes an unknown token
+    contribute nothing, which is what is known about it.
+    """
+    sizes = {"fragment": 5, "smarts": 4, "constant": 3, "assay": 4, "endpoint": 3}
+    model = gnn.MatchedPairModel(sizes, arm="endpoint_with_assay", hyperparameters=small)
+    for table in (model.fragment, model.smarts, model.constant, model.task, model.assay):
+        weight = table.weight.detach()
+        assert float(weight[features.UNSEEN].abs().max()) == 0.0
+        # And the rest of the table is not zeroed with it.
+        assert float(weight[1:].abs().max()) > 0.0

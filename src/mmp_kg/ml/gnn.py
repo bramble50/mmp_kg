@@ -91,12 +91,10 @@ from mmp_kg.ml import features
 
 _logger = logging.getLogger(__name__)
 
-#: The arms, and what each one's task identity and target scope is.
-ARM_SCOPES: dict[str, str] = {
-    "assay": "property_name",
-    "endpoint_with_assay": "endpoint_key",
-    "endpoint": "endpoint_key",
-}
+#: The arms, and what each one's task identity and target scope is. Defined in
+#: :mod:`mmp_kg.ml.features` so that it can be read without PyTorch installed,
+#: and re-exported here because this is where it is used.
+ARM_SCOPES = features.ARM_SCOPES
 
 
 @dataclass(frozen=True)
@@ -204,6 +202,25 @@ class MatchedPairModel(nn.Module):
             if arm == "endpoint_with_assay"
             else None
         )
+
+        # The unseen slot starts at nought, as ``missing_radius`` and
+        # ``missing_constant`` do. No training row carries it -- every training
+        # token is in the vocabulary at an index above nought, and the
+        # message-passing edges hold only those indices -- so it receives no
+        # gradient from any label and would otherwise keep its initialisation:
+        # a random vector of the same magnitude as a trained one (norm 2.9
+        # against a trained mean of 2.8 at ``dimension`` 8), pointing in an
+        # arbitrary direction, contributed identically by every held-out token
+        # that falls in it. On the document split that is every constant. At
+        # nought an unknown token contributes nothing instead, which is the
+        # honest encoding of knowing nothing, and leaves the head's learned
+        # ``missing_*`` vectors as the only thing standing in for absence.
+        # Training the slot itself -- masking a share of training tokens into
+        # it -- would be a different experiment with a rate to choose.
+        for table in (self.fragment, self.smarts, self.constant, self.task, self.assay):
+            if table is not None:
+                with torch.no_grad():
+                    table.weight[features.UNSEEN].zero_()
 
         self.fragment_update = nn.ModuleList(
             nn.Linear(3 * dimension, dimension) for _ in range(hyperparameters.rounds)
@@ -387,29 +404,45 @@ class ArmPrediction:
     notes: dict
 
 
-def train_arm(
+@dataclass(frozen=True)
+class _Fit:
+    """One fitted model and everything the caller needs to read off it."""
+
+    model: MatchedPairModel
+    vocabularies: features.Vocabularies
+    spread: pd.Series
+    edges: dict
+    passing: dict
+    scope: str
+    rows: int
+    rows_usable: int
+    curve: list
+    best_epoch: int
+    best_validation_mse: float | None
+    validation_rows: int
+    validation_variance: float | None
+
+
+def _fit_once(
     arm: str,
     train: pd.DataFrame,
     validation: pd.DataFrame,
-    test: pd.DataFrame,
     pair_rules: pd.DataFrame,
     scaffolds: pd.DataFrame,
     *,
     seed: int,
-    hyperparameters: Hyperparameters = DEFAULT_HYPERPARAMETERS,
-) -> ArmPrediction:
-    """Fit one arm on one fold and predict its held-out rows.
+    hyperparameters: Hyperparameters,
+) -> _Fit:
+    """Fit one model on ``train``, stopping early on ``validation`` if given.
 
-    ``validation`` must come from the training folds: it decides when to stop,
-    which is a hyperparameter, and a hyperparameter chosen on the test split is
-    a figure reported about data the model has already been fitted to.
+    Everything the model is fitted through -- the target scale, the
+    vocabularies and the message-passing edges -- is built from ``train`` and
+    from nothing else, so a caller that passes a different training frame gets
+    a model that knows nothing of the rows it left out.
 
-    The prediction comes back on the property's own scale -- the standardised
-    target is multiplied by the same training spread it was divided by -- so it
-    can be scored against the baselines without further thought. A row whose
-    scope had no spread in training, or whose scope training never saw, comes
-    back as NaN: there is no scale to return it on, and a nought would be a
-    confident answer nobody computed.
+    With an empty ``validation`` the loop runs to ``hyperparameters.epochs``
+    and keeps the last epoch's weights, which is how the refit on the full
+    training rows runs for the epoch count the first fit chose.
     """
     torch.manual_seed(seed)
     scope = ARM_SCOPES[arm]
@@ -420,7 +453,6 @@ def train_arm(
     validation_features = features.build_features(
         validation, pair_rules, scaffolds, vocabularies
     )
-    test_features = features.build_features(test, pair_rules, scaffolds, vocabularies)
     passing = features.message_passing_edges(train_features)
     edges = _edge_tensors(passing)
 
@@ -435,9 +467,10 @@ def train_arm(
         return (frame["delta"] / frame[scope].map(spread)).to_numpy(dtype="float64")
 
     train_target = _tensor(standardised(train), "float32")
-    validation_target = _tensor(standardised(validation), "float32")
+    validation_standardised = standardised(validation)
+    validation_target = _tensor(validation_standardised, "float32")
     train_usable = np.isfinite(standardised(train))
-    validation_usable = np.isfinite(standardised(validation))
+    validation_usable = np.isfinite(validation_standardised)
 
     usable_rows = np.flatnonzero(train_usable)
     generator = np.random.default_rng(seed)
@@ -445,6 +478,16 @@ def train_arm(
 
     validation_batch = _batch_of(validation_features, arm)
     validation_rows = np.flatnonzero(validation_usable)
+
+    # The validation slice's own variance about its own mean, on the rows the
+    # model is scored on. The target is divided by a spread fitted on the
+    # training rows, so this is near 1 rather than 1, and an MSE is a fraction
+    # of *this* rather than of 1 -- which is why it travels with the MSE.
+    variance = (
+        float(np.var(validation_standardised[validation_usable], ddof=1))
+        if validation_rows.size > 1
+        else None
+    )
 
     training_curve: list[float] = []
     for epoch in range(1, hyperparameters.epochs + 1):
@@ -484,7 +527,9 @@ def train_arm(
         current = float(loss.item())
         if current < best_loss - 1e-6:
             best_loss, best_epoch, waited = current, epoch, 0
-            best_state = {key: value.detach().clone() for key, value in model.state_dict().items()}
+            best_state = {
+                key: value.detach().clone() for key, value in model.state_dict().items()
+            }
         else:
             waited += 1
             if waited >= hyperparameters.patience:
@@ -493,30 +538,126 @@ def train_arm(
     if best_state is not None:
         model.load_state_dict(best_state)
 
-    model.eval()
+    return _Fit(
+        model=model,
+        vocabularies=vocabularies,
+        spread=spread,
+        edges=edges,
+        passing=passing,
+        scope=scope,
+        rows=len(train),
+        rows_usable=int(train_usable.sum()),
+        curve=training_curve,
+        best_epoch=int(best_epoch),
+        best_validation_mse=None if best_loss == float("inf") else best_loss,
+        validation_rows=len(validation),
+        validation_variance=variance,
+    )
+
+
+def train_arm(
+    arm: str,
+    train: pd.DataFrame,
+    inner_train: pd.DataFrame,
+    validation: pd.DataFrame,
+    test: pd.DataFrame,
+    pair_rules: pd.DataFrame,
+    scaffolds: pd.DataFrame,
+    *,
+    seed: int,
+    hyperparameters: Hyperparameters = DEFAULT_HYPERPARAMETERS,
+) -> ArmPrediction:
+    """Fit one arm on one fold and predict its held-out rows.
+
+    Two fits, in this order, because the alternative is a comparison the model
+    cannot win for a reason that has nothing to do with the graph:
+
+    1. ``inner_train`` against ``validation``, with early stopping, to choose
+       the number of epochs. ``validation`` must come from the training folds:
+       when to stop is a hyperparameter, and a hyperparameter chosen on the
+       test split is a figure reported about data the model has been fitted to.
+    2. A refit from scratch on **all** of ``train`` for exactly that many
+       epochs, rebuilding the target scales, the vocabularies and the
+       message-passing edges from those rows. The second fit is what predicts.
+
+    Without the refit the model would be fitted on ``inner_train`` while every
+    baseline it is compared against is fitted on ``train`` -- on this build
+    that is a third of the training rows, lost to the inner boundary's crossing
+    pairs, and a handful of scopes the model would decline only because the
+    inner cut left them with no spread.
+
+    The prediction comes back on the property's own scale -- the standardised
+    target is multiplied by the same training spread it was divided by -- so it
+    can be scored against the baselines without further thought. A row whose
+    scope had no spread in training, or whose scope training never saw, comes
+    back as NaN: there is no scale to return it on, and a nought would be a
+    confident answer nobody computed.
+    """
+    if hyperparameters.epochs < 1:
+        raise ValueError(f"epochs must be at least 1, not {hyperparameters.epochs}")
+
+    empty = validation.iloc[:0]
+    if validation.empty:
+        # Nothing to stop on, so there is nothing to choose and nothing to
+        # refit: one fit on the training rows, to the ceiling.
+        selection = None
+        epochs = hyperparameters.epochs
+    else:
+        selection = _fit_once(
+            arm, inner_train, validation, pair_rules, scaffolds,
+            seed=seed, hyperparameters=hyperparameters,
+        )
+        epochs = max(selection.best_epoch, 1)
+
+    final = _fit_once(
+        arm, train, empty, pair_rules, scaffolds,
+        seed=seed,
+        hyperparameters=replace(hyperparameters, epochs=epochs, patience=epochs),
+    )
+
+    scope = final.scope
+    test_features = features.build_features(
+        test, pair_rules, scaffolds, final.vocabularies
+    )
+    final.model.eval()
     with torch.no_grad():
-        predicted = model(_batch_of(test_features, arm), edges).numpy().astype("float64")
-    returned = predicted * test[scope].map(spread).to_numpy(dtype="float64")
+        predicted = (
+            final.model(_batch_of(test_features, arm), final.edges)
+            .numpy()
+            .astype("float64")
+        )
+    returned = predicted * test[scope].map(final.spread).to_numpy(dtype="float64")
 
     notes = {
         "arm": arm,
         "scope": scope,
         "train_rows": len(train),
-        "train_rows_usable": int(train_usable.sum()),
+        "train_rows_usable": final.rows_usable,
+        "inner_train_rows": len(inner_train),
         "validation_rows": len(validation),
-        "epochs_run": int(best_epoch),
-        "best_validation_mse": None if best_loss == float("inf") else best_loss,
-        "first_epoch_train_mse": training_curve[0] if training_curve else None,
-        "last_epoch_train_mse": training_curve[-1] if training_curve else None,
-        "epochs_trained": len(training_curve),
-        "scopes_without_spread": int(spread.isna().sum()),
-        "edges_fragment_smarts": len(passing["fragment_smarts"][0]),
-        "edges_fragment_constant": len(passing["fragment_constant"][0]),
-        "test_rows_without_a_scale": int(
-            test[scope].map(spread).isna().sum()
+        "epochs_selected": epochs,
+        "epochs_chosen_on_inner_validation": selection is not None,
+        "epochs_run": epochs,
+        "best_validation_mse": None if selection is None else selection.best_validation_mse,
+        "validation_variance": None if selection is None else selection.validation_variance,
+        "selection_first_epoch_train_mse": (
+            None if selection is None or not selection.curve else selection.curve[0]
         ),
-        "parameters": int(sum(parameter.numel() for parameter in model.parameters())),
-        **{f"vocabulary_{name}": size for name, size in vocabularies.sizes().items()},
+        "selection_last_epoch_train_mse": (
+            None if selection is None or not selection.curve else selection.curve[-1]
+        ),
+        "selection_epochs_trained": 0 if selection is None else len(selection.curve),
+        "first_epoch_train_mse": final.curve[0] if final.curve else None,
+        "last_epoch_train_mse": final.curve[-1] if final.curve else None,
+        "epochs_trained": len(final.curve),
+        "scopes_without_spread": int(final.spread.isna().sum()),
+        "edges_fragment_smarts": len(final.passing["fragment_smarts"][0]),
+        "edges_fragment_constant": len(final.passing["fragment_constant"][0]),
+        "test_rows_without_a_scale": int(test[scope].map(final.spread).isna().sum()),
+        "parameters": int(
+            sum(parameter.numel() for parameter in final.model.parameters())
+        ),
+        **{f"vocabulary_{name}": size for name, size in final.vocabularies.sizes().items()},
         **{f"test_{name}": value for name, value in test_features.coverage.items()},
     }
     _logger.info("Arm %s: %s", arm, notes)

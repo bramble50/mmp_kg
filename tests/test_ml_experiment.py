@@ -18,7 +18,7 @@ import pandas as pd
 import pytest
 
 from mmp_kg import ml
-from mmp_kg.ml import export, splits
+from mmp_kg.ml import export, features, splits
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -145,9 +145,10 @@ def test_every_arm_the_runner_declares_has_a_column_and_a_label(runner):
     assert set(runner.GNN_ARMS) == set(runner.ARM_LABELS)
     columns = list(runner.GNN_ARMS.values()) + list(runner.BASELINE_ARMS.values())
     assert len(columns) == len(set(columns))
-    from mmp_kg.ml import gnn
-
-    assert set(runner.GNN_ARMS) == set(gnn.ARM_SCOPES)
+    # From ``features``, not ``gnn``: this file runs in the dev-only CI job,
+    # where PyTorch is not installed, and importing ``gnn`` here fails the
+    # whole module with ModuleNotFoundError.
+    assert set(runner.GNN_ARMS) == set(features.ARM_SCOPES)
 
 
 def test_an_unanswered_arm_is_written_as_null_rather_than_NaN(runner):
@@ -178,14 +179,10 @@ def test_a_row_no_arm_answered_still_counts_towards_its_endpoint(runner, monkeyp
     selection.
     """
     stub = types.ModuleType("mmp_kg.ml.gnn")
-    stub.ARM_SCOPES = {
-        "assay": "property_name",
-        "endpoint_with_assay": "endpoint_key",
-        "endpoint": "endpoint_key",
-    }
+    stub.ARM_SCOPES = features.ARM_SCOPES
     stub.DEFAULT_HYPERPARAMETERS = object()
 
-    def train_arm(arm, train, validation, test, pair_rules, scaffolds, **kwargs):
+    def train_arm(arm, train, inner_train, validation, test, pair_rules, scaffolds, **kwargs):
         answer = pd.Series(np.nan, index=test.index)
         return types.SimpleNamespace(name=arm, predicted=answer, notes={"arm": arm})
 
@@ -276,3 +273,95 @@ def test_a_row_no_arm_answered_still_counts_towards_its_endpoint(runner, monkeyp
     # may be missing from the table.
     assert endpoints == set(deltas["endpoint_key"][held_out])
     assert set(result["arms_that_answered_nothing"]) == set(runner.ARM_LABELS.values())
+
+
+def test_no_arm_answering_is_not_every_arm_answering(runner, monkeypatch):
+    """An empty set of columns satisfies every test of every column.
+
+    ``frame[[]].notna().all(axis=1)`` is true of every row, so a split where no
+    arm answered anything reports every scored row as answered by every arm --
+    a perfect coverage figure for a run that produced nothing, beside an empty
+    table. The intersection is therefore taken over every arm the runner
+    declares rather than over the arms that happened to answer.
+    """
+    stub = types.ModuleType("mmp_kg.ml.gnn")
+    stub.ARM_SCOPES = features.ARM_SCOPES
+    stub.DEFAULT_HYPERPARAMETERS = object()
+
+    def train_arm(arm, train, inner_train, validation, test, pair_rules, scaffolds, **kwargs):
+        answer = pd.Series(np.nan, index=test.index)
+        return types.SimpleNamespace(name=arm, predicted=answer, notes={"arm": arm})
+
+    stub.train_arm = train_arm
+    monkeypatch.setitem(sys.modules, "mmp_kg.ml.gnn", stub)
+    monkeypatch.setattr(ml, "gnn", stub, raising=False)
+
+    # Every baseline declines as well: one property, measured on one pair, so
+    # whichever fold holds that pair out has no training row for it.
+    compounds = pd.DataFrame(
+        [{"public_id": f"C{index}", "smiles": "C" * (index + 1)} for index in range(4)]
+    )
+    scaffolds = pd.DataFrame(
+        [
+            {"public_id": "C0", "constant": "CC"},
+            {"public_id": "C1", "constant": "CC"},
+            {"public_id": "C2", "constant": "CCC"},
+            {"public_id": "C3", "constant": "CCC"},
+        ]
+    )
+    deltas = pd.DataFrame(
+        [
+            {"from_id": "C0", "to_id": "C1", "property_name": "p",
+             "base_property": "p", "scale": "raw", "endpoint_key": "one|b|c",
+             "document_key": "D", "delta": 1.0},
+            {"from_id": "C2", "to_id": "C3", "property_name": "q",
+             "base_property": "q", "scale": "raw", "endpoint_key": "two|b|c",
+             "document_key": "D", "delta": 2.0},
+        ]
+    )
+    graph = export.GraphExport(
+        compounds=compounds,
+        deltas=deltas,
+        pair_rules=pd.DataFrame(
+            columns=["from_id", "to_id", "rule_environment_key", "radius"]
+        ),
+        rule_statistics=pd.DataFrame(
+            columns=["rule_key", "property_name", "scale", "document_key", "radius",
+                     "count", "censored_pairs", "rule_environment_key"]
+        ),
+        scaffolds=scaffolds,
+        documents=pd.DataFrame([{"public_id": f"C{index}", "document_key": "D"}
+                                for index in range(4)]),
+        properties=pd.DataFrame(
+            [{"name": "p", "base_property": "p", "endpoint_key": "one|b|c"},
+             {"name": "q", "base_property": "q", "endpoint_key": "two|b|c"}]
+        ),
+        values=pd.DataFrame(columns=["public_id", "property_name", "value"]),
+        counts={"Compound": 4},
+    )
+    split = splits.scaffold_split(scaffolds, seed=2, n_folds=2)
+    result = runner.run_split(
+        "scaffold", split, deltas, graph, seed=0,
+        hyperparameters=stub.DEFAULT_HYPERPARAMETERS,
+    )
+
+    held_out = splits.fold_of_pairs(split, deltas) >= 0
+    assert int(held_out.sum()) == 2
+    assert result["rows_scored"] == 2
+    # Nothing answered anything, so nothing was answered by everything.
+    assert result["rows_every_arm_answered"] == 0
+    assert result["table_rows_every_arm_answered"] is None
+    assert set(result["arms_that_answered_nothing"]) == set(
+        result["arms_every_row_counts_for"]
+    )
+    # And both rows are still accounted for, at their own endpoints.
+    endpoints = {row["endpoint_key"] for row in result["table"]}
+    assert endpoints == {"one|b|c", "two|b|c"}
+
+
+def test_an_epoch_ceiling_of_nought_is_refused_at_the_command_line(runner):
+    """Before a run rather than after it, and with a reason."""
+    for value in ("0", "-1"):
+        with pytest.raises(SystemExit):
+            runner.main(["--epochs", value, "-o", "/dev/null"])
+    assert runner._positive("3") == 3

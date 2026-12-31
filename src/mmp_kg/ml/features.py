@@ -51,6 +51,17 @@ _logger = logging.getLogger(__name__)
 #: The radii the graph stores, each kept as its own channel.
 RADII: tuple[int, ...] = (0, 1, 2, 3, 4, 5)
 
+#: What each arm of the experiment standardises its target within, and keys its
+#: task embedding on. Here rather than in :mod:`mmp_kg.ml.gnn` because it is
+#: the only thing a caller needs to know about the arms before it has a model,
+#: and that module imports PyTorch at import time: a runner or a test that
+#: reads the map should not have to install PyTorch to read it.
+ARM_SCOPES: dict[str, str] = {
+    "assay": "property_name",
+    "endpoint_with_assay": "endpoint_key",
+    "endpoint": "endpoint_key",
+}
+
 #: The index every vocabulary reserves for a token training never saw.
 UNSEEN = 0
 
@@ -334,6 +345,18 @@ def build_features(
             ),
             "unseen_smarts_share": vocabularies.smarts.unseen_share(environments["smarts"]),
             "unseen_constant_share": vocabularies.constant.unseen_share(constants["constant"]),
+            # The assay and the endpoint matter as much as the fragments. On a
+            # split by document every held-out assay is absent from training,
+            # so the assay covariate lands in the unseen slot on every row and
+            # cannot tell one campaign from another there. An arm's figures
+            # cannot be read as evidence about assay identity unless this is
+            # known, so it is recorded beside the rest rather than inferred.
+            "unseen_assay_share": vocabularies.assay.unseen_share(
+                pairs["property_name"]
+            ),
+            "unseen_endpoint_share": vocabularies.endpoint.unseen_share(
+                pairs["endpoint_key"]
+            ),
             "environment_rows": float(len(environments)),
         },
     )

@@ -160,7 +160,7 @@ def run_split(
         for arm, column in GNN_ARMS.items():
             started = time.time()
             prediction = gnn.train_arm(
-                arm, inner_train, validation, test,
+                arm, train, inner_train, validation, test,
                 graph.pair_rules, graph.scaffolds,
                 seed=seed, hyperparameters=hyperparameters,
             )
@@ -212,23 +212,32 @@ def run_split(
     scored = deltas.join(predictions)[held_out]
 
     every_arm = {**{ARM_LABELS[arm]: GNN_ARMS[arm] for arm in GNN_ARMS}, **BASELINE_ARMS}
-    # An arm that answered nothing anywhere on this split would otherwise
-    # render as a column of blanks beside every endpoint.
-    arms = {
-        label: column
-        for label, column in every_arm.items()
-        if scored[column].notna().any()
-    }
-    table = report.per_endpoint(scored, arms)
+    # Every declared arm, including one that answered nothing anywhere: it
+    # renders as a column of blanks with a nought count beside each endpoint,
+    # which is what happened, where dropping it would lose the endpoints no arm
+    # answered out of the table altogether. Which arms those were is recorded
+    # below so that a blank column is not mistaken for a failed write.
+    silent = sorted(
+        label for label, column in every_arm.items() if not scored[column].notna().any()
+    )
+    table = report.per_endpoint(scored, every_arm)
     censoring = report.pooled_censored_share(fold_censoring)
     full = report.baseline_table(table, censoring, split=name)
 
     # The rows every arm answered. An arm that declines a row is not wrong, but
     # a mean error over a different set of rows is not a comparison, so the
     # table that decides the headline is this one.
-    common = scored[scored[list(arms.values())].notna().all(axis=1)]
+    #
+    # Over every *declared* arm, not every arm that answered something: with an
+    # empty column list ``all(axis=1)`` is true of every row, so a split where
+    # no arm answered anything would report every row as answered by every arm
+    # -- a perfect score for a run that produced nothing. A single-document
+    # split reaches that state.
+    common = scored[scored[list(every_arm.values())].notna().all(axis=1)]
     common_table = (
-        report.baseline_table(report.per_endpoint(common, arms), censoring, split=name)
+        report.baseline_table(
+            report.per_endpoint(common, every_arm), censoring, split=name
+        )
         if not common.empty
         else None
     )
@@ -238,7 +247,8 @@ def run_split(
         "folds": split.n_folds,
         "rows_scored": len(scored),
         "rows_every_arm_answered": len(common),
-        "arms_that_answered_nothing": sorted(set(every_arm) - set(arms)),
+        "arms_every_row_counts_for": sorted(every_arm),
+        "arms_that_answered_nothing": silent,
         "dropped_crossing_pairs": int(crossing["crossing"].sum()),
         "notes": {arm: entries for arm, entries in notes.items() if entries},
         "censoring": censoring.to_dict(orient="records"),
@@ -270,6 +280,22 @@ def _json_safe(value):
     return value
 
 
+def _positive(value: str) -> int:
+    """An epoch ceiling of nought or less trains nothing and still predicts.
+
+    The model would be exported and scored at its initialisation, which looks
+    like a figure and is a random projection of the vocabulary. Rejected here
+    rather than at the end of a run.
+    """
+    number = int(value)
+    if number < 1:
+        raise argparse.ArgumentTypeError(
+            f"must be at least 1 epoch, not {number}: a run of {number} epochs "
+            "would score an untrained model"
+        )
+    return number
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--output", type=Path, required=True)
@@ -285,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
         "--split", choices=("scaffold", "document", "both"), default="both"
     )
     parser.add_argument(
-        "--epochs", type=int, default=None,
+        "--epochs", type=_positive, default=None,
         help="Ceiling on training epochs per fold; the default is the fixed "
              "hyperparameter. Lower it for a smoke run, and say so beside any "
              "figure it produces.",
