@@ -78,7 +78,11 @@ autodoc_default_options = {
 }
 # Importing the package must not require a ChEMBL dump or a live Neo4j; these
 # are heavyweight scientific dependencies that need not be installed to build.
-autodoc_mock_imports = ["rdkit", "mmpdblib"]
+# ``torch`` is mocked for the same reason and one more: the docs job installs
+# the ``dev`` extra, not ``ml``, so that CI never downloads PyTorch, and
+# ``mmp_kg.ml.gnn`` imports it at module level. Without the mock, autodoc fails
+# to import that module and every reference to it is an unresolved target.
+autodoc_mock_imports = ["rdkit", "mmpdblib", "torch"]
 
 napoleon_google_docstring = True
 napoleon_numpy_docstring = True
