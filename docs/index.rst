@@ -1780,16 +1780,24 @@ other end of the probe's range:
     $ python tools/run_ml_experiment.py --seed 0 --folds 5 --split scaffold \
         --batch-size 4096 --learning-rate 6e-3 -o sensitivity.json
 
-That run, 649.3 s over the same five folds, reaches the same conclusion without
-reaching it quite as flatly. A graph arm has the lower MAE on 22 of the 33
-endpoints, as at the reported defaults. Among the 17 eligible endpoints the
-interval is clear **for** an arm on two -- ``cl|ml.min-1.g-1|homo sapiens`` at
-228 rows and ``ppb|%|mus musculus`` at 23, 251 rows between them -- where the
-reported configuration has none, and clear **against** on three holding 6,596
-rows, where the reported configuration has six holding 10,358. Two clear
-intervals out of 51 comparisons is what chance gives, and the direction of the
-weight is unchanged: the rows that can tell the arms apart say the fragment-pair
-mean is ahead.
+That configuration was run twice, 649.3 s and 722.7 s over the same five folds,
+and the pair is more informative than either. Both reach the same conclusion as
+the defaults on the large endpoints, and both differ from the defaults in the
+same small way: a graph arm has the lower MAE on 22 and 21 of the 33 endpoints,
+and among the 17 eligible endpoints an interval is clear **for** an arm on two
+(251 rows) in the first run and one (23 rows) in the second, where the reported
+configuration has none. But the two runs do not agree on *which*: only
+``ppb|%|mus musculus``, 23 rows in 21 components, is clear for an arm in both.
+Nor do they agree on the other direction -- three endpoints clear against,
+holding 6,596 rows, in the first; six, holding 7,727, in the second.
+
+That disagreement is the run-to-run variation of the section above, arriving in
+the counts rather than the decimals. It lands on the small endpoints, where a
+difference of a few hundredths is both the whole signal and within the noise
+between runs. Read the alternative configuration as saying that the picture is
+not quite as flat as the defaults make it look, that the one candidate win
+worth a second look holds 23 rows, and that no count of clear intervals on
+small endpoints should be trusted from a single run.
 
 Note also the direction of the bias. Anything these two values gained from
 seeing fold 1's rows can only flatter the model, and the model still loses, so

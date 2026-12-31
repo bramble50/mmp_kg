@@ -85,7 +85,10 @@ A model over the graph, in three arms
   and differ on all three model columns, by a median of 0.005 in standardised
   units, because four threads reduce the scatter-mean in whatever order they
   finish in. Per-endpoint MAE moves by a median of 0.0010 and at most 0.059 (a
-  two-row endpoint); not one directional conclusion moves.
+  two-row endpoint); not one directional conclusion moves. At the alternative
+  hyperparameters the counts themselves move, on the small endpoints: two runs
+  of that configuration report two and one endpoints clear for an arm and three
+  and six clear against, agreeing on only one endpoint of 23 rows.
 - **New** ``--batch-size`` and ``--learning-rate`` on the runner. The batch
   size and learning rate were chosen once on fold 0's inner validation slice,
   which is fold 1's test rows -- 2,687 of the scaffold split's 16,827 scored
