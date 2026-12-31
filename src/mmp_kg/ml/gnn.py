@@ -98,9 +98,6 @@ ARM_SCOPES: dict[str, str] = {
     "endpoint": "endpoint_key",
 }
 
-#: Which arms are told the assay a row came from.
-ARMS_WITH_ASSAY_COVARIATE: frozenset[str] = frozenset({"assay", "endpoint_with_assay"})
-
 
 @dataclass(frozen=True)
 class Hyperparameters:

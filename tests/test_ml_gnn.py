@@ -87,6 +87,10 @@ def test_the_three_arms_differ_in_exactly_what_the_prompt_asks(fold, small):
     sizes = {"fragment": 5, "smarts": 4, "constant": 3, "assay": 4, "endpoint": 3}
     assert gnn.MatchedPairModel(sizes, arm="endpoint_with_assay").assay is not None
     assert gnn.MatchedPairModel(sizes, arm="endpoint").assay is None
+    # In the per-assay arm the assay *is* the task, so a second assay table
+    # would give that arm two embeddings of the same thing and quietly make it
+    # a different model from the other two.
+    assert gnn.MatchedPairModel(sizes, arm="assay").assay is None
     # The pooled arm without a covariate must not be able to read the assay by
     # another route: its task table is the endpoint's, which is smaller.
     assert gnn.MatchedPairModel(sizes, arm="endpoint").task.num_embeddings == 3

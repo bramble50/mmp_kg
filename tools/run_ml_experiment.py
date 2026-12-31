@@ -202,11 +202,23 @@ def run_split(
 
         notes["global_mean"].append({"fold": fold, "train_rows": len(train)})
 
-    scored = deltas.join(predictions)
-    answered = scored[list(GNN_ARMS.values())].notna().any(axis=1)
-    scored = scored[answered | scored[list(BASELINE_ARMS.values())].notna().any(axis=1)]
+    # Every row that was held out in some fold, whether an arm answered it or
+    # not. Filtering to the answered rows instead would drop an endpoint no arm
+    # could answer out of the table altogether, which reports a coverage
+    # failure as an absence -- the one reading these tables must not have. A
+    # row whose two compounds landed in different folds is never in any test
+    # set and is counted as the split's cost above, not as an arm's failure.
+    held_out = splits.fold_of_pairs(split, deltas) >= 0
+    scored = deltas.join(predictions)[held_out]
 
-    arms = {**{ARM_LABELS[arm]: GNN_ARMS[arm] for arm in GNN_ARMS}, **BASELINE_ARMS}
+    every_arm = {**{ARM_LABELS[arm]: GNN_ARMS[arm] for arm in GNN_ARMS}, **BASELINE_ARMS}
+    # An arm that answered nothing anywhere on this split would otherwise
+    # render as a column of blanks beside every endpoint.
+    arms = {
+        label: column
+        for label, column in every_arm.items()
+        if scored[column].notna().any()
+    }
     table = report.per_endpoint(scored, arms)
     censoring = report.pooled_censored_share(fold_censoring)
     full = report.baseline_table(table, censoring, split=name)
@@ -226,6 +238,7 @@ def run_split(
         "folds": split.n_folds,
         "rows_scored": len(scored),
         "rows_every_arm_answered": len(common),
+        "arms_that_answered_nothing": sorted(set(every_arm) - set(arms)),
         "dropped_crossing_pairs": int(crossing["crossing"].sum()),
         "notes": {arm: entries for arm, entries in notes.items() if entries},
         "censoring": censoring.to_dict(orient="records"),

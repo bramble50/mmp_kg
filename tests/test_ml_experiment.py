@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from mmp_kg.ml import splits
+from mmp_kg import ml
+from mmp_kg.ml import export, splits
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -160,3 +162,106 @@ def test_an_unanswered_arm_is_written_as_null_rather_than_NaN(runner):
     assert safe["splits"][0]["table"][0]["mae"] is None
     assert safe["splits"][0]["table"][0]["n"] == 3
     assert isinstance(safe["splits"][0]["table"][0]["n"], int)
+
+
+def test_a_row_no_arm_answered_still_counts_towards_its_endpoint(runner, monkeypatch):
+    """A coverage failure must not be reported as an absence.
+
+    Filtering the scored rows down to the ones some arm answered removes an
+    endpoint every arm declined from the table altogether -- the same failure
+    the renderer had in PR 5a, one stage earlier, and not a hypothetical: on
+    the document split the per-assay arms answer nothing at all, and 28 of the
+    34 endpoints disappeared from the first run this way.
+
+    The model is stubbed to answer nothing, which is what the arms do on a
+    held-out document and also keeps PyTorch out of a test about row
+    selection.
+    """
+    stub = types.ModuleType("mmp_kg.ml.gnn")
+    stub.ARM_SCOPES = {
+        "assay": "property_name",
+        "endpoint_with_assay": "endpoint_key",
+        "endpoint": "endpoint_key",
+    }
+    stub.DEFAULT_HYPERPARAMETERS = object()
+
+    def train_arm(arm, train, validation, test, pair_rules, scaffolds, **kwargs):
+        answer = pd.Series(np.nan, index=test.index)
+        return types.SimpleNamespace(name=arm, predicted=answer, notes={"arm": arm})
+
+    stub.train_arm = train_arm
+    monkeypatch.setitem(sys.modules, "mmp_kg.ml.gnn", stub)
+    # ``from mmp_kg.ml import gnn`` reads the attribute off the package once
+    # anything has imported the real module, so the entry in sys.modules alone
+    # does not stand in for it.
+    monkeypatch.setattr(ml, "gnn", stub, raising=False)
+
+    compounds = pd.DataFrame(
+        [{"public_id": f"C{index}", "smiles": "C" * (index + 1)} for index in range(4)]
+    )
+    # The two compounds of a pair share a scaffold, so each pair is held out
+    # whole; seed 2 puts the two scaffolds in different folds, which is what
+    # gives both folds something to train on and something to score.
+    scaffolds = pd.DataFrame(
+        [
+            {"public_id": "C0", "constant": "CC"},
+            {"public_id": "C1", "constant": "CC"},
+            {"public_id": "C2", "constant": "CCC"},
+            {"public_id": "C3", "constant": "CCC"},
+        ]
+    )
+    # ``p`` is measured on both pairs, so whichever pair is held out the other
+    # gives the global mean something to answer with. ``r`` and ``s`` are
+    # measured on one pair each, so in the fold where that pair is held out no
+    # arm can answer them at all -- which is the case this test is about.
+    deltas = pd.DataFrame(
+        [
+            {"from_id": "C0", "to_id": "C1", "property_name": "p",
+             "base_property": "p", "scale": "raw", "endpoint_key": "answered|b|c",
+             "document_key": "D", "delta": 1.0},
+            {"from_id": "C2", "to_id": "C3", "property_name": "p",
+             "base_property": "p", "scale": "raw", "endpoint_key": "answered|b|c",
+             "document_key": "D", "delta": 1.5},
+            {"from_id": "C0", "to_id": "C1", "property_name": "r",
+             "base_property": "r", "scale": "raw", "endpoint_key": "silent-one|b|c",
+             "document_key": "D", "delta": 2.0},
+            {"from_id": "C2", "to_id": "C3", "property_name": "s",
+             "base_property": "s", "scale": "raw", "endpoint_key": "silent-two|b|c",
+             "document_key": "D", "delta": 3.0},
+        ]
+    )
+    graph = export.GraphExport(
+        compounds=compounds,
+        deltas=deltas,
+        pair_rules=pd.DataFrame(
+            columns=["from_id", "to_id", "rule_environment_key", "radius"]
+        ),
+        rule_statistics=pd.DataFrame(
+            columns=["rule_key", "property_name", "scale", "document_key", "radius",
+                     "count", "censored_pairs", "rule_environment_key"]
+        ),
+        scaffolds=scaffolds,
+        documents=pd.DataFrame([{"public_id": f"C{index}", "document_key": "D"}
+                                for index in range(4)]),
+        properties=pd.DataFrame(
+            [{"name": "p", "base_property": "p", "endpoint_key": "answered|b|c"},
+             {"name": "r", "base_property": "r", "endpoint_key": "silent-one|b|c"},
+             {"name": "s", "base_property": "s", "endpoint_key": "silent-two|b|c"}]
+        ),
+        values=pd.DataFrame(columns=["public_id", "property_name", "value"]),
+        counts={"Compound": 4},
+    )
+    split = splits.scaffold_split(scaffolds, seed=2, n_folds=2)
+    assert set(split.fold_of_compound) == {0, 1}
+    result = runner.run_split(
+        "scaffold", split, deltas, graph, seed=0,
+        hyperparameters=stub.DEFAULT_HYPERPARAMETERS,
+    )
+
+    endpoints = {row["endpoint_key"] for row in result["table"]}
+    held_out = splits.fold_of_pairs(split, deltas) >= 0
+    assert result["rows_scored"] == int(held_out.sum())
+    # Whatever the folds did with these two rows, no endpoint that was held out
+    # may be missing from the table.
+    assert endpoints == set(deltas["endpoint_key"][held_out])
+    assert set(result["arms_that_answered_nothing"]) == set(runner.ARM_LABELS.values())
