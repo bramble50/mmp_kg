@@ -1758,10 +1758,14 @@ appears in the validation slice.
 
 The difference is not small. On fold 0 of the scaffold split the model reached
 an inner-validation MSE of **0.4026** against a slice cut the first way and
-**1.0518** against the same fold cut properly -- on a standardised target,
-whose variance is 1 by construction. The first number says the model explained
-60% of the variance; the second says it explained none. No test row was
-involved in either, which is why nothing but a test of the compound guarantee
+**1.0518** against the same fold cut properly. Both are on a target divided by
+a spread fitted on the training rows, so neither is a fraction of the
+validation slice's own variance -- that spread is not the validation slice's,
+and an MSE of 1 is only approximately "no better than the mean". The slice's
+own variance about its own mean now travels beside the MSE in every arm's notes
+for exactly that reason. What the pair of numbers does say is that cutting the
+slice the wrong way more than halved the error on it, while no test row was
+involved in either -- which is why nothing but a test of the compound guarantee
 itself would have shown it. The price of cutting it properly is the inner
 boundary's crossing pairs: 11,007 of fold 0's 33,124 training rows, a third of
 them, which is the same price the outer split pays and is recorded per fold in
