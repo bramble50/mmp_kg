@@ -401,3 +401,16 @@ def test_the_runner_loads_where_pytorch_is_not_installed(monkeypatch):
     loaded = _load("run_ml_experiment")
     assert set(loaded.GNN_ARMS) == set(features.ARM_SCOPES)
     assert loaded.ARM_LABELS and loaded.BASELINE_ARMS
+
+
+def test_a_nonpositive_learning_rate_is_refused_at_the_command_line():
+    """A learning rate of nought trains nothing and reports a figure anyway.
+
+    ``--batch-size`` goes through the same positive-integer type as
+    ``--epochs``; the learning rate is a float and needs its own check.
+    """
+    runner = _load("run_ml_experiment")
+    for value in ("0", "-0.001"):
+        with pytest.raises(SystemExit) as raised:
+            runner.main(["-o", "unused.json", "--learning-rate", value])
+        assert raised.value.code == 2

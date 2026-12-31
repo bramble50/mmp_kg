@@ -1780,11 +1780,19 @@ other end of the probe's range:
     $ python tools/run_ml_experiment.py --seed 0 --folds 5 --split scaffold \
         --batch-size 4096 --learning-rate 6e-3 -o sensitivity.json
 
+That run, 665.5 s over the same five folds, reaches the same conclusion by the
+same measure: a graph arm has the lower MAE on 21 of the 33 endpoints instead of
+23, the interval is clear for an arm on **one** endpoint -- ``ppb|%|mus
+musculus``, 23 rows in 21 components, -0.0880 [-0.1699, -0.0124] -- and clear
+against on six holding 7,727 rows, ``logd7.4`` and ``solubility|nm`` among them.
+One 23-row endpoint out of 51 comparisons is what chance gives.
+
 Note also the direction of the bias. Anything these two values gained from
 seeing fold 1's rows can only flatter the model, and the model still loses, so
 the exposure cannot have manufactured the conclusion on this page -- but it
-could have hidden a slightly worse one, which is why the figure and the fix are
-recorded rather than argued away.
+could have hidden a slightly worse one, which is why the figure, the
+sensitivity run and the cost of the real fix are recorded rather than argued
+away.
 
 What the arms are allowed to know
 ---------------------------------
