@@ -50,8 +50,13 @@ def test_the_difference_is_paired_row_by_row(compare_arms):
     every row and the other by 0.5, whatever the row's own size.
     """
     delta = np.array([0.0, 10.0, -40.0, 100.0])
+    # Both arms' errors vary from row to row, and vary together: each is wrong
+    # by half as much again as the row before. Only a comparison that subtracts
+    # row by row sees the constant half-unit between them; one that subtracts
+    # the other arm's *mean* error sees the spread of the rows instead.
+    size = np.array([1.0, 3.0, 5.0, 7.0])
     result = compare_arms.paired_difference(
-        _frame(delta, delta + 1.0, delta + 0.5),
+        _frame(delta, delta + size, delta + size - 0.5),
         "gnn (endpoint)",
         "fragment_pair_mean",
         resamples=200,

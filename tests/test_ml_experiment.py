@@ -8,6 +8,7 @@ against the previous bytes.
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
 import types
@@ -365,3 +366,35 @@ def test_an_epoch_ceiling_of_nought_is_refused_at_the_command_line(runner):
         with pytest.raises(SystemExit):
             runner.main(["--epochs", value, "-o", "/dev/null"])
     assert runner._positive("3") == 3
+
+
+def test_the_runner_loads_where_pytorch_is_not_installed(monkeypatch):
+    """The dev-only CI job has no PyTorch, and runs this file.
+
+    ``mmp_kg.ml.gnn`` imports torch at module level, so anything that reads the
+    arms' metadata at import time takes the whole module down with
+    ``ModuleNotFoundError`` in that job -- which is how this test file broke
+    ``test (3.11)`` and ``test (3.13)`` once already. The metadata therefore
+    lives in ``mmp_kg.ml.features``, which imports no torch, and the import is
+    exercised here with torch blocked rather than trusted to CI.
+    """
+
+    class Blocker:
+        def find_spec(self, name, path=None, target=None):
+            if name == "torch" or name.startswith("torch."):
+                raise ImportError(f"No module named {name!r} (blocked for this test)")
+            # Anything else: fall through to the finders after this one.
+
+    for name in [name for name in sys.modules if name.startswith("torch")]:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    for name in [name for name in sys.modules if name.startswith("mmp_kg.ml.gnn")]:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setattr(ml, "gnn", None, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [Blocker(), *sys.meta_path])
+
+    with pytest.raises(ImportError):
+        importlib.import_module("torch")
+
+    loaded = _load("run_ml_experiment")
+    assert set(loaded.GNN_ARMS) == set(features.ARM_SCOPES)
+    assert loaded.ARM_LABELS and loaded.BASELINE_ARMS

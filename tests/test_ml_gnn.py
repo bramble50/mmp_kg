@@ -394,9 +394,16 @@ def test_the_model_is_refitted_on_the_rows_the_baselines_get(fold, small):
     # four to six pairs, so a larger slice would hold every token the whole
     # training frame holds and the vocabularies would coincide by accident.
     inner_train = fold["train"].iloc[:9]
+    # A ceiling the inner slice will not reach, so that "trained for the chosen
+    # number of epochs" and "trained to the ceiling" are different numbers: at
+    # ``small``'s ceiling of 2 they coincide and the assertion below cannot
+    # fail.
+    roomy = gnn.hyperparameters_from(
+        dimension=8, hidden=16, rounds=1, epochs=12, patience=2, batch_size=16
+    )
     prediction = gnn.train_arm(
         "endpoint", fold["train"], inner_train, fold["validation"], fold["test"],
-        fold["pair_rules"], fold["scaffolds"], seed=0, hyperparameters=small,
+        fold["pair_rules"], fold["scaffolds"], seed=0, hyperparameters=roomy,
     )
 
     # What the final fit was built from: the whole training frame.
@@ -421,8 +428,11 @@ def test_the_model_is_refitted_on_the_rows_the_baselines_get(fold, small):
 
     # And the epoch count still came from the inner slice.
     assert prediction.notes["epochs_chosen_on_inner_validation"] is True
-    assert 1 <= prediction.notes["epochs_selected"] <= small.epochs
+    assert 1 <= prediction.notes["epochs_selected"] < roomy.epochs
     assert prediction.notes["epochs_trained"] == prediction.notes["epochs_selected"]
+    assert prediction.notes["selection_epochs_trained"] >= prediction.notes[
+        "epochs_selected"
+    ]
 
 
 def test_an_epoch_ceiling_of_nought_is_refused_rather_than_scored(fold, small):
