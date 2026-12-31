@@ -389,7 +389,10 @@ def test_the_runner_loads_where_pytorch_is_not_installed(monkeypatch):
         monkeypatch.delitem(sys.modules, name, raising=False)
     for name in [name for name in sys.modules if name.startswith("mmp_kg.ml.gnn")]:
         monkeypatch.delitem(sys.modules, name, raising=False)
-    monkeypatch.setattr(ml, "gnn", None, raising=False)
+    # Removed rather than set to None: ``from mmp_kg.ml import gnn`` reads the
+    # attribute off the package first and would find None there without
+    # importing anything, which is a test that cannot fail.
+    monkeypatch.delattr(ml, "gnn", raising=False)
     monkeypatch.setattr(sys, "meta_path", [Blocker(), *sys.meta_path])
 
     with pytest.raises(ImportError):
