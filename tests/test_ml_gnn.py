@@ -499,3 +499,44 @@ def test_an_unknown_token_contributes_nothing_rather_than_something_arbitrary(sm
         assert float(weight[features.UNSEEN].abs().max()) == 0.0
         # And the rest of the table is not zeroed with it.
         assert float(weight[1:].abs().max()) > 0.0
+
+
+def test_an_unknown_token_contributes_nothing_after_the_rounds_too(fold):
+    """Zeroing the embedding is not the same as contributing nothing.
+
+    Index nought has no incident edge, so both of its pooled neighbourhoods are
+    nought and the round's update sees an all-nought input -- which a biased
+    ``nn.Linear`` sends to ``relu(bias)``, not to nought. Left there it is one
+    arbitrary vector, the same for every unknown token, compounded by each
+    further round; on the document split it would stand in for every single
+    held-out constant.
+
+    Biases are set positive here so that ``relu`` cannot hide the fault: with
+    the default initialisation a bias can be negative and the row comes out at
+    nought by luck.
+    """
+    model = gnn.MatchedPairModel(
+        {"fragment": 6, "smarts": 5, "constant": 5, "endpoint": 3, "assay": 3},
+        arm="endpoint",
+        hyperparameters=gnn.hyperparameters_from(dimension=4, hidden=8, rounds=2),
+    )
+    with torch.no_grad():
+        for block in (
+            *model.fragment_update,
+            *model.smarts_update,
+            *model.constant_update,
+        ):
+            block.bias.fill_(0.3)
+
+    # Edges over indices 1 and 2 only, as a training graph has: nothing is
+    # incident on nought.
+    edges = {
+        "fragment_smarts": (torch.tensor([1, 2]), torch.tensor([1, 2])),
+        "fragment_constant": (torch.tensor([1, 2]), torch.tensor([1, 2])),
+    }
+    tables = model.propagate(edges)
+
+    for name, table in tables.items():
+        assert float(table[features.UNSEEN].detach().abs().sum()) == 0.0, name
+        # And the rows that do have edges are not zeroed along with it.
+        assert float(table[1].detach().abs().sum()) > 0.0, name

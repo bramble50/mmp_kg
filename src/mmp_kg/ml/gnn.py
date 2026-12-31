@@ -183,6 +183,17 @@ def _scatter_mean(
     return total / count.clamp(min=1.0).unsqueeze(-1), count
 
 
+def _mask_unseen(table: torch.Tensor) -> torch.Tensor:
+    """Return ``table`` with the unseen row at nought, differentiably.
+
+    Multiplied rather than assigned, so the rows around it keep their gradient
+    and the masking itself contributes none.
+    """
+    keep = torch.ones(table.shape[0], 1, dtype=table.dtype, device=table.device)
+    keep[features.UNSEEN] = 0.0
+    return table * keep
+
+
 class MatchedPairModel(nn.Module):
     """Message passing over the transformation graph, then a head per pair."""
 
@@ -304,7 +315,18 @@ class MatchedPairModel(nn.Module):
                     torch.cat([constant, to_constant], dim=-1)
                 )
             )
-            fragment, smarts, constant = fragment_next, smarts_next, constant_next
+            # Back to nought for the unseen slot. Zeroing the embedding is not
+            # enough: index nought has no incident edge, so its two pooled
+            # neighbourhoods are nought too, and the update is a biased
+            # ``nn.Linear``, which sends an all-nought input to ``relu(bias)``.
+            # That is not nothing -- it is one arbitrary vector, the same for
+            # every unknown token, growing through each further round, and on
+            # the document split it would stand in for every constant. Masking
+            # it here keeps "an unknown token contributes nothing" true of what
+            # the head reads rather than only of the initialisation.
+            fragment = _mask_unseen(fragment_next)
+            smarts = _mask_unseen(smarts_next)
+            constant = _mask_unseen(constant_next)
 
         return {"fragment": fragment, "smarts": smarts, "constant": constant}
 

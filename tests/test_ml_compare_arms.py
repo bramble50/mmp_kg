@@ -195,10 +195,12 @@ def test_a_dependent_endpoint_gets_a_wider_interval_than_an_independent_one(
     independent pairs, and as 60 pairs that all share one compound. The second
     is one observation repeated, not sixty, and the interval has to say so.
     """
-    generator = np.random.default_rng(0)
+    # Exactly representable differences that genuinely vary: a constant
+    # difference would make the interval collapse by arithmetic rather than by
+    # the resampling, and the comparison below would pass on roundoff.
     delta = np.zeros(60)
-    noise = generator.normal(0.0, 1.0, 60)
-    left, right = np.abs(noise) + 0.1, np.abs(noise)
+    left = np.where(np.arange(60) % 2 == 0, 0.25, 0.75)
+    right = np.zeros(60)
 
     independent = compare_arms.paired_difference(
         _frame(delta, left, right),
@@ -211,11 +213,14 @@ def test_a_dependent_endpoint_gets_a_wider_interval_than_an_independent_one(
 
     assert independent["groups"] == 60
     assert dependent["groups"] == 1
-    assert independent["difference"] == pytest.approx(dependent["difference"])
-    # One group resampled with replacement is always the same group, so the
-    # interval collapses onto the point estimate: nothing is being estimated.
-    assert dependent["low"] == pytest.approx(dependent["high"])
-    assert independent["low"] < independent["high"]
+    assert independent["difference"] == pytest.approx(0.5)
+    assert dependent["difference"] == pytest.approx(0.5)
+    # One group resampled with replacement draws that group every time, so
+    # there is no interval to report rather than an interval of width nought.
+    assert dependent["low"] is None and dependent["high"] is None
+    # The independent case is an interval of real width around the same point.
+    assert independent["low"] < 0.5 < independent["high"]
+    assert (independent["high"] - independent["low"]) > 0.05
 
 
 def test_resampling_rows_understates_the_uncertainty(compare_arms):
@@ -308,3 +313,90 @@ def test_an_unknown_cluster_unit_is_refused_rather_than_guessed(compare_arms):
             frame, "gnn (endpoint)", "fragment_pair_mean",
             resamples=10, seed=0, cluster="scaffolds",
         )
+
+
+def test_one_independent_observation_has_no_interval_to_report(compare_arms):
+    """[-1, -1] from a single row reads as certainty and is the opposite.
+
+    Resampling one unit with replacement draws that unit every time, so every
+    percentile is the point estimate. The document split has an endpoint of
+    exactly one shared row, which was reported with an interval of width
+    nought and counted among the directional results.
+    """
+    single = _frame(np.array([0.0]), np.array([1.0]), np.array([0.0]))
+    result = compare_arms.paired_difference(
+        single, "gnn (endpoint)", "fragment_pair_mean", resamples=10000, seed=0
+    )
+    assert result["n"] == 1
+    assert result["groups"] == 1
+    assert result["difference"] == pytest.approx(1.0)
+    assert result["low"] is None
+    assert result["high"] is None
+
+    # And it is not counted as clear in either direction.
+    table = compare_arms.compare(
+        single, ["gnn (endpoint)"], "fragment_pair_mean",
+        resamples=200, seed=0, min_groups=1,
+    )
+    assert len(table) == 1
+    assert table["low"].isna().all()
+    assert table["high"].isna().all()
+
+
+def test_the_resample_matrix_is_generated_in_batches(compare_arms):
+    """Memory, and the figures that must not change because of it.
+
+    The whole ``(resamples, groups)`` index matrix and the two arrays indexed
+    by it were held at once: at 9,210 rows and 10,000 resamples that is about
+    1.5 GiB for one endpoint, on a machine with 15 GiB for everything. Batching
+    bounds it, and the batch boundary must not change the answer -- including
+    a last batch that is shorter than the rest.
+    """
+    totals = np.array([1.0, 2.0, 3.0, 4.0, 5.0])
+    sizes = np.array([1.0, 2.0, 1.0, 3.0, 1.0])
+    whole = compare_arms._bootstrap_means(
+        totals, sizes, resamples=997, seed=7, batch=10_000_000
+    )
+    # 7 groups per batch of 35 index values, so 997 resamples is 142 batches
+    # and a last batch of 3.
+    batched = compare_arms._bootstrap_means(
+        totals, sizes, resamples=997, seed=7, batch=35
+    )
+    assert len(whole) == len(batched) == 997
+    # The draws are one sequence from one seeded generator either way, so the
+    # batched means are the unbatched means, in the same order.
+    assert np.array_equal(whole, batched)
+
+
+def test_a_predictions_file_from_another_run_is_refused(compare_arms, tmp_path):
+    """A stale CSV beside a JSON that never mentions that split.
+
+    The JSON was parsed and discarded, so a run written to a path an earlier
+    run had used was compared against the earlier run's predictions. Reusing
+    one output path for a single split is the ordinary way to arrive there.
+    """
+    results = tmp_path / "experiment.json"
+    results.write_text(
+        '{"splits": [{"split": "document", "rows_scored": 4}]}', encoding="utf-8"
+    )
+    stale = tmp_path / "experiment.scaffold.predictions.csv.gz"
+    pd.DataFrame({"endpoint_key": ["e1"], "delta": [0.0]}).to_csv(stale, index=False)
+
+    with pytest.raises(SystemExit, match="no split named 'scaffold'"):
+        compare_arms.predictions_of(
+            {"splits": [{"split": "document", "rows_scored": 4}]}, results, "scaffold"
+        )
+
+    # And a split that is named, whose CSV holds a different number of rows.
+    document = tmp_path / "experiment.document.predictions.csv.gz"
+    pd.DataFrame({"endpoint_key": ["e1"], "delta": [0.0]}).to_csv(document, index=False)
+    with pytest.raises(SystemExit, match="different runs"):
+        compare_arms.predictions_of(
+            {"splits": [{"split": "document", "rows_scored": 4}]}, results, "document"
+        )
+
+    # The matching case passes and returns the frame.
+    frame = compare_arms.predictions_of(
+        {"splits": [{"split": "document", "rows_scored": 1}]}, results, "document"
+    )
+    assert len(frame) == 1

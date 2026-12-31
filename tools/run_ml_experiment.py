@@ -305,11 +305,17 @@ def _positive(value: str) -> int:
 
 
 def _positive_rate(value: str) -> float:
-    """A learning rate of nought or less trains nothing and reports anyway."""
+    """A finite learning rate above nought.
+
+    ``float`` accepts ``nan``, ``inf`` and ``1e999`` (which parses as infinity),
+    and none of them is caught by a comparison with nought -- ``nan`` fails
+    every comparison and ``inf`` passes this one. Each would start an export
+    and a fold's training before the optimiser produced nonfinite predictions.
+    """
     number = float(value)
-    if number <= 0:
+    if not np.isfinite(number) or number <= 0:
         raise argparse.ArgumentTypeError(
-            f"a learning rate must be above nought, not {number}"
+            f"a learning rate must be a finite number above nought, not {number}"
         )
     return number
 

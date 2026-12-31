@@ -95,10 +95,22 @@ class Vocabulary:
         Reported rather than hidden: an arm whose test rows are mostly unseen
         tokens is not predicting from the graph, whatever its error looks like.
         """
-        indices = self.index_of(values)
-        if indices.size == 0:
-            return float("nan")
-        return float((indices == UNSEEN).mean())
+        return unseen_share_of(self.index_of(values))
+
+
+def unseen_share_of(indices: np.ndarray) -> float:
+    """The share of already-indexed values that fall in the unseen slot.
+
+    The counterpart of :meth:`Vocabulary.unseen_share` for indices that have
+    been computed once already. Coverage took the values a second time and
+    named the column itself, which meant a frame carrying a different endpoint
+    column reported the share of a column the indices did not come from -- or
+    raised, where only the configured column was there. An empty frame has no
+    share rather than a share of nought.
+    """
+    if indices.size == 0:
+        return float("nan")
+    return float((indices == UNSEEN).mean())
 
 
 def fit_vocabulary(name: str, values: Iterable) -> Vocabulary:
@@ -351,12 +363,8 @@ def build_features(
             # cannot tell one campaign from another there. An arm's figures
             # cannot be read as evidence about assay identity unless this is
             # known, so it is recorded beside the rest rather than inferred.
-            "unseen_assay_share": vocabularies.assay.unseen_share(
-                pairs["property_name"]
-            ),
-            "unseen_endpoint_share": vocabularies.endpoint.unseen_share(
-                pairs["endpoint_key"]
-            ),
+            "unseen_assay_share": unseen_share_of(assay),
+            "unseen_endpoint_share": unseen_share_of(endpoint),
             "environment_rows": float(len(environments)),
         },
     )

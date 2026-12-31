@@ -417,7 +417,9 @@ def test_a_nonpositive_learning_rate_is_refused_at_the_command_line():
     ``--epochs``; the learning rate is a float and needs its own check.
     """
     parser = _load("run_ml_experiment").build_parser()
-    for value in ("0", "-0.001"):
+    # nan fails every comparison with nought and inf passes this one, so
+    # neither is caught by a bare ``<= 0``; 1e999 parses as inf.
+    for value in ("0", "-0.001", "nan", "inf", "-inf", "1e999"):
         with pytest.raises(SystemExit) as raised:
             parser.parse_args(["-o", "unused.json", "--learning-rate", value])
         assert raised.value.code == 2

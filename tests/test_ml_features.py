@@ -302,3 +302,48 @@ def test_an_empty_fold_gives_empty_features_rather_than_raising():
     assert built.n_rows == 0
     assert built.rows_with_no_environment() == 0
     assert np.isnan(built.coverage["unseen_fragment_share"])
+
+
+def test_coverage_follows_the_endpoint_column_it_was_given(tiny):
+    """The share has to describe the indices, not a column named by coverage.
+
+    ``build_features`` takes ``endpoint_column`` and indexes that column;
+    coverage read ``pairs["endpoint_key"]`` regardless, so a frame carrying a
+    different endpoint column reported the share of a column the indices never
+    came from -- or raised, where the default column was not there at all.
+    """
+    pairs, pair_rules, scaffolds = tiny["train"], tiny["pair_rules"], tiny["scaffolds"]
+    renamed = pairs.rename(columns={"endpoint_key": "pooled_key"})
+    assert "endpoint_key" not in renamed.columns
+
+    vocabularies = features.fit_vocabularies(
+        renamed, pair_rules, scaffolds, endpoint_column="pooled_key"
+    )
+    built = features.build_features(
+        renamed, pair_rules, scaffolds, vocabularies, endpoint_column="pooled_key"
+    )
+    assert built.coverage["unseen_endpoint_share"] == pytest.approx(0.0)
+
+    # And where both columns are present and disagree, the share follows the
+    # one the indices came from.
+    both = renamed.copy()
+    both["endpoint_key"] = "never|seen|anywhere"
+    built_both = features.build_features(
+        both, pair_rules, scaffolds, vocabularies, endpoint_column="pooled_key"
+    )
+    assert built_both.coverage["unseen_endpoint_share"] == pytest.approx(0.0)
+    unseen = features.build_features(
+        both, pair_rules, scaffolds, vocabularies, endpoint_column="endpoint_key"
+    )
+    assert unseen.coverage["unseen_endpoint_share"] == pytest.approx(1.0)
+
+
+def test_an_empty_frame_has_no_share_rather_than_a_share_of_nought(tiny):
+    """Nought unseen of nought rows is not nought per cent unseen."""
+    pairs, pair_rules, scaffolds = tiny["train"], tiny["pair_rules"], tiny["scaffolds"]
+    vocabularies = features.fit_vocabularies(pairs, pair_rules, scaffolds)
+    empty = features.build_features(
+        pairs.iloc[:0], pair_rules, scaffolds, vocabularies
+    )
+    assert np.isnan(empty.coverage["unseen_endpoint_share"])
+    assert np.isnan(empty.coverage["unseen_assay_share"])
