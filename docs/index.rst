@@ -1684,6 +1684,211 @@ rather than a clean one, and ``censoring_coverage`` says what fraction of each
 endpoint's rule environments carried a count, so a figure drawn from part of
 an endpoint cannot pass for the whole of it.
 
+Training a model on the graph
+=============================
+
+The baselines above are the bar; :mod:`mmp_kg.ml.gnn` is the attempt to clear
+it. A pair's representation is assembled from the graph and from nothing else
+-- the two fragments of every rule environment the pair belongs to, in the
+label's direction, the environment SMARTS of each, the constants its two
+compounds share, and a task embedding -- after two rounds of message passing
+over the fragment-environment-constant graph that
+:func:`mmp_kg.ml.features.message_passing_edges` builds from the fold's
+**training pairs only**.
+
+The decomposition is what makes the attempt possible at all. The five-document
+build holds 50,266 distinct transformations against 9,638 distinct fragments
+and 17,828 distinct environment SMARTS, so a model embedding whole rule keys
+could only answer where the fragment-pair mean already answers. Embedding the
+parts is the one way a transformation seen nowhere in training can be placed,
+and placing those is the only thing a graph model could add.
+
+.. code-block:: console
+
+    $ python tools/run_ml_experiment.py --seed 0 --folds 5 -o experiment.json
+
+Three arms, and what separates them
+-----------------------------------
+
+================================ ================== ===================================
+arm                              target scope       task the head is conditioned on
+================================ ================== ===================================
+``gnn (assay)``                  ``property_name``  the assay
+``gnn (endpoint + assay)``       ``endpoint_key``   the endpoint, with the assay beside
+``gnn (endpoint)``               ``endpoint_key``   the endpoint alone
+================================ ================== ===================================
+
+Identical folds, identical vocabularies, identical hyperparameters, one seed.
+The first against the third is the whole cost or benefit of pooling the assays
+of an endpoint; the second against the third is the whole value of knowing
+which assay a row came from. One caveat belongs with the first comparison: all
+three arms share a trunk, so ``gnn (assay)`` is a per-assay *task*, not a
+per-assay *model*, where the fragment-pair mean's per-assay arm is a genuinely
+separate statistic per assay.
+
+Two more leaks, closed here
+---------------------------
+
+**A vocabulary fitted over every pair is not a leak of a label, and is still
+wrong.** It gives each held-out fragment, SMARTS and constant an embedding row
+trained from the other unseen rows' gradient, and it converts the honest answer
+the fragment-pair mean gives as a gap into a prediction. Every vocabulary here
+is fitted through the training pairs, with index nought reserved for everything
+else, and what falls in that slot is reported: on the scaffold split 34.0% of
+the held-out rows' fragments, 13.5% of their environment SMARTS and 42.9% of
+their constants were never seen in training; on the document split 50.6%, 46.7%
+and **100%** -- a held-out document shares no constant with the training
+documents at all, which is what the document split is for.
+
+**A message-passing graph over every pair is the same mistake in the
+neighbourhood.** It lets a held-out pair's own existence shape the
+representation used to predict it. The edges come from the training rows, so a
+held-out token reaches the model only as the unseen slot.
+
+The inner validation, and what it was worth
+-------------------------------------------
+
+Early stopping is a hyperparameter, so the slice it is chosen on must not be
+the held-out set. It is fold ``(f + 1) % n`` of the training rows -- and it has
+to be cut the way the outer split cuts, both compounds in the fold or neither.
+Selecting instead by the fold a row is *held out* in looks equivalent and is
+not: a row whose two compounds sit in two different folds is held out in
+neither, so it stays in the inner training rows while one of its compounds
+appears in the validation slice.
+
+The difference is not small. On fold 0 of the scaffold split the model reached
+an inner-validation MSE of **0.4026** against a slice cut the first way and
+**1.0518** against the same fold cut properly -- on a standardised target,
+whose variance is 1 by construction. The first number says the model explained
+60% of the variance; the second says it explained none. No test row was
+involved in either, which is why nothing but a test of the compound guarantee
+itself would have shown it. The price of cutting it properly is the inner
+boundary's crossing pairs: 11,007 of fold 0's 33,124 training rows, a third of
+them, which is the same price the outer split pays and is recorded per fold in
+the run's notes.
+
+What the three arms did
+-----------------------
+
+scaffold split, 16827 rows scored
+
+===================================== ==== ======== ============ ============= ============ ============= ====================== ======================= =========================== ============================ =================== ====================
+endpoint_key                          n    censored MAE (a) mean RMSE (a) mean MAE (b) rule RMSE (b) rule MAE (e) gnn, per assay RMSE (e) gnn, per assay MAE (f) gnn, pooled + assay RMSE (f) gnn, pooled + assay MAE (g) gnn, pooled RMSE (g) gnn, pooled
+===================================== ==== ======== ============ ============= ============ ============= ====================== ======================= =========================== ============================ =================== ====================
+logd7.4|(unknown)|(unknown)           3868 0        0.8501       1.148         0.7926       1.113         0.8685                 1.172                   0.8669                      1.167                        0.854               1.149
+ic50|nm|homo sapiens                  2581 0.05758  0.3895       0.5017        0.389        0.5072        0.391                  0.5027                  0.3908                      0.5045                       0.3914              0.5013
+solubility|nm|(unknown)               1909 0.001504 0.7065       0.9627        0.6763       0.929         0.7004                 0.9494                  0.7085                      0.9625                       0.7001              0.945
+inhibition|%|mammarenavirus lassaense 1122 0        1.056        1.427         1.107        1.495         1.199                  1.524                   1.148                       1.474                        1.078               1.448
+ic50|nm|rattus norvegicus             854  0.0781   0.3796       0.4898        0.3812       0.4984        0.4037                 0.5183                  0.3908                      0.5043                       0.3798              0.4874
+ic50|nm|mus musculus                  829  0.003027 0.2874       0.3748        0.2908       0.3763        0.2986                 0.3822                  0.2949                      0.3814                       0.2903              0.3764
+ppb|%|homo sapiens                    819  0        0.497        0.6676        0.4811       0.6679        0.5153                 0.6859                  0.5029                      0.6728                       0.5019              0.6696
+===================================== ==== ======== ============ ============= ============ ============= ====================== ======================= =========================== ============================ =================== ====================
+
+document split, 57241 rows scored
+
+===================================== ===== ======== ========== ============ ============= ========== ============ ============= ========================= =========================== ============================ ================= =================== ====================
+endpoint_key                          n     censored n (a) mean MAE (a) mean RMSE (a) mean n (b) rule MAE (b) rule RMSE (b) rule n (f) gnn, pooled + assay MAE (f) gnn, pooled + assay RMSE (f) gnn, pooled + assay n (g) gnn, pooled MAE (g) gnn, pooled RMSE (g) gnn, pooled
+===================================== ===== ======== ========== ============ ============= ========== ============ ============= ========================= =========================== ============================ ================= =================== ====================
+logd7.4|(unknown)|(unknown)           13421 0        0                                     0                                     0                                                                                  0
+ic50|nm|homo sapiens                  9210  0.05613  0                                     0                                     9210                      0.4016                      0.5225                       9210              0.4259              0.5498
+solubility|nm|(unknown)               6403  0.001425 0                                     0                                     6403                      0.715                       0.9476                       6403              0.7173              0.9531
+inhibition|%|mammarenavirus lassaense 3271  0        0                                     0                                     0                                                                                  0
+ic50|nm|mus musculus                  3128  0.002154 0                                     0                                     0                                                                                  0
+ic50|nm|rattus norvegicus             2982  0.0776   0                                     0                                     0                                                                                  0
+ppb|%|homo sapiens                    2433  0        0                                     0                                     0                                                                                  0
+permeability|nm s-1|(unknown)         2133  0        2133       0.3099       0.4476        2133       0.3099       0.4476        0                                                                                  0
+solubility|ug.ml-1|(unknown)          1976  0.1602   0                                     0                                     1976                      0.5634                      0.7272                       1976              0.5917              0.7605
+logd|(unknown)|(unknown)              1753  0.007504 1753       1.726        1.931         1753       1.726        1.931         0                                                                                  0
+permeability|10^-6 cm/s|(unknown)     1211  0.1417   0                                     0                                     0                                                                                  0
+ec50|nm|mammarenavirus lassaense      958   0.0479   0                                     0                                     0                                                                                  0
+ec50|nm|mammarenavirus juninense      948   0.04414  0                                     0                                     0                                                                                  0
+ec50|nm|mammarenavirus machupoense    857   0.06052  0                                     0                                     0                                                                                  0
+t1/2|hr|rattus norvegicus             783   0.2088   0                                     0                                     0                                                                                  0
+ec50|nm|homo sapiens                  746   0.005212 0                                     0                                     0                                                                                  0
+permeability|10'-6 cm/s|(unknown)     706   0.05066  0                                     0                                     0                                                                                  0
+===================================== ===== ======== ========== ============ ============= ========== ============ ============= ========================= =========================== ============================ ================= =================== ====================
+
+On the document split the per-assay arms answer nothing at all -- every property
+column belongs to one document, so a held-out document's assays have no
+training rows -- and ``gnn (assay)`` is named in the run's output as an arm that
+answered nothing rather than rendered as a column of blanks. It still trained:
+on four of the five folds it ran to the 60-epoch ceiling and drove its training
+MSE to 0.132, then had nothing it could answer with.
+
+scaffold split, 16827 rows scored
+
+=========================== ==== ======== ==================== ===================== ==================== ===================== =========================== ============================ =================== ====================
+endpoint_key                n    censored MAE (a) mean, pooled RMSE (a) mean, pooled MAE (b) rule, pooled RMSE (b) rule, pooled MAE (f) gnn, pooled + assay RMSE (f) gnn, pooled + assay MAE (g) gnn, pooled RMSE (g) gnn, pooled
+=========================== ==== ======== ==================== ===================== ==================== ===================== =========================== ============================ =================== ====================
+logd7.4|(unknown)|(unknown) 3868 0        0.8501               1.148                 0.7926               1.113                 0.8669                      1.167                        0.854               1.149
+ic50|nm|homo sapiens        2581 0.05758  0.3888               0.5001                0.3902               0.5077                0.3908                      0.5045                       0.3914              0.5013
+=========================== ==== ======== ==================== ===================== ==================== ===================== =========================== ============================ =================== ====================
+
+document split, 57241 rows scored
+
+===================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ========================= =========================== ============================ ================= =================== ====================
+endpoint_key                          n     censored n (a) mean, pooled MAE (a) mean, pooled RMSE (a) mean, pooled n (b) rule, pooled MAE (b) rule, pooled RMSE (b) rule, pooled n (f) gnn, pooled + assay MAE (f) gnn, pooled + assay RMSE (f) gnn, pooled + assay n (g) gnn, pooled MAE (g) gnn, pooled RMSE (g) gnn, pooled
+===================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ========================= =========================== ============================ ================= =================== ====================
+logd7.4|(unknown)|(unknown)           13421 0        0                                                             0                                                             0                                                                                  0
+ic50|nm|homo sapiens                  9210  0.05613  9210               0.3981               0.518                 9210               0.4081               0.5317                9210                      0.4016                      0.5225                       9210              0.4259              0.5498
+solubility|nm|(unknown)               6403  0.001425 6403               0.6989               0.934                 6403               0.6982               0.9315                6403                      0.715                       0.9476                       6403              0.7173              0.9531
+inhibition|%|mammarenavirus lassaense 3271  0        0                                                             0                                                             0                                                                                  0
+ic50|nm|mus musculus                  3128  0.002154 0                                                             0                                                             0                                                                                  0
+ic50|nm|rattus norvegicus             2982  0.0776   0                                                             0                                                             0                                                                                  0
+ppb|%|homo sapiens                    2433  0        0                                                             0                                                             0                                                                                  0
+permeability|nm s-1|(unknown)         2133  0        2133               0.3099               0.4476                2133               0.3099               0.4476                0                                                                                  0
+===================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ========================= =========================== ============================ ================= =================== ====================
+
+The answer
+----------
+
+**No arm beats the fragment-pair mean on any endpoint where the fragment-pair
+mean is worth beating.** A graph arm has the lower MAE on 24 of the 33
+endpoints it answered, which sounds like a result until the 24 are read beside
+the global mean: the same arms beat the global mean on only 15 endpoints, 4,295
+of the scaffold split's 16,826 scored rows. On the eight endpoints where the
+fragment-pair mean beats the global mean -- the endpoints where the
+transformation carries signal at all, 10,497 rows, 62% of the split -- no arm
+beats it on a single one. Where the rule mean is worth beating it is not
+beaten, and where it is beaten the global mean beats it too, which is a
+description of regression to the mean rather than of a model that learned
+chemistry.
+
+The document split says the same more bluntly. Of the four endpoints a pooled
+arm could answer, a graph arm beats the pooled fragment-pair mean on two
+(11,186 rows) and the pooled global mean on one (1,976 of 18,005), and on the
+one endpoint where the pooled rule mean beats the pooled global mean it is not
+beaten.
+
+**Pooling the assays of an endpoint helps the model, and hurts the rule mean.**
+``gnn (endpoint)`` has the lower MAE than ``gnn (assay)`` on 19 of 33
+endpoints, 12,687 of 16,826 rows, and on the document split pooling is the only
+reason a model arm answers at all. The assay covariate is worth less: it helps
+on 11 of 33 endpoints on the scaffold split, and on all four answerable
+endpoints on the document split, where knowing the assay is the only thing
+distinguishing two columns of one endpoint measured in different campaigns.
+
+Is the model broken, or is the signal absent?
+---------------------------------------------
+
+A flat validation curve has two explanations and only one of them is a finding,
+so both were checked. The training loss moves: averaged over the scaffold
+split's five folds it falls from 0.988 to 0.418 within seven to ten epochs
+while the inner validation sits at 1.000 -- the model fits the training rows
+and transfers nothing. And
+``tests/test_ml_gnn.py::test_the_model_can_learn_a_signal_the_graph_does_carry``
+fits a target the graph fully determines and requires the model to beat the
+global mean by more than a factor of two on held-out rows. If that test ever
+fails, the result on this page is a bug report and should be read as one.
+
+What would change the answer is more documents rather than a larger model. Both
+splits are starved in the same way: 42.9% of held-out constants unseen on the
+scaffold split and every one of them unseen on the document split, against five
+documents and 5,294 compounds. A model cannot place a transformation on a
+scaffold it has never met, and no amount of capacity invents the measurement
+that was never taken.
+
+
 Configuration
 =============
 

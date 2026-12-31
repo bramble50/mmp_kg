@@ -41,6 +41,9 @@ SHORT = {
     "descriptor_gbm (endpoint)": "(c) GBM, pooled",
     "fragment_pair_mean (covered)": "(b) rule, covered",
     "fragment_pair_mean (endpoint, covered)": "(b) rule, pooled, covered",
+    "gnn (assay)": "(e) gnn, per assay",
+    "gnn (endpoint + assay)": "(f) gnn, pooled + assay",
+    "gnn (endpoint)": "(g) gnn, pooled",
 }
 
 
