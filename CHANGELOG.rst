@@ -40,13 +40,18 @@ A model over the graph, in three arms
   split cuts.** Selecting it by the fold a row is held out in leaves a row
   whose compounds sit in two different folds in the inner training rows while
   one of its compounds appears in the validation slice, so the model stops on
-  rows sharing compounds with its training rows. No test row is involved, so
-  nothing shows it but a test of the compound guarantee itself.
+  rows sharing compounds with its training rows. The outer fold's own test rows
+  are not involved, so nothing shows it but a test of the compound guarantee
+  itself.
 - ``batch_size`` and ``learning_rate`` were chosen on the inner validation of
-  one training fold, whose test rows were never read. Both probes are recorded
-  on ``Hyperparameters``, including the first one's figures being worthless --
-  it predates the fix above -- and the second's six configurations all bottoming
-  out at the first epoch.
+  one training fold -- which is **another fold's test rows**, 2,687 of the
+  scaffold split's 16,827 scored rows, and they were then used for every fold.
+  Per fold the selection is clean: a fold's epoch count is chosen on another
+  fold's rows, never its own, so no row is predicted by a model whose own
+  selection saw it. Both probes are recorded on ``Hyperparameters``, including
+  the first one's figures being worthless -- it predates the fix above -- and
+  the second's six configurations all bottoming out at the first epoch; a
+  sensitivity run at the other end of that range reaches the same conclusion.
 - **Two fits per arm per fold.** The first chooses the number of epochs on the
   inner validation slice; the second refits from scratch on every outer
   training row for that many epochs, rebuilding the target scales, the
