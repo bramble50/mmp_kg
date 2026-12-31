@@ -1684,6 +1684,406 @@ rather than a clean one, and ``censoring_coverage`` says what fraction of each
 endpoint's rule environments carried a count, so a figure drawn from part of
 an endpoint cannot pass for the whole of it.
 
+Training a model on the graph
+=============================
+
+The baselines above are the bar; :mod:`mmp_kg.ml.gnn` is the attempt to clear
+it. A pair's representation is assembled from the graph and from nothing else
+-- the two fragments of every rule environment the pair belongs to, in the
+label's direction, the environment SMARTS of each, the constants its two
+compounds share, and a task embedding -- after two rounds of message passing
+over the fragment-environment-constant graph that
+:func:`mmp_kg.ml.features.message_passing_edges` builds from the fold's
+**training pairs only**.
+
+The decomposition is what makes the attempt possible at all. The five-document
+build holds 50,266 distinct transformations against 9,638 distinct fragments
+and 17,828 distinct environment SMARTS, so a model embedding whole rule keys
+could only answer where the fragment-pair mean already answers. Embedding the
+parts is the one way a transformation seen nowhere in training can be placed,
+and placing those is the only thing a graph model could add.
+
+.. code-block:: console
+
+    $ python tools/run_ml_experiment.py --seed 0 --folds 5 -o experiment.json
+
+Three arms, and what separates them
+-----------------------------------
+
+================================ ================== ===================================
+arm                              target scope       task the head is conditioned on
+================================ ================== ===================================
+``gnn (assay)``                  ``property_name``  the assay
+``gnn (endpoint + assay)``       ``endpoint_key``   the endpoint, with the assay beside
+``gnn (endpoint)``               ``endpoint_key``   the endpoint alone
+================================ ================== ===================================
+
+Identical folds, identical hyperparameters, one seed. The first against the
+third is the whole cost or benefit of pooling the assays of an endpoint; the
+second against the third is the whole value of knowing which assay a row came
+from. One caveat belongs with the first comparison: all three arms share a
+trunk, so ``gnn (assay)`` is a per-assay *task*, not a per-assay *model*, where
+the fragment-pair mean's per-assay arm is a genuinely separate statistic per
+assay.
+
+Fitted on the rows the baselines are fitted on
+----------------------------------------------
+
+Early stopping is a hyperparameter, so the slice it is chosen on must not be
+the held-out set. It is fold ``(f + 1) % n`` of the training rows -- and it has
+to be cut the way the outer split cuts, both compounds in the fold or neither.
+Selecting instead by the fold a row is *held out* in looks equivalent and is
+not: a row whose two compounds sit in two different folds is held out in
+neither, so it stays in the inner training rows while one of its compounds
+appears in the validation slice.
+
+On fold 0 of the scaffold split the model reached an inner-validation MSE of
+**0.4026** against a slice cut the first way and **1.0518** against the same
+fold cut properly. Cutting it the wrong way more than halved the error on it,
+and no test row was involved in either, which is why nothing but a test of the
+compound guarantee itself would have shown it.
+
+Cutting it properly costs the inner boundary's own crossing pairs: on fold 0 of
+the scaffold split the inner training rows are 22,117 of the fold's 35,811, a
+third of them gone. A model fitted on what is left, against baselines fitted on
+all 35,811, would lose the comparison partly for that reason -- so
+:func:`mmp_kg.ml.gnn.train_arm` fits twice. The first fit chooses the number of
+epochs on the inner slice. The second refits from scratch on **every** outer
+training row for exactly that many epochs, rebuilding the target scales, the
+vocabularies and the message-passing edges from those rows, and it is the
+second that predicts. The difference is not cosmetic: before the refit no arm
+beat the fragment-pair mean on any endpoint where that mean beats the global
+mean, and after it three do.
+
+Two values that saw another fold's test rows
+--------------------------------------------
+
+Per fold the selection is clean. A fold's epoch count is chosen on the slice
+cut from *its* training rows, which is another fold's test set, never its own,
+so no row is predicted by a model whose own selection saw it.
+
+Two values are not per fold. The batch size and the learning rate were chosen
+once, on fold 0's inner validation slice -- which is fold 1's test rows, 2,687
+of the scaffold split's 16,827 scored rows, as the run's own log shows under
+fold 0's ``validation_rows`` and fold 1's test count. Those two values were then
+used for every fold, fold 1 included, so for 2,687 rows they were informed by
+the rows they went on to predict.
+
+The honest fix is to select them inside each outer training set, which costs a
+run per configuration per fold. What is reported instead is that the probe
+ranked nothing -- six configurations all bottoming out at epoch 1 between
+1.0372 and 1.0518 -- and a sensitivity run of the whole scaffold split at the
+other end of the probe's range:
+
+.. code-block:: console
+
+    $ python tools/run_ml_experiment.py --seed 0 --folds 5 --split scaffold \
+        --batch-size 4096 --learning-rate 6e-3 -o sensitivity.json
+
+That configuration was run twice, 649.3 s and 722.7 s over the same five folds,
+and the pair is more informative than either. Both reach the same conclusion as
+the defaults on the large endpoints, and both differ from the defaults in the
+same small way: a graph arm has the lower MAE on 22 and 21 of the 33 endpoints,
+and among the 17 eligible endpoints an interval is clear **for** an arm on two
+(251 rows) in the first run and one (23 rows) in the second, where the reported
+configuration has none. But the two runs do not agree on *which*: only
+``ppb|%|mus musculus``, 23 rows in 21 components, is clear for an arm in both.
+Nor do they agree on the other direction -- three endpoints clear against,
+holding 6,596 rows, in the first; six, holding 7,727, in the second.
+
+That disagreement is the run-to-run variation of the section above, arriving in
+the counts rather than the decimals. It lands on the small endpoints, where a
+difference of a few hundredths is both the whole signal and within the noise
+between runs. Read the alternative configuration as saying that the picture is
+not quite as flat as the defaults make it look, that the one candidate win
+worth a second look holds 23 rows, and that no count of clear intervals on
+small endpoints should be trusted from a single run.
+
+Note also the direction of the bias. Anything these two values gained from
+seeing fold 1's rows can only flatter the model, and the model still loses, so
+the exposure cannot have manufactured the conclusion on this page -- but it
+could have hidden a slightly worse one, which is why the figure, the
+sensitivity run and the cost of the real fix are recorded rather than argued
+away.
+
+What the arms are allowed to know
+---------------------------------
+
+**A vocabulary fitted over every pair is not a leak of a label, and is still
+wrong.** It gives each held-out fragment, SMARTS and constant an embedding row
+trained from the other unseen rows' gradient, and it converts the honest answer
+the fragment-pair mean gives as a gap into a prediction. Every vocabulary here
+is fitted through the training pairs, with index nought reserved for everything
+else, and what falls in that slot is reported per fold:
+
+============================= ============== ==============
+share of held-out rows'       scaffold split document split
+============================= ============== ==============
+fragments unseen in training  31.2%          46.9%
+environment SMARTS unseen     10.7%          44.4%
+constants unseen              37.3%          **100%**
+assays unseen                 0.0%           **94.0%**
+endpoints unseen              0.0%           59.0%
+============================= ============== ==============
+
+**A message-passing graph over every pair is the same mistake in the
+neighbourhood.** It lets a held-out pair's own existence shape the
+representation used to predict it. The edges come from the training rows, so a
+held-out token reaches the model only as the unseen slot.
+
+**And the unseen slot contributes nothing, because nothing trains it.** No
+training row carries index nought -- every training token sits above it, and
+the message-passing edges hold only those indices -- so the row takes no
+gradient from any label. Left at ``nn.Embedding``'s initialisation it would be
+a random vector as long as a trained one, pointing in an arbitrary direction,
+contributed identically by every held-out token that fell in it: on the
+document split, by every constant. It starts at nought instead, as the head's
+``missing_radius`` and ``missing_constant`` vectors do, so an unknown token
+contributes nothing, which is what is known about it. Training the slot itself,
+by masking a share of training tokens into it, would be a different experiment
+with a rate to choose.
+
+The last row of that table is why the document split cannot answer the question
+the assay covariate was built for. With 94% of held-out assays unseen, the
+covariate is one constant on almost every row there, so any difference between
+``gnn (endpoint + assay)`` and ``gnn (endpoint)`` on that split is a difference
+of architecture -- one more embedding table, one wider head -- and not evidence
+about campaign identity. On the scaffold split, where no held-out assay is
+unseen, the comparison means what it says.
+
+What the three arms did
+-----------------------
+
+scaffold split, 16827 rows scored
+
+===================================== ==== ======== ============ ============= ============ ============= ====================== ======================= =========================== ============================ =================== ====================
+endpoint_key                          n    censored MAE (a) mean RMSE (a) mean MAE (b) rule RMSE (b) rule MAE (e) gnn, per assay RMSE (e) gnn, per assay MAE (f) gnn, pooled + assay RMSE (f) gnn, pooled + assay MAE (g) gnn, pooled RMSE (g) gnn, pooled
+===================================== ==== ======== ============ ============= ============ ============= ====================== ======================= =========================== ============================ =================== ====================
+logd7.4|(unknown)|(unknown)           3868 0        0.8501       1.148         0.7926       1.113         0.8515                 1.146                   0.8569                      1.151                        0.85                1.14
+ic50|nm|homo sapiens                  2581 0.05758  0.3895       0.5017        0.389        0.5072        0.4087                 0.5253                  0.4001                      0.5116                       0.3938              0.507
+solubility|nm|(unknown)               1909 0.001504 0.7065       0.9627        0.6763       0.929         0.7031                 0.945                   0.6986                      0.9464                       0.7021              0.9492
+inhibition|%|mammarenavirus lassaense 1122 0        1.056        1.427         1.107        1.495         1.099                  1.409                   1.151                       1.46                         1.177               1.486
+ic50|nm|rattus norvegicus             854  0.0781   0.3796       0.4898        0.3812       0.4984        0.3947                 0.4983                  0.4063                      0.5168                       0.414               0.5247
+ic50|nm|mus musculus                  829  0.003027 0.2874       0.3748        0.2908       0.3763        0.3094                 0.3994                  0.3019                      0.3883                       0.2993              0.389
+ppb|%|homo sapiens                    819  0        0.497        0.6676        0.4811       0.6679        0.5024                 0.6629                  0.4985                      0.6592                       0.4926              0.6508
+===================================== ==== ======== ============ ============= ============ ============= ====================== ======================= =========================== ============================ =================== ====================
+
+On the document split the per-assay arms answer almost nothing -- every property
+column belongs to one document, so a held-out document's assays have no
+training rows, and the arm declines 57,239 of the split's 57,241 rows for want
+of a scale to answer on, leaving two. It still trains: on four of the five folds
+it ran to the 60-epoch ceiling and drove its training MSE to 0.044, which is
+most of an hour of the run spent learning something it could then answer two
+rows with.
+
+document split, 57241 rows scored
+
+===================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ========================= =========================== ============================ ================= =================== ====================
+endpoint_key                          n     censored n (a) mean, pooled MAE (a) mean, pooled RMSE (a) mean, pooled n (b) rule, pooled MAE (b) rule, pooled RMSE (b) rule, pooled n (f) gnn, pooled + assay MAE (f) gnn, pooled + assay RMSE (f) gnn, pooled + assay n (g) gnn, pooled MAE (g) gnn, pooled RMSE (g) gnn, pooled
+===================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ========================= =========================== ============================ ================= =================== ====================
+logd7.4|(unknown)|(unknown)           13421 0        0                                                             0                                                             0                                                                                  0
+ic50|nm|homo sapiens                  9210  0.05613  9210               0.3981               0.518                 9210               0.4081               0.5317                9210                      0.4199                      0.5402                       9210              0.4297              0.5516
+solubility|nm|(unknown)               6403  0.001425 6403               0.6989               0.934                 6403               0.6982               0.9315                6403                      0.7075                      0.9393                       6403              0.7066              0.942
+inhibition|%|mammarenavirus lassaense 3271  0        0                                                             0                                                             0                                                                                  0
+ic50|nm|mus musculus                  3128  0.002154 0                                                             0                                                             0                                                                                  0
+ic50|nm|rattus norvegicus             2982  0.0776   0                                                             0                                                             0                                                                                  0
+ppb|%|homo sapiens                    2433  0        0                                                             0                                                             0                                                                                  0
+permeability|nm s-1|(unknown)         2133  0        2133               0.3099               0.4476                2133               0.3099               0.4476                1                         0.0677                      0.0677                       1                 0.0202              0.0202
+===================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ========================= =========================== ============================ ================= =================== ====================
+
+Lower is not the same as better
+-------------------------------
+
+A table of mean errors says which arm had the lower figure, not whether the
+difference is worth anything, and the endpoints where a graph arm has the lower
+figure here are small. So each comparison is also made row by row, paired over
+the rows both arms answered, with a bootstrap interval for the mean difference
+in absolute error (``tools/compare_arms.py``, 10,000 resamples, seed 0):
+
+.. code-block:: console
+
+    $ python tools/compare_arms.py experiment.json --split scaffold \
+        --against fragment_pair_mean
+
+**The rows are not independent, and the resampling says so.** Every pair built
+from one compound carries that compound's measurement error and that compound's
+fragments into its own error, so the errors of the pairs around a well-measured
+compound move together. The unit resampled is therefore a component of the
+compound-sharing graph -- rows joined when they name a compound in common, and
+whole components drawn with replacement -- not a row. The difference this makes
+is not a technicality on this build: ``inhibition|%|mammarenavirus lassaense``
+holds 1,122 rows in **9** components, and ``ic50|nm|homo sapiens`` holds 2,581
+in 126. Resampling rows there would count 1,122 fresh observations where there
+are 9, and narrow the interval accordingly -- the direction that turns noise
+into a result.
+
+A resample over a handful of components resolves nothing either, and with
+components of very unequal size it can come out *narrower* than the row-level
+interval, because whether the few large components were drawn is most of the
+variation. So the component count is reported beside every comparison and the
+endpoints below twenty components are set aside. On the scaffold split that
+leaves 17 endpoints of the 33, holding 13,300 rows. Those counts are of
+**paired** rows, not scored ones: the split scores 16,827 rows, which is every
+held-out row (``tools/run_ml_experiment.py``, ``run_split``), and a comparison
+drops the rows either arm declined. Against the fragment-pair mean the two
+pooled arms pair on 16,826 of them and the per-assay arm on 16,824, so 13,300
+of 16,826 is the figure for a pooled arm. An
+endpoint of a single shared row gets a point estimate and no interval at all,
+rather than the interval of width nought that resampling one unit produces.
+
+Among those 17, with a positive figure meaning the graph arm's error minus the
+fragment-pair mean's. The arm shown is the *best* of the three on that endpoint,
+which is the generous reading; the last column asks the separate question of
+whether **any** of the three is distinguishably worse:
+
+=================================== ===== ========== ============== ==================== ==========
+endpoint                            n     components best arm       its 95% interval     any worse
+=================================== ===== ========== ============== ==================== ==========
+``logd7.4|(unknown)|(unknown)``     3,868 755        endpoint       [+0.0293, +0.0903]   yes
+``ic50|nm|homo sapiens``            2,581 126        endpoint       [-0.0076, +0.0219]   yes
+``solubility|nm|(unknown)``         1,909 349        endpoint+assay [+0.0014, +0.0428]   yes
+``ic50|nm|rattus norvegicus``         854 80         assay          [-0.0092, +0.0262]   yes
+``ic50|nm|mus musculus``              829 30         endpoint       [-0.0091, +0.0510]   no
+``ppb|%|homo sapiens``                819 261        endpoint       [-0.0161, +0.0376]   no
+``permeability|nm s-1|(unknown)``     598 65         endpoint+assay [-0.0042, +0.0189]   yes
+``solubility|ug.ml-1|(unknown)``      548 82         assay          [-0.0322, +0.0259]   yes
+=================================== ===== ========== ============== ==================== ==========
+
+**Not one of the 17 endpoints has an interval wholly below nought for any arm.**
+Six of them have an interval wholly above nought for at least one arm, holding
+10,358 rows between them -- the three largest endpoints of the split among them.
+On two of those six, holding 5,777 rows, it is the *best* arm whose interval is
+wholly above nought: ``logd7.4`` and ``solubility|nm``. On the other four the
+claim is the weaker one, that at least one of the three arms is distinguishably
+worse while the best is not distinguishable either way. Both counts are given
+because they answer different questions, and the stronger-sounding one is the
+weaker claim.
+
+The document split says the same, from the three endpoints of twenty components
+or more that a pooled arm answered: nothing clear for a pooled graph arm, and
+``solubility|nm|(unknown)``'s 6,403 rows clear against it.
+
+``--cluster rows --min-groups 1`` reproduces the row-level resampling over every
+endpoint, which is what the comparison looked like before the dependence was
+accounted for. Both flags are needed: with rows as the unit each endpoint has as
+many "components" as rows, so the twenty-component floor alone would still
+exclude the smallest endpoints and the two comparisons would differ in their
+eligibility as well as in their resampling. Under it the same run reports six
+endpoints clear for a graph arm (829 rows, one of them holding 2 rows) and
+twelve clear against (13,818 rows). Twelve become six for two separate reasons,
+worth keeping apart: **two** of them -- ``inhibition|%|homo sapiens`` at 154 rows
+in 15 components, and the 1,122-row Lassa endpoint in 9 -- are set aside by the
+component floor rather than re-measured, and **four** -- ``ic50|nm|mus
+musculus``, ``logd|(unknown)|(unknown)``, ``pka_b1|(unknown)|(unknown)`` and
+``ppb|%|homo sapiens`` -- keep their rows and lose the claim, their intervals
+widening across nought. All six of the apparent wins go the same way. The
+figures reported above are the clustered ones.
+
+The answer
+----------
+
+**The graph does not beat the fragment-pair mean on a single endpoint where
+the difference can be told from noise.** It has the lower figure on 22 of 33
+endpoints, and on none of the 17 endpoints that carry enough independent
+chemistry to bootstrap is that difference distinguishable from nought. Where
+the difference *is* distinguishable it runs the other way: on six endpoints
+holding 10,358 of the 16,826 rows a pooled arm pairs on (the split scores
+16,827) at least one arm is
+distinguishably worse, and on two of those, holding 5,777 rows, so is the best
+arm.
+
+**Pooling the assays of an endpoint is a wash.** ``gnn (endpoint)`` has the
+lower MAE than ``gnn (assay)`` on 18 of 33 endpoints, 12,618 of the 16,824 rows
+the two arms both answer -- and among the eligible endpoints the interval is
+clear for pooling on one (``ppb|%|rattus norvegicus``, 186 rows) and against it
+on four (2,159 rows), with ``ppb|%|homo sapiens``'s 819 rows marginal and on the
+clear side in the other run. On the document split pooling is nonetheless the only reason a model arm
+answers more than two rows.
+
+**The assay covariate is worth little on the split where it can be read.** On
+the scaffold split, where no held-out assay is unseen, ``gnn (endpoint +
+assay)`` is lower than ``gnn (endpoint)`` on 19 of 33 endpoints, with the
+interval clear for it on three (816 rows: two clearance endpoints and
+``permeability|nm s-1``) and against it on one (186 rows). On the document
+split it is clear for the covariate on ``ic50|nm|homo sapiens``'s 9,210 rows --
+but 94% of held-out assays there fall in the unseen slot, so the covariate is
+one constant on almost every row and that difference is one of architecture,
+an embedding table and a wider head, not of campaign identity.
+
+**Coverage is the document split's other answer.** A pooled arm answered 18,007
+of the 57,241 scored rows against the pooled means' 21,891, and the per-assay
+arm answered 2, because a model declines a row whose scope had no spread in
+that fold's training rows. A nought spread is not a small spread, and returning
+the training mean under a model's name would make the model look like a mean on
+exactly the rows where it knows nothing.
+
+The seed does not make the run reproducible
+-------------------------------------------
+
+The same commit, the same seed and the same folds, run twice, do not give the
+same predictions. Measured: two runs of identical code at seed 0 agreed on every
+baseline column to the bit and differed on all three model columns, on 16,826 of
+the scaffold split's 16,827 rows, by a median of 0.005 and a maximum of 2.43 in
+standardised units. Four threads reduce the scatter-mean in whatever order they
+finish in, and floating-point addition is not associative, so the seed fixes the
+draws and not the sums.
+
+What that costs is precision in the last digits, not the answer. Across the 99
+endpoint-and-arm figures of the scaffold table the two runs' MAE differs by a
+median of 0.0010, a 90th percentile of 0.0048 and a maximum of 0.059 -- the
+maximum being a two-row endpoint. On the three largest endpoints every arm moves
+by less than 0.0015. Against the fragment-pair mean no conclusion moves at
+all: both runs have a graph arm lower on 22 of 33 endpoints, both have none of
+the 17 eligible endpoints clear for an arm, and both have the same six clear
+against, holding the same 10,358 rows. Every one of those 17 verdicts is
+identical between the runs, as are all 17 of the covariate comparison's.
+
+One verdict of the 51 does move, and it is worth naming rather than averaging
+away. In the **pooling** comparison ``ppb|%|homo sapiens`` -- 819 rows in 261
+components -- reads clear for pooling in one run, at [-0.0220, -0.0002], and
+not clear in the other, at [-0.0206, +0.0008]. Its interval ends within a
+thousandth of nought either way, which is precisely the case this section says
+not to trust from one run. So the count of endpoints favouring pooling is one
+or two depending on the run; the body of this page gives the quoted run's one,
+and the honest reading of both is that pooling clears nought on
+``ppb|%|rattus norvegicus``'s 186 rows and is marginal on
+``ppb|%|homo sapiens``'s 819.
+
+So the MAE figures on this page are quoted to four decimal places because that
+is what the tool prints, and the fourth is noise. Treat a difference of less
+than about 0.005 on a large endpoint, or 0.05 on a small one, as a difference
+between runs rather than between arms -- which is the same thing the intervals
+say, by another route. Where a figure has to be reproduced exactly, the
+predictions file carries its own digest in the run's summary, so at least the
+file the figures came from is identifiable.
+
+Is the model broken, or is the signal absent?
+---------------------------------------------
+
+A flat validation curve has two explanations and only one of them is a finding,
+so both were checked.
+
+The training loss moves. On the scaffold split the epoch-selecting fit falls
+from 0.96-1.01 to 0.35-0.49 across its fifteen arm-folds, while the inner
+validation it is measured against lands between 0.80 and 1.21 on slices whose
+own variance is 0.79 to 1.14 -- the model fits the training rows and transfers
+nothing. (The refit's own curve stops where the first fit stopped, one to a few
+epochs in, so it ends between 0.60 and 1.00: it is fitted to the epoch count the
+inner validation chose, not to convergence.)
+
+And ``tests/test_ml_gnn.py::test_the_model_can_learn_a_signal_the_graph_does_carry``
+fits a target the graph fully determines and requires the model to beat the
+global mean by more than a factor of two on held-out rows. If that test fails,
+the result on this page is a bug report and should be read as one.
+
+What would change the answer is more documents rather than a larger model. Both
+splits are starved in the same way: 37% of held-out constants unseen on the
+scaffold split and every one of them unseen on the document split, against five
+documents and 5,294 compounds. A model cannot place a transformation on a
+scaffold it has never met, and no amount of capacity invents the measurement
+that was never taken.
+
+
 Configuration
 =============
 

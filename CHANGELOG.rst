@@ -5,6 +5,128 @@ Changelog
 Unreleased
 ==========
 
+A model over the graph, in three arms
+-------------------------------------
+
+- **New modules** ``mmp_kg.ml.features`` and ``mmp_kg.ml.gnn``, and
+  ``tools/run_ml_experiment.py`` to run them. The model passes messages over
+  the fragment-environment-constant graph and predicts a pair's delta from the
+  rule environments it belongs to at each of the six radii, the constants its
+  two compounds share, and a task embedding. ``gnn`` is **not** imported by
+  ``mmp_kg.ml.__init__``: it imports PyTorch at module level, and CI installs
+  the ``dev`` extra only.
+- **Three arms, differing only in the task identity.** ``assay`` gives each
+  assay its own task and standardises the target within it; ``endpoint_with_assay``
+  pools the assays of one endpoint and supplies the assay as an input feature;
+  ``endpoint`` pools them with no assay covariate. Identical folds, identical
+  vocabularies, identical hyperparameters, one seed.
+- **Every vocabulary is fitted on the training pairs alone**, with index nought
+  reserved for the tokens training never saw, and the message-passing graph is
+  built from the training rows only. Passing messages over the whole graph
+  leaks no label but lets a held-out pair's own existence shape the
+  representation used to predict it.
+- **The six radii are six channels to the end.** Nothing averages radius 0 with
+  radius 5; several environments at one radius are pooled within that radius.
+- **The rule environment is read in the label's direction.** ``MEASURED_PAIR``
+  is stored in mmpdb's direction and ``PROPERTY_DELTA`` in the canonical
+  ordering, and the two disagree on about half the rows, so the two fragments
+  are swapped where they do. Reading the stored direction raises nothing: it
+  mirrors half the training signal.
+- **The target is standardised on the training deltas of the fold**, per assay
+  or per endpoint as the arm requires, and every reported error is multiplied
+  back into the property's own units so that it sits beside mmpdb's answer. A
+  scope whose training deltas have no spread is declined rather than guessed.
+- **Early stopping is chosen on an inner validation slice cut the way the outer
+  split cuts.** Selecting it by the fold a row is held out in leaves a row
+  whose compounds sit in two different folds in the inner training rows while
+  one of its compounds appears in the validation slice, so the model stops on
+  rows sharing compounds with its training rows. The outer fold's own test rows
+  are not involved, so nothing shows it but a test of the compound guarantee
+  itself.
+- ``batch_size`` and ``learning_rate`` were chosen on the inner validation of
+  one training fold -- which is **another fold's test rows**, 2,687 of the
+  scaffold split's 16,827 scored rows, and they were then used for every fold.
+  Per fold the selection is clean: a fold's epoch count is chosen on another
+  fold's rows, never its own, so no row is predicted by a model whose own
+  selection saw it. Both probes are recorded on ``Hyperparameters``, including
+  the first one's figures being worthless -- it predates the fix above -- and
+  the second's six configurations all bottoming out at the first epoch; a
+  sensitivity run at the other end of that range reaches the same conclusion.
+- **Two fits per arm per fold.** The first chooses the number of epochs on the
+  inner validation slice; the second refits from scratch on every outer
+  training row for that many epochs, rebuilding the target scales, the
+  vocabularies and the message-passing edges, and is the one that predicts.
+  Without it the arms were fitted on the inner training rows -- a third fewer
+  than the fold has, once the inner boundary's crossing pairs are gone -- while
+  every baseline they are compared against was fitted on all of them.
+- **The unseen slot starts at nought.** No training row carries it, so it takes
+  no gradient from any label; left at its initialisation it is a random vector
+  as long as a trained one, contributed identically by every held-out token
+  that falls in it, which on the document split is every constant.
+- **New** ``tools/compare_arms.py``: the paired difference in absolute error
+  between two arms, row by row over the rows both answered, with a bootstrap
+  interval. A table of mean errors says which figure is lower, not whether the
+  rows can tell the two apart. The resampled unit is a component of the
+  compound-sharing graph rather than a row, because pairs built from one
+  compound carry its measurement error and its fragments into their own error:
+  one endpoint's 1,122 rows are 9 such components. Endpoints below twenty
+  components are set aside rather than shown with an interval that resolves
+  nothing, a single independent observation gets no interval rather than one of
+  width nought, and the resample matrix is generated in bounded batches (1.5 GiB
+  in one allocation at the sizes reported here).
+- **Each predictions file is bound to the run that wrote it, by digest.** The
+  file is written before the summary that vouches for it, the summary carries
+  its SHA-256, and the comparison verifies that digest before reading a row. A
+  row count is far too weak a check: the default and sensitivity runs cover the
+  same folds, so their files match row for row in length and differ only in the
+  predictions.
+- **The seed does not make the run reproducible, and the docs say by how much.**
+  Two runs of identical code at seed 0 agree on every baseline column to the bit
+  and differ on all three model columns, by a median of 0.005 in standardised
+  units, because four threads reduce the scatter-mean in whatever order they
+  finish in. Per-endpoint MAE moves by a median of 0.0010 and at most 0.059 (a
+  two-row endpoint). Against the fragment-pair mean not one verdict moves, nor
+  any of the covariate comparison's; one of the 51 does, and it is the marginal
+  case -- ``ppb|%|homo sapiens`` reads clear for pooling at [-0.0220, -0.0002]
+  in one run and not clear at [-0.0206, +0.0008] in the other, so the count of
+  endpoints favouring pooling is one or two depending on the run. At the
+  alternative hyperparameters the counts move further, on the small endpoints:
+  two runs of that configuration report two and one endpoints clear for an arm
+  and three and six clear against, agreeing on only one endpoint of 23 rows.
+- **New** ``--batch-size`` and ``--learning-rate`` on the runner. The batch
+  size and learning rate were chosen once on fold 0's inner validation slice,
+  which is fold 1's test rows -- 2,687 of the scaffold split's 16,827 scored
+  rows -- so a reader is entitled to see the conclusion under another
+  configuration. Per fold the selection is clean: a fold's epoch count is
+  chosen on another fold's rows and never its own.
+- **An unknown token contributes nothing after the rounds, not only before.**
+  Zeroing the embedding was not enough: index nought has no incident edge, so
+  both of its pooled neighbourhoods are nought and the round's update sees an
+  all-nought input, which a biased ``nn.Linear`` sends to ``relu(bias)``. That
+  was one arbitrary vector shared by every unknown token and compounded each
+  round -- on the document split, standing in for every held-out constant. The
+  slot is masked back to nought after each round.
+- **Coverage follows the endpoint column it was given.** It read
+  ``pairs["endpoint_key"]`` whatever ``endpoint_column`` said, so a frame with
+  a different endpoint column reported the share of a column the indices never
+  came from, or raised where the default column was absent. Both shares now
+  come from the indices already computed.
+- **The result is negative, per endpoint, with the test-set size beside every
+  figure.** No graph arm beats the fragment-pair mean on a single endpoint
+  where the difference can be told from noise. A graph arm has the lower MAE on
+  22 of 33 endpoints; of the 17 endpoints carrying twenty or more independent
+  components, not one has an interval wholly favouring an arm, and six --
+  holding 10,358 of the 16,826 rows a pooled arm pairs on (the split scores
+  16,827 and the comparison drops the rows either arm declined), the three
+  largest among them -- have one wholly against. Pooling the assays of an
+  endpoint is a wash: clear for it on one endpoint (186 rows) and against it on
+  four (2,159). The assay covariate is worth little where it can be read at all --
+  clear for it on three small scaffold-split endpoints and against on one --
+  and on the document split its one clear endpoint is an architecture
+  difference, since 94% of held-out assays there are unseen. A control test
+  fits a target the graph fully determines, so the flat validation curve is a
+  generalisation failure rather than a broken model.
+
 A machine-learning layer, with its baselines
 --------------------------------------------
 
