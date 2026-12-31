@@ -361,10 +361,17 @@ def test_no_arm_answering_is_not_every_arm_answering(runner, monkeypatch):
 
 
 def test_an_epoch_ceiling_of_nought_is_refused_at_the_command_line(runner):
-    """Before a run rather than after it, and with a reason."""
+    """Before a run rather than after it, and with a reason.
+
+    Asserted against the parser rather than ``main``: with the check removed,
+    ``main`` would go on to export the graph and train, so the test would take
+    an hour to fail instead of a moment.
+    """
+    parser = runner.build_parser()
     for value in ("0", "-1"):
         with pytest.raises(SystemExit):
-            runner.main(["--epochs", value, "-o", "/dev/null"])
+            parser.parse_args(["--epochs", value, "-o", "/dev/null"])
+    assert parser.parse_args(["--epochs", "3", "-o", "/dev/null"]).epochs == 3
     assert runner._positive("3") == 3
 
 
@@ -409,8 +416,11 @@ def test_a_nonpositive_learning_rate_is_refused_at_the_command_line():
     ``--batch-size`` goes through the same positive-integer type as
     ``--epochs``; the learning rate is a float and needs its own check.
     """
-    runner = _load("run_ml_experiment")
+    parser = _load("run_ml_experiment").build_parser()
     for value in ("0", "-0.001"):
         with pytest.raises(SystemExit) as raised:
-            runner.main(["-o", "unused.json", "--learning-rate", value])
+            parser.parse_args(["-o", "unused.json", "--learning-rate", value])
         assert raised.value.code == 2
+    assert parser.parse_args(
+        ["-o", "unused.json", "--learning-rate", "6e-3"]
+    ).learning_rate == pytest.approx(6e-3)

@@ -304,7 +304,24 @@ def _positive(value: str) -> int:
     return number
 
 
-def main(argv: list[str] | None = None) -> int:
+def _positive_rate(value: str) -> float:
+    """A learning rate of nought or less trains nothing and reports anyway."""
+    number = float(value)
+    if number <= 0:
+        raise argparse.ArgumentTypeError(
+            f"a learning rate must be above nought, not {number}"
+        )
+    return number
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The command line, built apart from ``main`` so a test can reach it.
+
+    A test that asserted a bad argument by calling ``main`` would, the moment
+    the check it is testing was removed, start a real run: an export, five
+    folds and three arms. It would still fail, an hour later. Parsing has to be
+    reachable on its own for the check to be testable in the time a test has.
+    """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--output", type=Path, required=True)
     parser.add_argument(
@@ -331,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
              "entitled to ask what the conclusion looks like under another.",
     )
     parser.add_argument(
-        "--learning-rate", type=float, default=None,
+        "--learning-rate", type=_positive_rate, default=None,
         help="Override the fixed learning rate; see --batch-size.",
     )
     parser.add_argument(
@@ -339,6 +356,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Which build to read, where the database holds more than one.",
     )
     parser.add_argument("-v", "--verbose", action="count", default=0)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -359,8 +381,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         if value is not None
     }
-    if args.learning_rate is not None and args.learning_rate <= 0:
-        parser.error(f"--learning-rate must be above nought, not {args.learning_rate}")
     hyperparameters = (
         gnn.hyperparameters_from(**overrides) if overrides else gnn.DEFAULT_HYPERPARAMETERS
     )

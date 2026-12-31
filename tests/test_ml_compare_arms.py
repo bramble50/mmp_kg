@@ -246,7 +246,44 @@ def test_resampling_rows_understates_the_uncertainty(compare_arms):
     )
     assert by_row["groups"] == 40
     assert by_group["groups"] == 4
+    # Both are resamples, not point estimates: a "bootstrap" that draws the
+    # same rows every time reports an interval of width nought and would pass
+    # the comparison below for the wrong reason.
+    assert by_row["high"] > by_row["low"]
+    assert by_group["high"] > by_group["low"]
     assert (by_group["high"] - by_group["low"]) > 2 * (by_row["high"] - by_row["low"])
+
+
+def test_a_big_component_counts_for_its_rows_and_not_for_one(compare_arms):
+    """A resample's mean is over its rows, not over its components.
+
+    Three components of a hundred rows at nought error, and one component of a
+    single row at ten. Averaging the four components' own means would weigh
+    that one row like a hundred.
+    """
+    big = 100
+    frame = pd.DataFrame(
+        {
+            "endpoint_key": "e1",
+            "from_id": np.concatenate([np.repeat(["P", "Q", "R"], big), ["S"]]),
+            "to_id": [f"T{index}" for index in range(3 * big + 1)],
+            "delta": np.zeros(3 * big + 1),
+            "pred_gnn_endpoint": np.concatenate([np.zeros(3 * big), [10.0]]),
+            "pred_fragment_pair_mean": 0.0,
+        }
+    )
+    result = compare_arms.paired_difference(
+        frame, "gnn (endpoint)", "fragment_pair_mean",
+        resamples=20000, seed=0, cluster="compounds",
+    )
+    assert result["groups"] == 4
+    assert result["difference"] == pytest.approx(10.0 / (3 * big + 1))
+    assert result["low"] == pytest.approx(0.0, abs=1e-9)
+    # Drawing four components with replacement, the draw at the top of the
+    # interval holds the singleton three times and one big component: 30 over
+    # 103 rows, which is 0.29. Averaging the components' own means instead
+    # would report 7.5 there.
+    assert result["high"] == pytest.approx(30.0 / (big + 3), abs=1e-6)
 
 
 def test_an_endpoint_of_too_few_groups_is_set_aside(compare_arms):
