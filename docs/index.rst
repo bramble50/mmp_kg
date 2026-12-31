@@ -1755,6 +1755,37 @@ second that predicts. The difference is not cosmetic: before the refit no arm
 beat the fragment-pair mean on any endpoint where that mean beats the global
 mean, and after it three do.
 
+Two values that saw another fold's test rows
+--------------------------------------------
+
+Per fold the selection is clean. A fold's epoch count is chosen on the slice
+cut from *its* training rows, which is another fold's test set, never its own,
+so no row is predicted by a model whose own selection saw it.
+
+Two values are not per fold. The batch size and the learning rate were chosen
+once, on fold 0's inner validation slice -- which is fold 1's test rows, 2,687
+of the scaffold split's 16,827 scored rows, as the run's own log shows under
+fold 0's ``validation_rows`` and fold 1's test count. Those two values were then
+used for every fold, fold 1 included, so for 2,687 rows they were informed by
+the rows they went on to predict.
+
+The honest fix is to select them inside each outer training set, which costs a
+run per configuration per fold. What is reported instead is that the probe
+ranked nothing -- six configurations all bottoming out at epoch 1 between
+1.0372 and 1.0518 -- and a sensitivity run of the whole scaffold split at the
+other end of the probe's range:
+
+.. code-block:: console
+
+    $ python tools/run_ml_experiment.py --seed 0 --folds 5 --split scaffold \
+        --batch-size 4096 --learning-rate 6e-3 -o sensitivity.json
+
+Note also the direction of the bias. Anything these two values gained from
+seeing fold 1's rows can only flatter the model, and the model still loses, so
+the exposure cannot have manufactured the conclusion on this page -- but it
+could have hidden a slightly worse one, which is why the figure and the fix are
+recorded rather than argued away.
+
 What the arms are allowed to know
 ---------------------------------
 
@@ -1853,41 +1884,77 @@ in absolute error (``tools/compare_arms.py``, 10,000 resamples, seed 0):
     $ python tools/compare_arms.py experiment.json --split scaffold \
         --against fragment_pair_mean
 
-On the scaffold split the best graph arm has the lower MAE on 23 of the 33
-endpoints it answered. The interval excludes nought on **five** of them, and
-those five hold 453 rows between them -- two of the five hold 2 rows and 6
-rows. Against the arms, the interval excludes nought on **three** endpoints
-holding **6,250** rows, the largest of the split among them:
-``logd7.4|(unknown)|(unknown)`` at +0.0550 [+0.0419, +0.0682] on 3,868 rows,
-where a positive figure is the graph arm's error minus the fragment-pair mean's.
-With 33 endpoints and three arms, five intervals excluding nought at 95% is
-about what chance alone produces.
+**The rows are not independent, and the resampling says so.** Every pair built
+from one compound carries that compound's measurement error and that compound's
+fragments into its own error, so the errors of the pairs around a well-measured
+compound move together. The unit resampled is therefore a component of the
+compound-sharing graph -- rows joined when they name a compound in common, and
+whole components drawn with replacement -- not a row. The difference this makes
+is not a technicality on this build: ``inhibition|%|mammarenavirus lassaense``
+holds 1,122 rows in **9** components, and ``ic50|nm|homo sapiens`` holds 2,581
+in 126. Resampling rows there would count 1,122 fresh observations where there
+are 9, and narrow the interval accordingly -- the direction that turns noise
+into a result.
 
-The document split needs no such care. Of the 18,007 rows a pooled arm
-answered, the interval favours the pooled fragment-pair mean on 18,006 and the
-graph arm on one: +0.0135 [+0.0092, +0.0177] on ``ic50|nm|homo sapiens``'s
-9,210 rows, +0.0095 [+0.0050, +0.0140] on ``solubility|nm|(unknown)``'s 6,403.
+A resample over a handful of components resolves nothing either, and with
+components of very unequal size it can come out *narrower* than the row-level
+interval, because whether the few large components were drawn is most of the
+variation. So the component count is reported beside every comparison and the
+endpoints below twenty components are set aside. On the scaffold split that
+leaves 17 endpoints of the 33, holding 13,300 of the 16,826 scored rows.
+
+Among those 17, with a positive figure meaning the graph arm's error minus the
+fragment-pair mean's:
+
+========================================== ===== ========== ===================== ====================
+endpoint                                   n     components  best graph arm        95% interval
+========================================== ===== ========== ===================== ====================
+``logd7.4|(unknown)|(unknown)``            3,868 755        +0.0550               [+0.0284, +0.0838]
+``ic50|nm|homo sapiens``                   2,581 126        +0.0056               [-0.0071, +0.0231]
+``solubility|nm|(unknown)``                1,909 349        +0.0219               [+0.0016, +0.0420]
+``ic50|nm|rattus norvegicus``                854 80         +0.0105               [-0.0096, +0.0248]
+``ppb|%|homo sapiens``                       819 261        +0.0137               [-0.0127, +0.0391]
+``solubility|ug.ml-1|(unknown)``             548 82         -0.0118               [-0.0332, +0.0085]
+``cl|ul.min-1.(10^6cells)-1|rattus norv.``   159 69         -0.0251               [-0.0569, +0.0043]
+========================================== ===== ========== ===================== ====================
+
+**Not one of the 17 endpoints has an interval wholly below nought for any arm.**
+Seven of them have an interval wholly above nought for at least one arm, holding
+10,421 rows between them, the four largest endpoints of the split among them.
+
+The document split says the same, from three endpoints with twenty components or
+more: nothing clear for a pooled graph arm, and ``solubility|nm|(unknown)``'s
+6,403 rows clear against it.
+
+``--cluster rows`` reproduces the row-level resampling for comparison. Under it
+the same run reports five endpoints clear for a graph arm (453 rows, two of them
+holding 2 rows and 6) and twelve clear against (13,818 rows). Both the five and
+the twelve are artefacts of counting dependent rows as independent; the figures
+reported here are the clustered ones.
 
 The answer
 ----------
 
-**The graph does not beat the fragment-pair mean on any endpoint where the
-difference can be told from noise.** Where it is lower it is lower on small
-endpoints by margins the rows do not distinguish; where the rows do
-distinguish, the fragment-pair mean is ahead, on 6,250 of the scaffold split's
-16,826 scored rows and on effectively every row of the document split.
+**The graph does not beat the fragment-pair mean on a single endpoint where
+the difference can be told from noise.** It has the lower figure on 23 of 33
+endpoints, and on none of the 17 endpoints that carry enough independent
+chemistry to bootstrap is that difference distinguishable from nought. Where
+the difference *is* distinguishable it runs the other way, on seven endpoints
+holding 10,421 of the split's 16,826 scored rows.
 
-**Pooling the assays of an endpoint is a wash, not a gain.** ``gnn (endpoint)``
-has the lower MAE than ``gnn (assay)`` on 16 of 33 endpoints, 8,744 of 16,824
-shared rows, but the paired interval excludes nought for pooling on 5 endpoints
-(4,028 rows, ``ic50|nm|homo sapiens`` the largest at -0.0131 [-0.0186,
--0.0075]) and against it on 8 (3,573 rows). It helps some endpoints and hurts
-others, and on the document split it is the only reason a model arm answers at
-all.
+**Pooling the assays of an endpoint is a wash, if anything a small loss.**
+``gnn (endpoint)`` has the lower MAE than ``gnn (assay)`` on 16 of 33
+endpoints, 8,744 of 16,824 shared rows -- but among the endpoints with twenty
+components or more the interval is clear for pooling on one (186 rows) and
+against it on five (2,218 rows). On the document split pooling is nonetheless
+the only reason a model arm answers at all.
 
-**The assay covariate is worth about as little.** On the scaffold split, where
-the covariate is real, it is lower on 14 of 33 endpoints, with the interval
-clear for it on 6 (1,751 rows) and against it on 2 (2,767 rows).
+**The assay covariate is worth little, and not nothing.** On the scaffold
+split, where the covariate is real, it is lower on 14 of 33 endpoints, with the
+interval clear for it on three (816 rows: two clearance endpoints and
+``permeability|nm s-1``) and against it on one (186 rows). On the document
+split, where 94% of held-out assays are unseen, no endpoint separates the two
+arms at all -- which is what that coverage figure predicts.
 
 Is the model broken, or is the signal absent?
 ---------------------------------------------

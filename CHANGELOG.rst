@@ -61,18 +61,31 @@ A model over the graph, in three arms
 - **New** ``tools/compare_arms.py``: the paired difference in absolute error
   between two arms, row by row over the rows both answered, with a bootstrap
   interval. A table of mean errors says which figure is lower, not whether the
-  rows can tell the two apart.
+  rows can tell the two apart. The resampled unit is a component of the
+  compound-sharing graph rather than a row, because pairs built from one
+  compound carry its measurement error and its fragments into their own error:
+  one endpoint's 1,122 rows are 9 such components. Endpoints below twenty
+  components are set aside rather than shown with an interval that resolves
+  nothing.
+- **New** ``--batch-size`` and ``--learning-rate`` on the runner. The batch
+  size and learning rate were chosen once on fold 0's inner validation slice,
+  which is fold 1's test rows -- 2,687 of the scaffold split's 16,827 scored
+  rows -- so a reader is entitled to see the conclusion under another
+  configuration. Per fold the selection is clean: a fold's epoch count is
+  chosen on another fold's rows and never its own.
 - **The result is negative, per endpoint, with the test-set size beside every
-  figure.** No graph arm beats the fragment-pair mean on any endpoint where the
-  difference can be told from noise: the interval excludes nought for the arms
-  on five endpoints holding 453 rows, two of them holding 2 and 6 rows, and
-  against them on three holding 6,250, the largest of the split among them. On
-  the document split the pooled fragment-pair mean is ahead on 18,006 of the
-  18,007 rows a pooled arm answered. Pooling the assays of an endpoint is a
-  wash rather than a gain, and the assay covariate is worth about as little --
-  and cannot be read at all on the document split, where 94% of held-out assays
-  are unseen. A control test fits a target the graph fully determines, so the
-  flat validation curve is a generalisation failure rather than a broken model.
+  figure.** No graph arm beats the fragment-pair mean on a single endpoint
+  where the difference can be told from noise. A graph arm has the lower MAE on
+  23 of 33 endpoints; of the 17 endpoints carrying twenty or more independent
+  components, not one has an interval wholly favouring an arm, and seven --
+  holding 10,421 of the scaffold split's 16,826 scored rows, the four largest
+  among them -- have one wholly against. Pooling the assays of an endpoint is a
+  wash, if anything a small loss, and the assay covariate is worth little and
+  not nothing: clear for it on three small endpoints of the scaffold split, and
+  on the document split not distinguishable at all, which is what a 94% unseen
+  share of held-out assays predicts. A control test fits a target the graph
+  fully determines, so the flat validation curve is a generalisation failure
+  rather than a broken model.
 
 A machine-learning layer, with its baselines
 --------------------------------------------
