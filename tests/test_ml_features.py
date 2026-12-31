@@ -53,6 +53,11 @@ def tiny() -> dict:
         [
             {"from_id": "A", "to_id": "B",
              "rule_environment_key": "trainFrom>>trainTo|trainSmarts|0", "radius": 0},
+            # The same environment at the next radius out, which is what a
+            # saturated environment looks like: it must not collapse the two
+            # rows, and it must not make the message-passing edge twice.
+            {"from_id": "A", "to_id": "B",
+             "rule_environment_key": "trainFrom>>trainTo|trainSmarts|1", "radius": 1},
             {"from_id": "C", "to_id": "D",
              "rule_environment_key": "testFrom>>testTo|testSmarts|0", "radius": 0},
         ]
@@ -114,7 +119,10 @@ def test_the_message_passing_graph_holds_no_held_out_edge(tiny):
     edges = features.message_passing_edges(train_features)
 
     fragments, smarts = edges["fragment_smarts"]
-    assert len(fragments) == 2  # from and to, both against the one SMARTS
+    # From and to against the one SMARTS: two edges, although the training pair
+    # carries that environment at two radii and so offers the pair twice.
+    assert len(fragments) == 2
+    assert train_features.coverage["environment_rows"] == 2
     assert features.UNSEEN not in set(fragments)
     assert features.UNSEEN not in set(smarts)
 
@@ -159,8 +167,13 @@ def test_the_six_radii_arrive_as_six_rows_and_are_not_aggregated():
     pairs = pd.DataFrame([{"from_id": "A", "to_id": "B"}])
     rules = pd.DataFrame(
         [
+            # Radii 4 and 5 share an environment SMARTS, which is the ordinary
+            # case once the environment has grown to the whole molecule: the
+            # two rows then differ in the radius and in nothing else, and any
+            # de-duplication that ignores the radius merges them.
             {"from_id": "A", "to_id": "B",
-             "rule_environment_key": f"p>>q|s{radius}|{radius}", "radius": radius}
+             "rule_environment_key": f"p>>q|s{min(radius, 4)}|{radius}",
+             "radius": radius}
             for radius in features.RADII
         ]
         + [
@@ -173,6 +186,7 @@ def test_the_six_radii_arrive_as_six_rows_and_are_not_aggregated():
     oriented = features.oriented_environments(pairs, rules)
     assert sorted(oriented["radius"]) == [0, 1, 2, 2, 3, 4, 5]
     assert oriented[oriented["radius"] == 2]["smarts"].tolist() == ["s2", "other"]
+    assert oriented[oriented["radius"] == 5]["smarts"].tolist() == ["s4"]
 
 
 def test_only_a_constant_both_compounds_carry_is_the_pairs_context():

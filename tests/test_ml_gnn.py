@@ -17,12 +17,24 @@ torch = pytest.importorskip("torch")
 from mmp_kg.ml import features, gnn
 
 
-def _graph(n_pairs: int = 24, seed: int = 0) -> dict:
-    """A small graph whose pairs share fragments, SMARTS and constants."""
+def _graph(n_pairs: int = 24, seed: int = 0, unseen_from: int | None = None) -> dict:
+    """A small graph whose pairs share fragments, SMARTS and constants.
+
+    From ``unseen_from`` on, a pair carries fragments, an environment SMARTS
+    and a constant of its own, so that the rows a fold holds out hold tokens
+    the training rows never saw. Without that the vocabulary fitted over every
+    pair is the same object as the one fitted over the training pairs, and a
+    test of where the vocabularies came from cannot fail.
+    """
     generator = np.random.default_rng(seed)
     rows, rules, scaffolds = [], [], []
     for index in range(n_pairs):
         left, right = sorted((f"C{index:03d}a", f"C{index:03d}b"))
+        unseen = unseen_from is not None and index >= unseen_from
+        fragment_from = f"U{index}a" if unseen else f"F{index % 4}"
+        fragment_to = f"U{index}b" if unseen else f"G{index % 5}"
+        smarts = f"V{index}" if unseen else f"S{index % 3}"
+        constant = f"W{index}" if unseen else f"K{index % 6}"
         for assay, endpoint in (("p1", "e1"), ("p2", "e1"), ("p3", "e2")):
             rows.append(
                 {
@@ -35,13 +47,13 @@ def _graph(n_pairs: int = 24, seed: int = 0) -> dict:
                 {
                     "from_id": left, "to_id": right,
                     "rule_environment_key":
-                        f"F{index % 4}>>G{index % 5}|S{index % 3}r{radius}|{radius}",
+                        f"{fragment_from}>>{fragment_to}|{smarts}r{radius}|{radius}",
                     "radius": radius,
                 }
             )
         scaffolds += [
-            {"public_id": left, "constant": f"K{index % 6}"},
-            {"public_id": right, "constant": f"K{index % 6}"},
+            {"public_id": left, "constant": constant},
+            {"public_id": right, "constant": constant},
         ]
     return {
         "deltas": pd.DataFrame(rows),
@@ -52,7 +64,7 @@ def _graph(n_pairs: int = 24, seed: int = 0) -> dict:
 
 @pytest.fixture
 def fold():
-    graph = _graph()
+    graph = _graph(unseen_from=20)
     deltas = graph["deltas"]
     return {
         "train": deltas.iloc[:48],
@@ -259,7 +271,29 @@ def test_the_model_passes_messages_over_the_training_graph_only(fold, small):
     every_row = features.fit_vocabularies(
         pd.concat([fold["train"], fold["test"]]), fold["pair_rules"], fold["scaffolds"]
     )
-    assert every_row.sizes()["fragment"] >= training_vocabularies.sizes()["fragment"]
+    # The held-out pairs carry tokens of their own, so the two vocabularies are
+    # different objects and the assertion above is a real one.
+    assert every_row.sizes()["fragment"] > training_vocabularies.sizes()["fragment"]
+    assert every_row.sizes()["constant"] > training_vocabularies.sizes()["constant"]
+
+    # And the edges are the training features', not the held-out features'.
+    train_features = features.build_features(
+        fold["train"], fold["pair_rules"], fold["scaffolds"], training_vocabularies
+    )
+    held_out_features = features.build_features(
+        fold["test"], fold["pair_rules"], fold["scaffolds"], training_vocabularies
+    )
+    training_edges = features.message_passing_edges(train_features)
+    held_out_edges = features.message_passing_edges(held_out_features)
+    assert prediction.notes["edges_fragment_smarts"] == len(
+        training_edges["fragment_smarts"][0]
+    )
+    assert prediction.notes["edges_fragment_constant"] == len(
+        training_edges["fragment_constant"][0]
+    )
+    assert len(held_out_edges["fragment_smarts"][0]) != len(
+        training_edges["fragment_smarts"][0]
+    )
 
 
 def test_an_arm_records_what_its_held_out_rows_could_not_be_placed_from(fold, small):

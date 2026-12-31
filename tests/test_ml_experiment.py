@@ -228,6 +228,12 @@ def test_a_row_no_arm_answered_still_counts_towards_its_endpoint(runner, monkeyp
             {"from_id": "C2", "to_id": "C3", "property_name": "s",
              "base_property": "s", "scale": "raw", "endpoint_key": "silent-two|b|c",
              "document_key": "D", "delta": 3.0},
+            # A pair whose two compounds sit in different folds, so it is held
+            # out in neither and belongs to the split's cost rather than to any
+            # arm's coverage.
+            {"from_id": "C0", "to_id": "C2", "property_name": "p",
+             "base_property": "p", "scale": "raw", "endpoint_key": "answered|b|c",
+             "document_key": "D", "delta": 1.2},
         ]
     )
     graph = export.GraphExport(
@@ -261,6 +267,11 @@ def test_a_row_no_arm_answered_still_counts_towards_its_endpoint(runner, monkeyp
     endpoints = {row["endpoint_key"] for row in result["table"]}
     held_out = splits.fold_of_pairs(split, deltas) >= 0
     assert result["rows_scored"] == int(held_out.sum())
+    # The crossing pair is counted as the split's cost and nowhere else. Each
+    # fold drops it in turn, so the recorded figure is per fold summed, the
+    # same way the reported runs record it.
+    assert int((~held_out).sum()) == 1
+    assert result["dropped_crossing_pairs"] == split.n_folds
     # Whatever the folds did with these two rows, no endpoint that was held out
     # may be missing from the table.
     assert endpoints == set(deltas["endpoint_key"][held_out])

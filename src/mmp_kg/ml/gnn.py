@@ -406,7 +406,8 @@ def train_arm(
         validation, pair_rules, scaffolds, vocabularies
     )
     test_features = features.build_features(test, pair_rules, scaffolds, vocabularies)
-    edges = _edge_tensors(features.message_passing_edges(train_features))
+    passing = features.message_passing_edges(train_features)
+    edges = _edge_tensors(passing)
 
     model = MatchedPairModel(vocabularies.sizes(), arm=arm, hyperparameters=hyperparameters)
     optimiser = torch.optim.Adam(
@@ -494,6 +495,8 @@ def train_arm(
         "last_epoch_train_mse": training_curve[-1] if training_curve else None,
         "epochs_trained": len(training_curve),
         "scopes_without_spread": int(spread.isna().sum()),
+        "edges_fragment_smarts": len(passing["fragment_smarts"][0]),
+        "edges_fragment_constant": len(passing["fragment_constant"][0]),
         "test_rows_without_a_scale": int(
             test[scope].map(spread).isna().sum()
         ),
