@@ -85,10 +85,14 @@ A model over the graph, in three arms
   and differ on all three model columns, by a median of 0.005 in standardised
   units, because four threads reduce the scatter-mean in whatever order they
   finish in. Per-endpoint MAE moves by a median of 0.0010 and at most 0.059 (a
-  two-row endpoint); not one directional conclusion moves. At the alternative
-  hyperparameters the counts themselves move, on the small endpoints: two runs
-  of that configuration report two and one endpoints clear for an arm and three
-  and six clear against, agreeing on only one endpoint of 23 rows.
+  two-row endpoint). Against the fragment-pair mean not one verdict moves, nor
+  any of the covariate comparison's; one of the 51 does, and it is the marginal
+  case -- ``ppb|%|homo sapiens`` reads clear for pooling at [-0.0220, -0.0002]
+  in one run and not clear at [-0.0206, +0.0008] in the other, so the count of
+  endpoints favouring pooling is one or two depending on the run. At the
+  alternative hyperparameters the counts move further, on the small endpoints:
+  two runs of that configuration report two and one endpoints clear for an arm
+  and three and six clear against, agreeing on only one endpoint of 23 rows.
 - **New** ``--batch-size`` and ``--learning-rate`` on the runner. The batch
   size and learning rate were chosen once on fold 0's inner validation slice,
   which is fold 1's test rows -- 2,687 of the scaffold split's 16,827 scored
@@ -112,10 +116,11 @@ A model over the graph, in three arms
   where the difference can be told from noise. A graph arm has the lower MAE on
   22 of 33 endpoints; of the 17 endpoints carrying twenty or more independent
   components, not one has an interval wholly favouring an arm, and six --
-  holding 10,358 of the scaffold split's 16,826 scored rows, the three largest
-  among them -- have one wholly against. Pooling the assays of an endpoint is a
-  wash: clear for it on two endpoints (1,005 rows) and against it on four
-  (2,159). The assay covariate is worth little where it can be read at all --
+  holding 10,358 of the 16,826 rows a pooled arm pairs on (the split scores
+  16,827 and the comparison drops the rows either arm declined), the three
+  largest among them -- have one wholly against. Pooling the assays of an
+  endpoint is a wash: clear for it on one endpoint (186 rows) and against it on
+  four (2,159). The assay covariate is worth little where it can be read at all --
   clear for it on three small scaffold-split endpoints and against on one --
   and on the document split its one clear endpoint is an architecture
   difference, since 94% of held-out assays there are unseen. A control test

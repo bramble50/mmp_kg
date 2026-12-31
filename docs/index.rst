@@ -1922,7 +1922,12 @@ components of very unequal size it can come out *narrower* than the row-level
 interval, because whether the few large components were drawn is most of the
 variation. So the component count is reported beside every comparison and the
 endpoints below twenty components are set aside. On the scaffold split that
-leaves 17 endpoints of the 33, holding 13,300 of the 16,826 scored rows. An
+leaves 17 endpoints of the 33, holding 13,300 rows. Those counts are of
+**paired** rows, not scored ones: the split scores 16,827 rows, which is every
+held-out row (``tools/run_ml_experiment.py``, ``run_split``), and a comparison
+drops the rows either arm declined. Against the fragment-pair mean the two
+pooled arms pair on 16,826 of them and the per-assay arm on 16,824, so 13,300
+of 16,826 is the figure for a pooled arm. An
 endpoint of a single shared row gets a point estimate and no interval at all,
 rather than the interval of width nought that resampling one unit produces.
 
@@ -1982,15 +1987,17 @@ the difference can be told from noise.** It has the lower figure on 22 of 33
 endpoints, and on none of the 17 endpoints that carry enough independent
 chemistry to bootstrap is that difference distinguishable from nought. Where
 the difference *is* distinguishable it runs the other way: on six endpoints
-holding 10,358 of the split's 16,826 scored rows at least one arm is
+holding 10,358 of the 16,826 rows a pooled arm pairs on (the split scores
+16,827) at least one arm is
 distinguishably worse, and on two of those, holding 5,777 rows, so is the best
 arm.
 
 **Pooling the assays of an endpoint is a wash.** ``gnn (endpoint)`` has the
-lower MAE than ``gnn (assay)`` on 18 of 33 endpoints, 12,618 of 16,824 shared
-rows -- and among the eligible endpoints the interval is clear for pooling on
-one (``ppb|%|rattus norvegicus``, 186 rows) and against it on four (2,159
-rows). On the document split pooling is nonetheless the only reason a model arm
+lower MAE than ``gnn (assay)`` on 18 of 33 endpoints, 12,618 of the 16,824 rows
+the two arms both answer -- and among the eligible endpoints the interval is
+clear for pooling on one (``ppb|%|rattus norvegicus``, 186 rows) and against it
+on four (2,159 rows), with ``ppb|%|homo sapiens``'s 819 rows marginal and on the
+clear side in the other run. On the document split pooling is nonetheless the only reason a model arm
 answers more than two rows.
 
 **The assay covariate is worth little on the split where it can be read.** On
@@ -2025,10 +2032,22 @@ What that costs is precision in the last digits, not the answer. Across the 99
 endpoint-and-arm figures of the scaffold table the two runs' MAE differs by a
 median of 0.0010, a 90th percentile of 0.0048 and a maximum of 0.059 -- the
 maximum being a two-row endpoint. On the three largest endpoints every arm moves
-by less than 0.0015. And no directional conclusion moves at all: both runs have
-a graph arm lower on 22 of 33 endpoints, both have none of the 17 eligible
-endpoints clear for an arm, and both have the same six clear against, holding
-the same 10,358 rows.
+by less than 0.0015. Against the fragment-pair mean no conclusion moves at
+all: both runs have a graph arm lower on 22 of 33 endpoints, both have none of
+the 17 eligible endpoints clear for an arm, and both have the same six clear
+against, holding the same 10,358 rows. Every one of those 17 verdicts is
+identical between the runs, as are all 17 of the covariate comparison's.
+
+One verdict of the 51 does move, and it is worth naming rather than averaging
+away. In the **pooling** comparison ``ppb|%|homo sapiens`` -- 819 rows in 261
+components -- reads clear for pooling in one run, at [-0.0220, -0.0002], and
+not clear in the other, at [-0.0206, +0.0008]. Its interval ends within a
+thousandth of nought either way, which is precisely the case this section says
+not to trust from one run. So the count of endpoints favouring pooling is one
+or two depending on the run; the body of this page gives the quoted run's one,
+and the honest reading of both is that pooling clears nought on
+``ppb|%|rattus norvegicus``'s 186 rows and is marginal on
+``ppb|%|homo sapiens``'s 819.
 
 So the MAE figures on this page are quoted to four decimal places because that
 is what the tool prints, and the fourth is noise. Treat a difference of less
