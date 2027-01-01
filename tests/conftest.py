@@ -286,7 +286,10 @@ def delta_mmpdb(pair_mmpdb, tmp_path):
     ``values`` are ``(compound_id, property_name_id, value)`` tuples and both
     ids are 1-based positions in the two lists; ``statistics`` adds
     ``(rule_environment_id, property_name_id, count, avg)`` rows for the
-    agreement check. Written directly rather than built by ``mmpdb index``,
+    agreement check, or a dict per row naming whichever columns a test wants to
+    set -- which is how the significance and distribution statistics are given
+    a value, those being NULL unless named. Written directly rather than built
+    by ``mmpdb index``,
     because the point of these tests is to pin a chosen pair of values and the
     sign of the difference between them, which a real build cannot be asked for.
     """
@@ -309,8 +312,15 @@ def delta_mmpdb(pair_mmpdb, tmp_path):
             db.executemany(
                 "INSERT INTO rule_environment_statistics (rule_environment_id, "
                 "property_name_id, count, avg) VALUES (?, ?, ?, ?)",
-                list(statistics),
+                [row for row in statistics if not isinstance(row, dict)],
             )
+            for row in (row for row in statistics if isinstance(row, dict)):
+                columns = ", ".join(row)
+                db.execute(
+                    f"INSERT INTO rule_environment_statistics ({columns}) "
+                    f"VALUES ({', '.join('?' * len(row))})",
+                    list(row.values()),
+                )
         return path
 
     return build

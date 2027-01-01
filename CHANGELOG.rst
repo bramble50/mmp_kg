@@ -5,6 +5,348 @@ Changelog
 Unreleased
 ==========
 
+A model over the graph, in three arms
+-------------------------------------
+
+- **New modules** ``mmp_kg.ml.features`` and ``mmp_kg.ml.gnn``, and
+  ``tools/run_ml_experiment.py`` to run them. The model passes messages over
+  the fragment-environment-constant graph and predicts a pair's delta from the
+  rule environments it belongs to at each of the six radii, the constants its
+  two compounds share, and a task embedding. ``gnn`` is **not** imported by
+  ``mmp_kg.ml.__init__``: it imports PyTorch at module level, and CI installs
+  the ``dev`` extra only.
+- **Three arms, differing only in the task identity.** ``assay`` gives each
+  assay its own task and standardises the target within it; ``endpoint_with_assay``
+  pools the assays of one endpoint and supplies the assay as an input feature;
+  ``endpoint`` pools them with no assay covariate. Identical folds, identical
+  vocabularies, identical hyperparameters, one seed.
+- **Every vocabulary is fitted on the training pairs alone**, with index nought
+  reserved for the tokens training never saw, and the message-passing graph is
+  built from the training rows only. Passing messages over the whole graph
+  leaks no label but lets a held-out pair's own existence shape the
+  representation used to predict it.
+- **The six radii are six channels to the end.** Nothing averages radius 0 with
+  radius 5; several environments at one radius are pooled within that radius.
+- **The rule environment is read in the label's direction.** ``MEASURED_PAIR``
+  is stored in mmpdb's direction and ``PROPERTY_DELTA`` in the canonical
+  ordering, and the two disagree on about half the rows, so the two fragments
+  are swapped where they do. Reading the stored direction raises nothing: it
+  mirrors half the training signal.
+- **The target is standardised on the training deltas of the fold**, per assay
+  or per endpoint as the arm requires, and every reported error is multiplied
+  back into the property's own units so that it sits beside mmpdb's answer. A
+  scope whose training deltas have no spread is declined rather than guessed.
+- **Early stopping is chosen on an inner validation slice cut the way the outer
+  split cuts.** Selecting it by the fold a row is held out in leaves a row
+  whose compounds sit in two different folds in the inner training rows while
+  one of its compounds appears in the validation slice, so the model stops on
+  rows sharing compounds with its training rows. The outer fold's own test rows
+  are not involved, so nothing shows it but a test of the compound guarantee
+  itself.
+- ``batch_size`` and ``learning_rate`` were chosen on the inner validation of
+  one training fold -- which is **another fold's test rows**, 2,687 of the
+  scaffold split's 16,827 scored rows, and they were then used for every fold.
+  Per fold the selection is clean: a fold's epoch count is chosen on another
+  fold's rows, never its own, so no row is predicted by a model whose own
+  selection saw it. Both probes are recorded on ``Hyperparameters``, including
+  the first one's figures being worthless -- it predates the fix above -- and
+  the second's six configurations all bottoming out at the first epoch; a
+  sensitivity run at the other end of that range reaches the same conclusion.
+- **Two fits per arm per fold.** The first chooses the number of epochs on the
+  inner validation slice; the second refits from scratch on every outer
+  training row for that many epochs, rebuilding the target scales, the
+  vocabularies and the message-passing edges, and is the one that predicts.
+  Without it the arms were fitted on the inner training rows -- a third fewer
+  than the fold has, once the inner boundary's crossing pairs are gone -- while
+  every baseline they are compared against was fitted on all of them.
+- **The unseen slot starts at nought.** No training row carries it, so it takes
+  no gradient from any label; left at its initialisation it is a random vector
+  as long as a trained one, contributed identically by every held-out token
+  that falls in it, which on the document split is every constant.
+- **New** ``tools/compare_arms.py``: the paired difference in absolute error
+  between two arms, row by row over the rows both answered, with a bootstrap
+  interval. A table of mean errors says which figure is lower, not whether the
+  rows can tell the two apart. The resampled unit is a component of the
+  compound-sharing graph rather than a row, because pairs built from one
+  compound carry its measurement error and its fragments into their own error:
+  one endpoint's 1,122 rows are 9 such components. Endpoints below twenty
+  components are set aside rather than shown with an interval that resolves
+  nothing, a single independent observation gets no interval rather than one of
+  width nought, and the resample matrix is generated in bounded batches (1.5 GiB
+  in one allocation at the sizes reported here).
+- **Each predictions file is bound to the run that wrote it, by digest.** The
+  file is written before the summary that vouches for it, the summary carries
+  its SHA-256, and the comparison verifies that digest before reading a row. A
+  row count is far too weak a check: the default and sensitivity runs cover the
+  same folds, so their files match row for row in length and differ only in the
+  predictions.
+- **The seed does not make the run reproducible, and the docs say by how much.**
+  Two runs of identical code at seed 0 agree on every baseline column to the bit
+  and differ on all three model columns, by a median of 0.005 in standardised
+  units, because four threads reduce the scatter-mean in whatever order they
+  finish in. Per-endpoint MAE moves by a median of 0.0010 and at most 0.059 (a
+  two-row endpoint). Against the fragment-pair mean not one verdict moves, nor
+  any of the covariate comparison's; one of the 51 does, and it is the marginal
+  case -- ``ppb|%|homo sapiens`` reads clear for pooling at [-0.0220, -0.0002]
+  in one run and not clear at [-0.0206, +0.0008] in the other, so the count of
+  endpoints favouring pooling is one or two depending on the run. At the
+  alternative hyperparameters the counts move further, on the small endpoints:
+  two runs of that configuration report two and one endpoints clear for an arm
+  and three and six clear against, agreeing on only one endpoint of 23 rows.
+- **New** ``--batch-size`` and ``--learning-rate`` on the runner. The batch
+  size and learning rate were chosen once on fold 0's inner validation slice,
+  which is fold 1's test rows -- 2,687 of the scaffold split's 16,827 scored
+  rows -- so a reader is entitled to see the conclusion under another
+  configuration. Per fold the selection is clean: a fold's epoch count is
+  chosen on another fold's rows and never its own.
+- **An unknown token contributes nothing after the rounds, not only before.**
+  Zeroing the embedding was not enough: index nought has no incident edge, so
+  both of its pooled neighbourhoods are nought and the round's update sees an
+  all-nought input, which a biased ``nn.Linear`` sends to ``relu(bias)``. That
+  was one arbitrary vector shared by every unknown token and compounded each
+  round -- on the document split, standing in for every held-out constant. The
+  slot is masked back to nought after each round.
+- **Coverage follows the endpoint column it was given.** It read
+  ``pairs["endpoint_key"]`` whatever ``endpoint_column`` said, so a frame with
+  a different endpoint column reported the share of a column the indices never
+  came from, or raised where the default column was absent. Both shares now
+  come from the indices already computed.
+- **The result is negative, per endpoint, with the test-set size beside every
+  figure.** No graph arm beats the fragment-pair mean on a single endpoint
+  where the difference can be told from noise. A graph arm has the lower MAE on
+  22 of 33 endpoints; of the 17 endpoints carrying twenty or more independent
+  components, not one has an interval wholly favouring an arm, and six --
+  holding 10,358 of the 16,826 rows a pooled arm pairs on (the split scores
+  16,827 and the comparison drops the rows either arm declined), the three
+  largest among them -- have one wholly against. Pooling the assays of an
+  endpoint is a wash: clear for it on one endpoint (186 rows) and against it on
+  four (2,159). The assay covariate is worth little where it can be read at all --
+  clear for it on three small scaffold-split endpoints and against on one --
+  and on the document split its one clear endpoint is an architecture
+  difference, since 94% of held-out assays there are unseen. A control test
+  fits a target the graph fully determines, so the flat validation curve is a
+  generalisation failure rather than a broken model.
+
+A machine-learning layer, with its baselines
+--------------------------------------------
+
+- **New package** ``mmp_kg.ml``, and ``tools/run_ml_baselines.py`` to run it.
+  Installed with the ``ml`` extra (``pip install -e '.[dev,ml]'``), which is
+  deliberately not part of ``dev`` so that the main install and CI are
+  unchanged. The export reads the graph by Cypher into frames, deterministically
+  and with every count read from the server rather than from a loader report.
+- **No random splitter, by design.** The two compounds of a matched pair differ
+  by one transformation, so a random split over pairs puts a compound on both
+  sides and lets a model score by recognising compounds.
+  ``mmp_kg.ml.splits`` assigns every *compound* to exactly one fold -- by its
+  largest constant scaffold, or by the ChEMBL document it was measured in -- so
+  a pair whose compounds land in different folds is dropped rather than leaked,
+  and the dropped count is reported with the result.
+- **The rule-statistics leak is closed and tested.**
+  ``MMP_RULE_ENVIRONMENT.avg`` is the mean of that rule environment's deltas
+  for that property **including the held-out pairs**, so using it as an input
+  feature while predicting a held-out delta hands the model a fraction of its
+  own label -- all of it at ``count = 1``. The export carries no statistic
+  computed from the deltas unless explicitly asked, a guard refuses any frame
+  that has acquired one, and every statistic a model sees is recomputed from
+  the training pairs. The recomputation is checked against mmpdb's own ``avg``
+  over *all* pairs (``--audit-only``): 581,467 of the 581,523 comparable rule
+  environments on the five-document build agree to within 1e-9 relative, all 56
+  that do not are rows where mmpdb's ``count`` is larger than the number of
+  distinct unordered pairs, and none disagree where the two counts match --
+  which is the shape a wrong sign convention or a wrong join would have taken.
+- **The stored** ``z`` **columns are never used as labels.** Their centre and
+  spread are fitted over every compound in the build, evaluation rows included;
+  ``mmp_kg.ml.scaling`` refits them on the training split alone.
+- **Labels are read on the scale the quantity belongs on**, which is not one of
+  the three stored. The ``log`` column is only written where it would differ
+  from ``raw``, so ``LogD7.4`` has none at all and asking for ``log`` alone
+  drops the largest endpoint on the build silently: 41,457 deltas come back
+  rather than the 57,316 the ``raw`` scale holds, and 15,784 of those are on
+  properties with no ``log`` column at all, 13,421 of them ``LogD7.4``'s.
+  ``MODELLING_SCALE`` takes ``log`` where it exists and ``raw`` where it does
+  not.
+- **Four baselines**, each per endpoint on both splits, with MAE, RMSE, the
+  test-set size and the censored share of that endpoint's training data: the
+  global mean delta, the fragment-pair mean recomputed on training pairs with
+  mmpdb's radius back-off, a gradient-boosted regressor on RDKit descriptors,
+  and ``mmpdb predict`` through mmpdb's own command line against a database
+  indexed over the training compounds only. Two further tables re-score every
+  arm on the rows ``mmpdb predict`` answered and on the rows where a training
+  rule existed, because an arm measured on a subset cannot otherwise be read
+  against one measured on the whole held-out set. ``tools/render_ml_table.py``
+  redraws any of them from the run's JSON, and the run writes every arm's
+  prediction for every scored row beside it.
+- **A property column is an assay column and an assay belongs to one ChEMBL
+  document**, so under a leave-one-document-out split a held-out column has
+  training rows only where some of its compounds were measured in another
+  document too. Pooling on ``endpoint_key`` is what makes such a fold
+  predictable, and only where another document measured the same endpoint: 6 of
+  the 34 endpoints on the five-document build can be answered at all, 4 of them
+  only when the assays are pooled. Each baseline is therefore reported twice,
+  per assay column and per endpoint. On this build the exception is two
+  compounds wide: two assay columns straddle the boundary and account for all
+  3,886 rows the per-assay arms answer, 3,884 of them from a single training
+  pair.
+- **What the baselines score, from one run** (seed 0, five folds, nothing
+  tuned, ``runs: 1``), reported per endpoint with its test-set size beside it
+  and no pooled headline figure anywhere. On the scaffold split, scored on the
+  4,922 rows where a training rule exists and with every arm re-scored on those
+  same rows, the fragment-pair mean beats the property mean on LogD7.4 (0.379
+  against 0.559 MAE), solubility in nM (0.574 against 0.669) and human
+  plasma-protein binding (0.377 against 0.419), and loses on the potency
+  endpoints. On the document split **no arm that uses the graph beats the
+  pooled property mean on any endpoint**. Arm (b) and ``mmpdb predict`` agree
+  to within a few thousandths on the rows mmpdb answered, which is the evidence
+  that the recomputation is mmpdb's method rather than an approximation.
+- **Censoring is reported, not corrected.** Censored measurements were dropped
+  before the properties file was written and a transformation that works well
+  is what pushes a compound past an assay's limit, so the discarded pairs are
+  disproportionately the ones where the chemistry mattered most. Nothing here
+  imputes them; the share is reported per endpoint from ``censored_pairs``,
+  summed at radius 0 so each pair is counted once and matched to the training
+  pairs on the ordered pair rather than as stored -- ``MEASURED_PAIR`` keeps
+  mmpdb's direction and ``PROPERTY_DELTA`` the string ordering of the two ids,
+  and half the pair-rule rows disagree with that ordering.
+- **The stored** ``z`` **scale is refused at the modelling boundary.**
+  ``export_graph`` and ``--scale`` accept only ``log_or_raw``, ``raw`` and
+  ``log``; the stored ``__z`` columns were standardised over the whole build,
+  so a delta on that scale is a function of the held-out values -- changing one
+  held-out value from 3 to 300 moves the same training delta by a factor of 87.
+  A caller measuring the stored scale rather than training on it says so
+  explicitly.
+- **The censored share is computed fold by fold** from each fold's own
+  training pairs and pooled, rather than once from every delta in the build
+  under the label ``training rules``; a null ``censored_pairs`` is reported as
+  unknown rather than summed as nought, and ``censoring_coverage`` says how
+  much of each endpoint the figure speaks for.
+- **Each run gets its own scratch directory** and ``index_training_mmpdb``
+  refuses an output path that already holds a file, so two runs cannot write
+  one another's mmpdb training sets. Nonfinite values in the results JSON are
+  written as ``null``, which strict readers accept and which is what an
+  unanswered arm means.
+- **A selected build brings its own documents and scales.** With
+  ``document_key`` given, the ``log``-or-``raw`` decision is read from that
+  build's ``HAS_PROPERTY`` rows rather than from ``Property`` nodes, which carry
+  no document, and ``MEASURED_IN`` is restricted to the documents the key names;
+  otherwise another build could empty a raw build's labels or move a compound
+  into a fold of its own, dropping every pair it belongs to.
+- **The export refuses to add two builds together.** ``PROPERTY_DELTA``,
+  ``HAS_PROPERTY`` and ``MMP_RULE_ENVIRONMENT`` are merged on ``document_key``
+  as well as their own identity, so a document indexed on its own and again
+  inside a larger set is stored twice and reading both counts the same
+  measurement twice. ``export_graph(document_key=...)`` chooses one, and with
+  no selector a database holding more than one build is refused rather than
+  silently summed.
+
+The graph no longer stores mmpdb's paired_t placeholder
+-------------------------------------------------------
+
+- **``paired_t`` is now NULL where mmpdb wrote** ``100000000``, and ``p_value``
+  with it. That placeholder is what ``compute_aggregate_values`` writes when
+  ``std`` is nought and ``avg / std`` therefore has no value; it is not a
+  measurement, and NULL is already what this graph means by one -- mmpdb writes
+  NULL for all five spread statistics on a single-pair rule environment, and a
+  ``count = 0`` relationship carries its statistics as nulls on the principle
+  that a build which counted nothing can assert nothing. 2,323 relationships on
+  the CHEMBL3301361 build, 13 of which also lose a ``p_value`` of 6.4e-09 that
+  was computed from a t statistic the same placeholder replaced.
+- **Why it mattered**: the placeholder was included in ``avg()`` and the other
+  aggregations, which NULL is excluded from; it passed a threshold such as
+  ``WHERE r.paired_t > 5``, which NULL fails; and it reached a model as a
+  feature eight orders of magnitude from any real value. It was also unsigned,
+  so 1,121 relationships whose ``avg`` is negative carried the largest positive
+  t statistic in the table.
+- **Nothing is lost.** ``count > 1 AND paired_t IS NULL`` selects exactly the
+  relationships whose statistic was suppressed -- mmpdb writes a null
+  ``paired_t`` only where ``count`` is 1, so nothing else can match it --
+  while ``count > 1 AND std = 0``, the condition mmpdb branched on, gives the
+  2,310 zero-spread rows and misses the 13 that were clipped. Counting the
+  suppressions against the mmpdb file is
+  ``WHERE paired_t = 100000000`` on ``rule_environment_statistics``. ``avg``
+  still carries the size and the direction of the change -- which is what separates the rows whose t statistic
+  is genuinely infinite from the 111 whose ``avg`` is nought too, where the
+  quantity is an undefined ``0 / 0`` and the row is evidence of no change at
+  all. The stored ``rule_environment_statistics`` table is untouched and the
+  agreement check still reads it raw, so what mmpdb computed is still checked
+  against the deltas in full.
+- **This is the one place the export deliberately differs from mmpdb.** It is
+  applied in ``get_fragment_fragment_edges`` alone, and asserted as a deviation
+  rather than silently expected.
+- **Rankings over any statistic need the column constrained.** Neo4j returns
+  NULLs *first* in descending order, so ``ORDER BY r.paired_t DESC`` is led by
+  the 632,762 relationships that carry no ``paired_t`` -- mostly the 93.4% with
+  a single pair -- whatever is done about the placeholder. ``WHERE r.paired_t
+  IS NOT NULL`` is needed either way; documented in ``docs/index.rst`` with the
+  matching note on aggregations, which skip NULLs instead.
+
+Testing the rule statistics against mmpdb's own definitions
+-----------------------------------------------------------
+
+- **Every statistic on** ``MMP_RULE_ENVIRONMENT`` **is now checked numerically.**
+  ``paired_t`` and ``p_value`` are the two an analyst filters and ranks on and
+  nothing checked either; ``std``, ``kurtosis``, ``skewness`` and the quartiles
+  were likewise unchecked. ``mmp_kg.utils.rule_statistics`` recomputes all ten
+  from mmpdb's definitions over the deltas the same database holds and reports
+  any that disagree, in the pattern established for ``count`` and ``avg``:
+  nothing is recomputed into the graph and a disagreement is a finding, not
+  something reconciled. No statistic of the CHEMBL3301361 build disagrees, to
+  within 1e-9 relative (largest difference 2e-09). Of its 674,873 statistics,
+  674,535 were checked in every column; the other 338 carry at least one value
+  the definitions do not determine at double precision, and the check reports
+  those as unverified rather than as matching.
+- **The definitions are pinned where they are read from**, so a later mmpdb
+  computing a population standard deviation, a one-tailed p-value or a
+  non-excess kurtosis fails a test instead of changing what a column means.
+  ``std`` is the case worth naming: the population form differs by
+  sqrt(n/(n-1)), which at ``count = 20`` is 2.6% -- small enough to read as
+  rounding, large enough to move a t statistic across a threshold.
+- **The** ``paired_t`` **ceiling carries no sign, and 1,121 relationships
+  contradict their own** ``avg``. Where every pair moved by exactly the same
+  amount mmpdb writes ``paired_t = 100000000`` and a NULL ``p_value``; the
+  branch is taken before ``avg / std``, so the ceiling is positive whatever the
+  direction. ``ORDER BY r.paired_t DESC`` therefore returns transformations
+  that lowered the property in every measured pair ahead of every genuine
+  measurement. 111 of the 2,323 at the ceiling have an ``avg`` of exactly
+  nought, where ``avg / std`` is an undefined ``0 / 0`` rather than an infinite
+  limit: the ceiling reports "every pair moved by exactly nothing" with the
+  same number it uses for the strongest evidence in the table. Pinned as the
+  documented behaviour it is; the stored value is unchanged, and whether to
+  handle it is the owner's call.
+- **A t statistic can be a rounding error.** Where a rule environment's deltas
+  differ only in their final bit, the standard deviation is of order 1e-17 and
+  the t statistic of order 1e16: 46 relationships on this build, 35 of them
+  with a ``p_value`` under 0.05 and 22 with the largest ``paired_t`` magnitudes
+  in the table. So significance filtering admits them and any ranking on
+  ``paired_t`` meets them first.
+- **A transformation with no spread can carry** ``skewness = 0.544``. Unlike
+  ``std`` and ``kurtosis``, skewness is computed from ``sum(deltas) / count``,
+  which for a delta of -0.4 is not that value, so mmpdb divides one rounding
+  error by another; three deltas of -0.5, exactly representable, give 0.0
+  instead. 27 of the 292 relationships with ``count > 2`` and ``std = 0`` carry
+  a value above 0.5 in magnitude.
+- **Statistics are enforced not to move between builds.** Over three real
+  builds, every statistic on a shared ``rule_key`` is identical between a
+  single-document build and a joint one, ``num_pairs`` excepted -- that being
+  ``rule_environment``'s own column, which counts a rule environment's pairs
+  whatever was measured on them (376 against 381 on one key; 1,206 of 674,873
+  keys differ). A statistic that moved would mean document provenance had
+  leaked into a measurement.
+- **mmp_kg never negates a statistic**, and that is now tested, end to end and
+  including the round trip through Neo4j. mmpdb's own reverse-direction
+  queries negate ``avg``, ``median`` and the swapped quartiles while carrying
+  ``paired_t`` and ``skewness`` through unchanged, so a reversed row
+  contradicts its own mean; mmp_kg reads ``rule_environment_statistics``
+  directly and is unaffected. Recorded for an upstream report, with a test that
+  will say so if mmpdb changes it.
+- ``count = 1`` and ``count = 0`` are covered: the first carries five NULL
+  statistics -- 93.4% of this build's relationships, so a filter on ``r.std``
+  drops them silently -- and the second, mmp_kg's own censored marker, carries
+  no statistic at all, ``avg`` included.
+- ``docs/index.rst`` gains "What the rule statistics mean": the twelve
+  definitions, the three stored values that are not measurements, where a
+  statistic is NULL, and the cross-build invariant.
+
 What the assays of an endpoint were measured against
 ----------------------------------------------------
 

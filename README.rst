@@ -108,6 +108,46 @@ Useful options:
 ``--write-csv``
     Also write each exported node/edge set as a CSV.
 
+Predicting a property change
+============================
+
+``mmp_kg.ml`` is the machine-learning layer over the graph, and it comes
+with its baselines rather than after them. Install it with the ``ml`` extra,
+which is kept out of ``dev`` so the main install and CI stay as they are:
+
+.. code-block:: console
+
+    $ pip install -e '.[dev,ml]'
+    $ python tools/run_ml_baselines.py -o baselines.json \
+        --mmpdb-sample 120 --workers 4 --fragdb mmpkg_work/fragments.fragdb
+
+Four things in this graph leak into a naive experiment, and the package exists
+to close them:
+
+- **A random split over matched pairs.** The two compounds of a pair differ by
+  one transformation, so a compound on both sides hands the model the answer.
+  ``mmp_kg.ml.splits`` has no random splitter and assigns every *compound* to
+  one fold, by scaffold or by document.
+- **The stored** ``z`` **scale**, whose centre and spread are fitted over the
+  whole build. ``mmp_kg.ml.scaling`` refits them on the training split alone.
+- **A rule's own statistics.** ``MMP_RULE_ENVIRONMENT.avg`` is the mean of the
+  deltas being predicted, held-out pairs included. ``mmp_kg.ml.leakage``
+  recomputes every statistic from the training pairs and refuses a frame
+  carrying a stored one.
+- **Censoring**, which removed disproportionately the pairs where the
+  chemistry worked best. Not fixable and not imputed; reported per endpoint
+  from ``censored_pairs``.
+
+The baselines are reported per endpoint with the test-set size beside every
+figure, and there is no pooled headline number: LogD7.4 holds 3,868 of the
+16,827 scored rows on the scaffold split and ``pka_a2`` holds two, so an
+average over the endpoints would be LogD7.4's figure wearing a hat. On the rows
+where a transformation has been seen before, the fragment-pair mean beats the
+property mean on LogD7.4, solubility and plasma-protein binding and loses on
+the potency endpoints; on a held-out assay campaign, nothing that uses the
+graph beats the pooled property mean at all. See `Predicting a property change
+<https://mmp-kg.readthedocs.io>`_ in the documentation for the tables.
+
 What the pipeline does
 ======================
 
@@ -827,6 +867,19 @@ Read with the distribution in mind: ``count`` is 1 for the median statistic
 matching a single average. The 165 statistics computed over 20 or more deltas
 agree exactly as well, which is the part of the check that carries weight. A
 disagreement is logged as a warning and does not stop the build.
+
+One statistic is **not** carried through: where mmpdb wrote
+``paired_t = 100000000``, its placeholder for a t statistic it could not
+compute, the graph stores nothing -- no ``paired_t`` and no ``p_value``. Those
+relationships are still selectable, as ``count > 1 AND paired_t IS NULL``, and
+``avg`` still carries the size and direction of the change. Note that
+``count > 1 AND std = 0`` -- the condition mmpdb branched on -- gives only the
+zero-spread rows and misses the few whose computed t was clipped to the same
+ceiling; counting the suppressions against the mmpdb file means
+``WHERE paired_t = 100000000`` on ``rule_environment_statistics``. Every other value is mmpdb's own. The documentation's "What the
+rule statistics mean" gives the reasoning in full, along with the
+``WHERE ... IS NOT NULL`` clause a ranking query needs -- NULL sorts *first* in
+a descending Neo4j order.
 
 Indexing PROPERTY_DELTA
 -----------------------
