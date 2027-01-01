@@ -5,6 +5,34 @@ Changelog
 Unreleased
 ==========
 
+No pooled endpoint agrees on a curated target
+----------------------------------------------
+
+- Corrects two statements left stale by the target work -- the module docstring
+  of ``mmp_kg.utils.endpoints`` and ``docs/index.rst`` both still said the
+  ChEMBL query does not fetch the target, which it now does.
+- Records, for the five-document build the experiment arms were run on, what
+  the agreement under each of its nine multi-assay endpoints actually rests on.
+  Three disagree outright. The other six share one value, but that value is
+  ``ADMET``, ``No relevant target`` or ``Unchecked`` -- ChEMBL recording that
+  the assay has no molecular target or that none has been curated. **None of
+  the nine pools assays agreeing on a curated molecular target**, so a
+  comparison restricted to endpoints that do has no rows in this build. That
+  makes it a dataset-selection question, not a modelling one.
+- **Absence from** ``endpoints_with_several_targets`` **is not that filter, and
+  this says why.** :func:`~mmp_kg.utils.endpoints.endpoint_targets` reports the
+  targets an endpoint's assays name and drops the unknown sentinel. Its output
+  does not collapse the cases: two assays both with an unknown target, one
+  known beside one unknown, two sharing a curated target and two sharing a
+  placeholder give three different lists, and only the middle two coincide.
+  What they share is that the report names none of them, because none has more
+  than one named target -- as it names no endpoint measured by a single assay.
+  Only one of the four is agreement. A missing join says the target is unknown
+  and nothing about curation status, which is what ``target_type``
+  ``UNCHECKED`` records. Distinguishing the cases needs ``target_type``, which
+  the graph does not carry; the figures recorded here come from
+  ``target_dictionary`` in the build database.
+
 A model over the graph, in three arms
 -------------------------------------
 
@@ -122,8 +150,9 @@ A model over the graph, in three arms
   endpoint is a wash: clear for it on one endpoint (186 rows) and against it on
   four (2,159). The assay covariate is worth little where it can be read at all --
   clear for it on three small scaffold-split endpoints and against on one --
-  and on the document split its one clear endpoint is an architecture
-  difference, since 94% of held-out assays there are unseen. A control test
+  and on the document split its one clear endpoint is more readily an
+  architecture difference, since 94% of held-out rows across that split have an
+  unseen assay; the share is reported per split, not per endpoint. A control test
   fits a target the graph fully determines, so the flat validation curve is a
   generalisation failure rather than a broken model.
 

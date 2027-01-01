@@ -846,10 +846,13 @@ of the six disagreed, Pearson *r* running from -0.49 to 0.28. That is the
 expected result for assays against different targets, not a finding about
 pooling.
 
-The target is therefore not in the key and is not claimed to be: the ChEMBL
-query this is derived from does not fetch it. What is carried instead is
-``assay_type`` on each ``Property``, so a query grouping columns by endpoint can
-leave ``B`` and ``F`` out of the grouping in one clause:
+The target is therefore not in the key and is not claimed to be. It *is*
+carried beside it -- ``target_chembl_id`` on each ``Property`` and
+``target_chembl_ids`` on each ``Endpoint``, see `What the assays were measured
+against`_ -- so which endpoints pool assays against different targets is a
+question the graph answers rather than one a reader has to infer from
+``assay_type``. ``assay_type`` is carried too, and is the cheaper filter when
+the intent is simply to leave potency out of a grouping:
 
 .. code-block:: cypher
 
@@ -1936,6 +1939,71 @@ ppb|%|homo sapiens                    2433  0        0                          
 permeability|nm s-1|(unknown)         2133  0        2133               0.3099               0.4476                2133               0.3099               0.4476                1                         0.0677                      0.0677                       1                 0.0202              0.0202
 ===================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ========================= =========================== ============================ ================= =================== ====================
 
+No pooled endpoint agrees on a curated target
+----------------------------------------------
+
+The pooled arms treat an endpoint as one task. On the build these runs used --
+``CHEMBL3301361``, ``CHEMBL3431459``, ``CHEMBL5050861``, ``CHEMBL1151935`` and
+``CHEMBL4364343``, assay types ``A``, ``P``, ``B`` and ``F`` -- nine endpoints
+are measured by more than one assay, and **none of the nine pools assays that
+agree on a curated molecular target**:
+
+===================================== ====== ======= ================ =============================
+endpoint                              assays targets ``target_type``  what the agreement rests on
+===================================== ====== ======= ================ =============================
+``ic50|nm|homo sapiens``              6      6       mixed            nothing: six different values
+``inhibition|%|homo sapiens``         3      2       mixed            nothing: two different values
+``ic50|nm|rattus norvegicus``         2      2       SINGLE PROTEIN   nothing: two different values
+``solubility|nm|(unknown)``           3      1       NO TARGET        a placeholder
+``solubility|ug.ml-1|(unknown)``      2      1       NO TARGET        a placeholder
+``t1/2|hr|homo sapiens``              2      1       ADMET            a placeholder
+``t1/2|hr|rattus norvegicus``         2      1       ADMET            a placeholder
+``ec50|nm|mammarenavirus juninense``  2      1       UNCHECKED        an uncurated target
+``ec50|nm|mammarenavirus lassaense``  2      1       UNCHECKED        an uncurated target
+===================================== ====== ======= ================ =============================
+
+Three disagree outright. The other six share one value, but that value is
+``ADMET``, ``No relevant target`` or ``Unchecked`` -- ChEMBL recording that the
+assay has no molecular target or that none has been curated. For solubility and
+half-life that is correct and expected, and pooling them is defensible on other
+grounds; what it is not is evidence that two assays measure the same thing.
+A shared placeholder is not biological agreement.
+
+**So a comparison restricted to endpoints whose assays agree on a real target
+has no rows in this build.** Answering whether pooling helps needs documents
+chosen so that two assays under one endpoint name the same curated protein,
+which is a dataset-selection question rather than a modelling one.
+
+Why absence from ``endpoints_with_several_targets`` is not the filter
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:func:`~mmp_kg.utils.endpoints.endpoint_targets` reports the targets an
+endpoint's assays *name*, and drops the unknown sentinel in doing so, which is
+right for that question and wrong as a test of agreement. Its output does not
+collapse the cases -- four of them give three different lists, and only the
+middle two coincide. What they share is **membership**: none is named by
+``endpoints_with_several_targets``, because none has more than one named
+target.
+
+========================================= ========================== ============================== ===============
+columns                                   ``endpoint_targets()``     what it means                  in the report?
+========================================= ========================== ============================== ===============
+two assays, both target unknown           ``[]``                     nothing is known               no
+one target known, one unknown             ``['CHEMBL203']``          one target is unknown          no
+two assays, same curated target           ``['CHEMBL203']``          genuine agreement              no
+two assays, same placeholder              ``['CHEMBL2362975']``      ChEMBL disclaims a target      no
+========================================= ========================== ============================== ===============
+
+Only the third is agreement, and the field names none of the four, as it names
+no endpoint measured by a single assay. A missing join says the target is
+unknown here and nothing about whether ChEMBL has curated it: that is what
+``target_type`` ``UNCHECKED`` records, and it is a value, not an absence. A selection for the comparison therefore starts from the endpoints
+measured by more than one assay, requires every one of their columns to carry a
+target, requires one distinct value across them, and then asks what
+``target_type`` that value has. The last step needs the target's type, which the
+graph does not carry: the figures in the table above come from
+``target_dictionary`` in the build database, not from the graph.
+
 Lower is not the same as better
 -------------------------------
 
@@ -2051,9 +2119,11 @@ assay)`` is lower than ``gnn (endpoint)`` on 19 of 33 endpoints, with the
 interval clear for it on three (816 rows: two clearance endpoints and
 ``permeability|nm s-1``) and against it on one (186 rows). On the document
 split it is clear for the covariate on ``ic50|nm|homo sapiens``'s 9,210 rows --
-but 94% of held-out assays there fall in the unseen slot, so the covariate is
-one constant on almost every row and that difference is one of architecture,
-an embedding table and a wider head, not of campaign identity.
+but 94% of held-out rows *across that split* have an unseen assay, so the
+covariate is one constant on almost every row of it, and that difference is
+more readily one of architecture, an embedding table and a wider head, than of
+campaign identity. The share is reported for the split and not per endpoint,
+so the rate on those 9,210 rows is not established here.
 
 **Coverage is the document split's other answer.** A pooled arm answered 18,007
 of the 57,241 scored rows against the pooled means' 21,891, and the per-assay
