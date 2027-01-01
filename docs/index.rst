@@ -2119,9 +2119,11 @@ assay)`` is lower than ``gnn (endpoint)`` on 19 of 33 endpoints, with the
 interval clear for it on three (816 rows: two clearance endpoints and
 ``permeability|nm s-1``) and against it on one (186 rows). On the document
 split it is clear for the covariate on ``ic50|nm|homo sapiens``'s 9,210 rows --
-but 94% of held-out assays there fall in the unseen slot, so the covariate is
-one constant on almost every row and that difference is one of architecture,
-an embedding table and a wider head, not of campaign identity.
+but 94% of held-out rows *across that split* have an unseen assay, so the
+covariate is one constant on almost every row of it, and that difference is
+more readily one of architecture, an embedding table and a wider head, than of
+campaign identity. The share is reported for the split and not per endpoint,
+so the rate on those 9,210 rows is not established here.
 
 **Coverage is the document split's other answer.** A pooled arm answered 18,007
 of the 57,241 scored rows against the pooled means' 21,891, and the per-assay

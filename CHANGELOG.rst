@@ -150,8 +150,9 @@ A model over the graph, in three arms
   endpoint is a wash: clear for it on one endpoint (186 rows) and against it on
   four (2,159). The assay covariate is worth little where it can be read at all --
   clear for it on three small scaffold-split endpoints and against on one --
-  and on the document split its one clear endpoint is an architecture
-  difference, since 94% of held-out assays there are unseen. A control test
+  and on the document split its one clear endpoint is more readily an
+  architecture difference, since 94% of held-out rows across that split have an
+  unseen assay; the share is reported per split, not per endpoint. A control test
   fits a target the graph fully determines, so the flat validation curve is a
   generalisation failure rather than a broken model.
 
