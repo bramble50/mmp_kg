@@ -106,6 +106,7 @@ MERGE_KEY_PROPERTIES = (
 #: instead of merely picked up when the frame happens to carry it.
 TYPE_MERGE_KEYS: dict[str, tuple[str, ...]] = {
     "PROPERTY_DELTA": ("property_name", provenance.DOCUMENT_KEY),
+    "PROPERTY_DELTA_BOUND": ("property_name", provenance.DOCUMENT_KEY),
     "HAS_PROPERTY": (provenance.DOCUMENT_KEY,),
     "MMP_RULE_ENVIRONMENT": ("rule_key", provenance.DOCUMENT_KEY),
 }
