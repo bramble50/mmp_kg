@@ -90,6 +90,13 @@ CREATE TABLE molecule_dictionary (
     chembl_id        VARCHAR(20),
     pref_name        VARCHAR(255)
 );
+CREATE TABLE target_dictionary (
+    tid              INTEGER PRIMARY KEY,
+    chembl_id        VARCHAR(20),
+    pref_name        VARCHAR(200),
+    target_type      VARCHAR(30),
+    organism         VARCHAR(150)
+);
 CREATE TABLE assays (
     assay_id           INTEGER PRIMARY KEY,
     assay_chembl_id    VARCHAR(20),
@@ -251,6 +258,18 @@ def fetch_all(
     return out
 
 
+def _target_pk(target_chembl_id) -> int | None:
+    """The ``tid`` a target's CHEMBL id stands for, or ``None`` for no target.
+
+    An assay need not name a target -- many ADME and physicochemical assays do
+    not -- and ChEMBL leaves ``tid`` null for those, so ``None`` is the faithful
+    value rather than a missing one.
+    """
+    if not target_chembl_id:
+        return None
+    return chembl_pk(target_chembl_id)
+
+
 def chembl_pk(chembl_id: str) -> int:
     """Derive a stable integer key from a ChEMBL identifier.
 
@@ -301,6 +320,21 @@ def main() -> int:
                          document_chembl_id=chembl_id, **paging)
         records.append(DocumentRecord(args.doc_id + offset, doc, assays, acts))
 
+    # The assays name their targets by CHEMBL id; ``target_dictionary`` is what
+    # turns a dump-local ``tid`` back into that id, so the fixture needs it to
+    # mirror the join the connector makes.
+    target_ids = sorted({
+        a["target_chembl_id"] for r in records for a in r.assays
+        if a.get("target_chembl_id")
+    })
+    targets: list[dict] = []
+    if target_ids:
+        print(f"Fetching {len(target_ids)} target(s) ...", file=sys.stderr)
+        targets = fetch_all(
+            "target.json", "targets", id_field="target_chembl_id",
+            target_chembl_id__in=",".join(target_ids), **paging,
+        )
+
     # ChEMBL's REST API exposes CHEMBL ids, not the dump's internal integer keys.
     # Assign stable synthetic integers so the fixture mirrors the dump's shape.
     # Derived from the CHEMBL id, so a compound measured in two of the requested
@@ -321,7 +355,9 @@ def main() -> int:
     os.close(handle)
     temp_path = Path(temp_name)
     try:
-        return _write_fixture(temp_path, args, records, assay_pk, mol_pk)
+        return _write_fixture(
+            temp_path, args, records, assay_pk, mol_pk, targets
+        )
     finally:
         for leftover in args.output.parent.glob(f"{temp_path.name}*"):
             leftover.unlink(missing_ok=True)
@@ -333,12 +369,13 @@ def _write_fixture(
     records: list[DocumentRecord],
     assay_pk: dict[str, int],
     mol_pk: dict[str, int],
+    targets: list[dict],
 ) -> int:
     """Write the fetched rows to ``temp_path`` and move it to ``args.output``."""
     con = sqlite3.connect(temp_path)
     try:
         assays_a, compounds, measurements = _populate(
-            con, records, assay_pk, mol_pk
+            con, records, assay_pk, mol_pk, targets
         )
     finally:
         # Closing discards the rollback journal, which would otherwise be left
@@ -363,6 +400,7 @@ def _populate(
     records: list[DocumentRecord],
     assay_pk: dict[str, int],
     mol_pk: dict[str, int],
+    targets: list[dict] | None = None,
 ) -> tuple[int, int, int]:
     """Fill an open connection, and report what went in."""
     con.executescript(DDL)
@@ -379,6 +417,16 @@ def _populate(
     con.executemany(
         "INSERT INTO molecule_dictionary (molregno, chembl_id) VALUES (?,?)",
         [(mol_pk[m], m) for m in smiles],
+    )
+
+    # Keyed by the same derivation as the assays' ``tid``, so the foreign key
+    # lands on the row it names.
+    con.executemany(
+        "INSERT INTO target_dictionary (tid, chembl_id, pref_name, target_type,"
+        " organism) VALUES (?,?,?,?,?)",
+        [(chembl_pk(t["target_chembl_id"]), t["target_chembl_id"],
+          t.get("pref_name"), t.get("target_type"), t.get("organism"))
+         for t in (targets or []) if t.get("target_chembl_id")],
     )
 
     # Decided once, for the whole build, because activity_id is one key space.
@@ -398,7 +446,8 @@ def _populate(
             " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
             [(assay_pk[a["assay_chembl_id"]], a["assay_chembl_id"], record.doc_id,
               a.get("description"), a.get("assay_type"), a.get("assay_organism"),
-              a.get("assay_strain"), a.get("assay_cell_type"), None, None, None)
+              a.get("assay_strain"), a.get("assay_cell_type"),
+              _target_pk(a.get("target_chembl_id")), None, None)
              for a in record.assays],
         )
         rows = _activity_rows(record, smiles, assay_pk, mol_pk, have_ids)

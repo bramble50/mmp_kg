@@ -115,6 +115,20 @@ TYPE_MERGE_KEYS: dict[str, tuple[str, ...]] = {
 #: a second document's load must add to the list rather than overwrite it.
 ACCUMULATING_PROPERTIES = (provenance.DOCUMENTS,)
 
+#: Node properties that accumulate rather than being replaced, for the same
+#: reason -- a node keyed on something shared between builds is reached again by
+#: every build that mentions it, and :func:`node_query` otherwise assigns each
+#: incoming property unconditionally.
+#:
+#: An ``Endpoint`` is the case this exists for. It is keyed on its endpoint key
+#: alone, so every build measuring that endpoint writes the same node, and the
+#: targets its assays name are a property of the assays rather than of the key.
+#: Stored flat, a build whose assays name one target would overwrite a build
+#: that found two, and the graph would claim the endpoint has one. Verified
+#: against a live server before this existed -- an endpoint written with two
+#: targets and then with one read back as having one.
+ACCUMULATING_NODE_PROPERTIES = (endpoints.TARGET_CHEMBL_IDS,)
+
 #: The relationship whose direction carries no meaning, so the graph holds one
 #: per unordered pair of compounds. See
 #: ``mmp_kg.connectors.mmpdb_sql.QUERIES["get_compound_compound_edges"]``.
@@ -262,8 +276,17 @@ def _batches(frame: pd.DataFrame, size: int) -> Iterator[list[dict]]:
 
 
 def node_query(label: str, key: str, properties: list[str]) -> str:
-    """Cypher to upsert a batch of nodes of one label."""
-    sets = "\n".join(f"    SET n.{p} = row.{p}" for p in properties if p != key)
+    """Cypher to upsert a batch of nodes of one label.
+
+    A property in :data:`ACCUMULATING_NODE_PROPERTIES` is appended to rather
+    than replaced, because a node keyed on something shared between builds is
+    written again by each of them.
+    """
+    sets = "\n".join(
+        _accumulate(p, var="n") if p in ACCUMULATING_NODE_PROPERTIES
+        else f"    SET n.{p} = row.{p}"
+        for p in properties if p != key
+    )
     return (
         "UNWIND $rows AS row\n"
         f"MERGE (n:{label} {{{key}: row.{key}}})\n"
@@ -271,7 +294,7 @@ def node_query(label: str, key: str, properties: list[str]) -> str:
     ).rstrip()
 
 
-def _accumulate(prop: str) -> str:
+def _accumulate(prop: str, var: str = "r") -> str:
     """Cypher that appends to a list property instead of replacing it.
 
     Only the ids not already recorded are appended, so re-running a document is
@@ -287,8 +310,9 @@ def _accumulate(prop: str) -> str:
     to every accumulating property on every relationship type.
     """
     return (
-        f"    SET r.{prop} = coalesce(r.{prop}, []) + "
-        f"[d IN coalesce(row.{prop}, []) WHERE NOT d IN coalesce(r.{prop}, [])]"
+        f"    SET {var}.{prop} = coalesce({var}.{prop}, []) + "
+        f"[d IN coalesce(row.{prop}, []) "
+        f"WHERE NOT d IN coalesce({var}.{prop}, [])]"
     )
 
 

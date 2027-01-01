@@ -21,7 +21,7 @@ LOGD = ("LogD7.4", None, None)
 
 
 def _row(assay_id, standard_type, units, organism, molregno=1, value=1.0,
-         relation="="):
+         relation="=", target=None):
     concat = f"{assay_id} {standard_type} {units or 'none'} {organism or 'none'}"
     return {
         "assay_concat": concat,
@@ -29,6 +29,7 @@ def _row(assay_id, standard_type, units, organism, molregno=1, value=1.0,
         "standard_type": standard_type,
         "standard_units": units,
         "assay_organism": organism,
+        "target_chembl_id": target,
         "molregno": molregno,
         "standard_value": value,
         "standard_relation": relation,
@@ -1162,3 +1163,230 @@ def test_the_assay_count_is_read_from_the_relationships_not_the_node(live_graph)
             "MATCH (p:Property)-[:MEASURES]->(:Endpoint {endpoint_key: $key}) "
             "RETURN count(DISTINCT p.assay_id) AS assays", key=LIVE_KEY,
         ).single()["assays"] == 2
+
+
+# --- The target an endpoint's assays were measured against -----------------
+#
+# The three fields of an endpoint key can be read off any one of its columns,
+# because every column under the key agrees on them by construction. The target
+# cannot: an endpoint is a pool of assays and they need not have been measured
+# against the same thing. Measured on the 23 candidate documents of ChEMBL 37,
+# 24 of 193 endpoints pool assays naming more than one target, and
+# ``ic50|nm|homo sapiens`` alone spans 44 of them.
+
+
+def _endpoint_row(frames, key):
+    """The one ``Endpoint`` row for ``key``."""
+    frame = frames["get_endpoint_nodes"]
+    match = frame[frame[endpoints.ENDPOINT_KEY] == key]
+    assert len(match) == 1, f"{key} is in the frame {len(match)} times"
+    return match.iloc[0]
+
+
+def _two_assay_endpoint(first_target, second_target):
+    """One endpoint measured by two assays, each naming its own target."""
+    build = endpoints.BuildEndpoints.from_assay_data(_frame([
+        _row("1", *CLEARANCE, molregno=1, target=first_target),
+        _row("2", *CLEARANCE, molregno=2, target=second_target),
+    ]))
+    frames = endpoints.attach({"get_property_nodes": pd.DataFrame()}, build)
+    return build, frames
+
+
+def test_an_endpoint_whose_assays_agree_carries_that_target():
+    build, frames = _two_assay_endpoint("CHEMBL203", "CHEMBL203")
+    assert len(build.shared_endpoints()) == 1
+    row = _endpoint_row(frames, endpoints.endpoint_key(*CLEARANCE))
+    assert row[endpoints.TARGET_CHEMBL_IDS] == ["CHEMBL203"]
+
+
+def test_an_endpoint_whose_assays_disagree_carries_both_not_one_of_them():
+    """The regression this field exists for.
+
+    Taking the first column's target would put ``CHEMBL203`` on an endpoint
+    half of whose measurements were made against something else, and the graph
+    could not tell that from an endpoint whose assays agree.
+    """
+    _, frames = _two_assay_endpoint("CHEMBL203", "CHEMBL204")
+    row = _endpoint_row(frames, endpoints.endpoint_key(*CLEARANCE))
+    assert row[endpoints.TARGET_CHEMBL_IDS] == ["CHEMBL203", "CHEMBL204"]
+
+
+def test_naming_no_target_gives_an_empty_list_not_a_sentinel():
+    """Empty says "no assay named one"; a null would delete what is stored.
+
+    Most ADME and physicochemical endpoints are this case.
+    """
+    _, frames = _two_assay_endpoint(None, None)
+    row = _endpoint_row(frames, endpoints.endpoint_key(*CLEARANCE))
+    assert row[endpoints.TARGET_CHEMBL_IDS] == []
+
+
+def test_one_assay_naming_a_target_beside_one_naming_none_names_one():
+    """A silent assay is not a second target."""
+    _, frames = _two_assay_endpoint("CHEMBL203", None)
+    row = _endpoint_row(frames, endpoints.endpoint_key(*CLEARANCE))
+    assert row[endpoints.TARGET_CHEMBL_IDS] == ["CHEMBL203"]
+
+
+def test_the_endpoint_frame_never_carries_a_null_target():
+    """A null cell would delete the stored property, not leave it alone.
+
+    See :data:`mmp_kg.utils.endpoints.UNKNOWN`, and the note in
+    ``neo4j_loader`` on what ``SET n.p = row.p`` does with a null.
+    """
+    for first, second in (("CHEMBL203", "CHEMBL204"), (None, None),
+                          ("CHEMBL203", None)):
+        _, frames = _two_assay_endpoint(first, second)
+        column = frames["get_endpoint_nodes"][endpoints.TARGET_CHEMBL_IDS]
+        assert not column.isna().any()
+        assert all(isinstance(v, list) for v in column)
+
+
+def test_each_property_node_carries_its_own_assays_target():
+    """The per-assay field stays per-assay.
+
+    An assay names at most one target, so this is where the target is never
+    ambiguous -- the endpoint's own list is the derived one.
+    """
+    build = endpoints.BuildEndpoints.from_assay_data(_frame([
+        _row("1", *CLEARANCE, target="CHEMBL203"),
+        _row("2", *CLEARANCE, target="CHEMBL204"),
+    ]))
+    properties = pd.DataFrame({
+        "name": ["1_cl", "2_cl"], "base_property": sorted(build.columns),
+    })
+    endpoints.attach({"get_property_nodes": properties}, build)
+    targets = dict(zip(properties["base_property"],
+                       properties[endpoints.TARGET_CHEMBL_ID]))
+    assert set(targets.values()) == {"CHEMBL203", "CHEMBL204"}
+
+
+def test_a_target_identifier_keeps_the_case_chembl_gives_it():
+    """Unlike the key's fields, which are folded. See ``TARGET_CHEMBL_ID``."""
+    build = endpoints.BuildEndpoints.from_assay_data(_frame([
+        _row("1", *CLEARANCE, target="CHEMBL203"),
+    ]))
+    assert build.columns[min(build.columns)].target == "CHEMBL203"
+
+
+def test_the_target_is_resolved_over_every_column_not_just_the_first():
+    """Order must not decide the answer."""
+    build = endpoints.BuildEndpoints.from_assay_data(_frame([
+        _row("1", *CLEARANCE, target="CHEMBL204"),
+        _row("2", *CLEARANCE, target="CHEMBL203"),
+    ]))
+    columns = [build.columns[name] for name in sorted(build.columns)]
+    assert endpoints.endpoint_targets(columns) == ["CHEMBL203", "CHEMBL204"]
+    assert endpoints.endpoint_targets(columns[::-1]) == ["CHEMBL203", "CHEMBL204"]
+
+
+def test_the_endpoints_targets_accumulate_rather_than_being_replaced():
+    """The defect that made this a list.
+
+    An ``Endpoint`` is keyed on its endpoint key alone, so every build
+    measuring it writes the same node, and ``node_query`` assigns each incoming
+    property unconditionally. Verified against a live server before the list
+    existed -- an endpoint written with two targets and then with one read back
+    as having one, so the graph claimed a single-target endpoint where three
+    assays across two documents named two.
+    """
+    from mmp_kg.utils import neo4j_loader
+
+    query = neo4j_loader.node_query(
+        endpoints.ENDPOINT_LABEL, endpoints.ENDPOINT_KEY,
+        [endpoints.ENDPOINT_KEY, endpoints.TARGET_CHEMBL_IDS],
+    )
+    assert f"SET n.{endpoints.TARGET_CHEMBL_IDS} = row." not in query
+    assert "coalesce" in query
+    assert endpoints.TARGET_CHEMBL_IDS in neo4j_loader.ACCUMULATING_NODE_PROPERTIES
+
+
+def test_a_second_build_adds_to_an_endpoints_targets_rather_than_replacing(
+    live_graph
+):
+    """The defect that made ``target_chembl_ids`` a list, against a server.
+
+    Before this, an ``Endpoint`` written by a build whose assays named two
+    targets and then by one naming a single target read back as having that one
+    target: ``node_query`` assigns each incoming property unconditionally, and
+    the node is keyed on the endpoint key alone, so every build measuring the
+    endpoint writes the same node. The graph then claimed a single-target
+    endpoint where three assays across two documents named two.
+
+    The last two rows are the null and empty cases, which must leave the list
+    alone rather than empty it -- see
+    :func:`mmp_kg.utils.neo4j_loader._accumulate`.
+    """
+    from mmp_kg.utils import neo4j_loader
+
+    driver, settings, _written = live_graph
+    query = neo4j_loader.node_query(
+        endpoints.ENDPOINT_LABEL, endpoints.ENDPOINT_KEY,
+        [endpoints.ENDPOINT_KEY, endpoints.TARGET_CHEMBL_IDS],
+    )
+    key = LIVE_KEY
+
+    def targets(session):
+        return session.run(
+            "MATCH (e:Endpoint {endpoint_key: $key}) "
+            "RETURN e.target_chembl_ids AS t", key=key,
+        ).single()["t"]
+
+    with driver.session(database=settings.neo4j_database) as session:
+        session.run(query, rows=[{endpoints.ENDPOINT_KEY: key,
+                                  endpoints.TARGET_CHEMBL_IDS:
+                                      ["CHEMBL203", "CHEMBL204"]}])
+        assert targets(session) == ["CHEMBL203", "CHEMBL204"]
+
+        # A build seeing one of them must not drop the other.
+        session.run(query, rows=[{endpoints.ENDPOINT_KEY: key,
+                                  endpoints.TARGET_CHEMBL_IDS: ["CHEMBL203"]}])
+        assert targets(session) == ["CHEMBL203", "CHEMBL204"]
+
+        # A build seeing a new one adds it, and adds it once.
+        for _ in range(2):
+            session.run(query, rows=[{endpoints.ENDPOINT_KEY: key,
+                                      endpoints.TARGET_CHEMBL_IDS: ["CHEMBL999"]}])
+        assert targets(session) == ["CHEMBL203", "CHEMBL204", "CHEMBL999"]
+
+        # An ADME build, naming none, leaves them alone rather than emptying.
+        session.run(query, rows=[{endpoints.ENDPOINT_KEY: key,
+                                  endpoints.TARGET_CHEMBL_IDS: []}])
+        assert targets(session) == ["CHEMBL203", "CHEMBL204", "CHEMBL999"]
+
+        # And a null cell is an absence, not a deletion.
+        session.run(query, rows=[{endpoints.ENDPOINT_KEY: key,
+                                  endpoints.TARGET_CHEMBL_IDS: None}])
+        assert targets(session) == ["CHEMBL203", "CHEMBL204", "CHEMBL999"]
+
+
+def test_the_report_names_the_endpoints_whose_assays_differ_on_target():
+    """The per-build statement the graph cannot make.
+
+    The endpoint's own list accumulates across builds, so "these assays, in
+    this build, were measured against different things" is only recordable in a
+    report describing one build -- and it is what says whether a disagreement
+    between two columns is about calibration at all.
+    """
+    build = endpoints.BuildEndpoints.from_assay_data(_frame([
+        _row("1", *CLEARANCE, molregno=1, target="CHEMBL203"),
+        _row("2", *CLEARANCE, molregno=2, target="CHEMBL204"),
+        _row("3", *LOGD, molregno=3, target="CHEMBL203"),
+    ]))
+    payload = endpoints.report_payload(build, None)
+    differing = payload["endpoints_with_several_targets"]
+    assert differing == {
+        endpoints.endpoint_key(*CLEARANCE): ["CHEMBL203", "CHEMBL204"]
+    }
+    # The endpoint whose single assay names one target is not in there.
+    assert endpoints.endpoint_key(*LOGD) not in differing
+
+
+def test_the_report_omits_the_section_when_every_endpoint_agrees():
+    build = endpoints.BuildEndpoints.from_assay_data(_frame([
+        _row("1", *CLEARANCE, molregno=1, target="CHEMBL203"),
+        _row("2", *CLEARANCE, molregno=2, target="CHEMBL203"),
+    ]))
+    payload = endpoints.report_payload(build, None)
+    assert payload["endpoints_with_several_targets"] == {}

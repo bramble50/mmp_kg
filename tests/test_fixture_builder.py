@@ -413,6 +413,12 @@ def _multi_api(monkeypatch, builder, documents: dict[str, dict]) -> None:
             chembl_id = path.removeprefix("document/").removesuffix(".json")
             return {"document_chembl_id": chembl_id, "journal": None,
                     "year": None, "title": chembl_id, "doc_type": "DATASET"}
+        if path == "target.json":
+            wanted = params["target_chembl_id__in"].split(",")
+            rows = [{"target_chembl_id": t, "pref_name": f"target {t}",
+                     "target_type": "SINGLE PROTEIN", "organism": "Homo sapiens"}
+                    for t in wanted]
+            return {"targets": rows, "page_meta": {"total_count": len(rows)}}
         chembl_id = params["document_chembl_id"]
         if path == "assay.json":
             rows = documents[chembl_id]["assays"]
@@ -423,10 +429,11 @@ def _multi_api(monkeypatch, builder, documents: dict[str, dict]) -> None:
     monkeypatch.setattr(builder, "fetch", fake_fetch)
 
 
-def _assay(chembl_id: str, assay_type: str = "A") -> dict:
+def _assay(chembl_id: str, assay_type: str = "A", target=None) -> dict:
     return {"assay_chembl_id": chembl_id, "description": "d",
             "assay_type": assay_type, "assay_organism": "Homo sapiens",
-            "assay_strain": None, "assay_cell_type": None}
+            "assay_strain": None, "assay_cell_type": None,
+            "target_chembl_id": target}
 
 
 def _measurement(activity_id, assay, molecule, value, smiles="CCO") -> dict:
@@ -667,3 +674,111 @@ def test_a_refused_payload_leaves_an_existing_fixture_untouched(
     assert output.read_bytes() == b"an earlier fixture"
     # And no temporary file is left beside it.
     assert sorted(p.name for p in tmp_path.iterdir()) == ["fixture.db"]
+
+
+# ------------------------------------------------------------------- targets
+#
+# Until the target was carried, the builder wrote the ``tid`` column as NULL on
+# every row: the column was there and schema-faithful, so nothing failed, and
+# no test could exercise a real target because none of the data had one.
+
+
+def test_assays_carry_the_target_their_payload_names(
+    builder, monkeypatch, tmp_path
+):
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {
+            "assays": [_assay("CHEMBL101", target="CHEMBL203"),
+                       _assay("CHEMBL102", target="CHEMBL204")],
+            "activities": [_measurement(1, "CHEMBL101", "CHEMBL1", 1.0),
+                           _measurement(2, "CHEMBL102", "CHEMBL2", 2.0)],
+        },
+    })
+    output = tmp_path / "fixture.db"
+    assert _run(builder, monkeypatch, output, "CHEMBL10") == 0
+
+    con = sqlite3.connect(output)
+    rows = dict(con.execute(
+        "SELECT a.assay_chembl_id, td.chembl_id FROM assays a"
+        " LEFT JOIN target_dictionary td ON td.tid = a.tid"
+    ))
+    assert rows == {"CHEMBL101": "CHEMBL203", "CHEMBL102": "CHEMBL204"}
+    con.close()
+
+
+def test_an_assay_naming_no_target_gets_a_null_tid(
+    builder, monkeypatch, tmp_path
+):
+    """Null is the faithful value here, and the only one that resolves.
+
+    ChEMBL leaves ``tid`` null for an assay with no target, so a placeholder
+    integer would claim a target row that does not exist.
+    """
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {
+            "assays": [_assay("CHEMBL101", target="CHEMBL203"),
+                       _assay("CHEMBL102")],
+            "activities": [_measurement(1, "CHEMBL101", "CHEMBL1", 1.0),
+                           _measurement(2, "CHEMBL102", "CHEMBL2", 2.0)],
+        },
+    })
+    output = tmp_path / "fixture.db"
+    assert _run(builder, monkeypatch, output, "CHEMBL10") == 0
+
+    con = sqlite3.connect(output)
+    tids = dict(con.execute("SELECT assay_chembl_id, tid FROM assays"))
+    assert tids["CHEMBL102"] is None
+    assert tids["CHEMBL101"] == 203
+    # The row the non-null tid names is actually there to be joined to.
+    assert con.execute(
+        "SELECT COUNT(*) FROM target_dictionary WHERE tid = 203"
+    ).fetchone()[0] == 1
+    con.close()
+
+
+def test_a_target_measured_in_two_documents_is_one_row(
+    builder, monkeypatch, tmp_path
+):
+    """The same key derivation as the assays and molecules, so it merges."""
+    _multi_api(monkeypatch, builder, {
+        "CHEMBL10": {"assays": [_assay("CHEMBL101", target="CHEMBL203")],
+                     "activities": [_measurement(1, "CHEMBL101", "CHEMBL1", 1.0)]},
+        "CHEMBL20": {"assays": [_assay("CHEMBL201", target="CHEMBL203")],
+                     "activities": [_measurement(2, "CHEMBL201", "CHEMBL2", 2.0)]},
+    })
+    output = tmp_path / "fixture.db"
+    assert _run(builder, monkeypatch, output, "CHEMBL10", "CHEMBL20") == 0
+
+    con = sqlite3.connect(output)
+    assert con.execute("SELECT COUNT(*) FROM target_dictionary").fetchone()[0] == 1
+    assert con.execute(
+        "SELECT COUNT(DISTINCT tid) FROM assays WHERE tid IS NOT NULL"
+    ).fetchone()[0] == 1
+    con.close()
+
+
+def test_no_target_endpoint_is_called_when_nothing_names_a_target(
+    builder, monkeypatch, tmp_path
+):
+    """An all-ADME build should not make a request for an empty id list."""
+    asked = []
+
+    def recording_fetch(path, retries=5, **params):
+        asked.append(path)
+        if path.startswith("document/"):
+            return {"document_chembl_id": "CHEMBL10", "journal": None,
+                    "year": None, "title": "t", "doc_type": "DATASET"}
+        if path == "assay.json":
+            rows = [_assay("CHEMBL101")]
+            return {"assays": rows, "page_meta": {"total_count": len(rows)}}
+        rows = [_measurement(1, "CHEMBL101", "CHEMBL1", 1.0)]
+        return {"activities": rows, "page_meta": {"total_count": len(rows)}}
+
+    monkeypatch.setattr(builder, "fetch", recording_fetch)
+    output = tmp_path / "fixture.db"
+    assert _run(builder, monkeypatch, output, "CHEMBL10") == 0
+    assert "target.json" not in asked
+
+    con = sqlite3.connect(output)
+    assert con.execute("SELECT COUNT(*) FROM target_dictionary").fetchone()[0] == 0
+    con.close()
