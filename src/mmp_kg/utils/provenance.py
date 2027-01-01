@@ -120,6 +120,7 @@ DOCUMENT_KEYED_QUERIES: frozenset[str] = frozenset({
     "get_fragment_fragment_edges",
     "get_compound_property_edges",
     "get_compound_property_delta_edges",
+    "get_compound_property_delta_bounds",
 })
 
 #: The same set as relationship types, which is what the loader keys its
@@ -136,6 +137,7 @@ DOCUMENT_KEYED_TYPES: frozenset[str] = frozenset({
     "MMP_RULE_ENVIRONMENT",
     "HAS_PROPERTY",
     "PROPERTY_DELTA",
+    "PROPERTY_DELTA_BOUND",
 })
 
 #: Node label and key property for the document node.
@@ -184,6 +186,7 @@ _EDGE_SOURCES: dict[str, tuple[str, str | None]] = {
     # PROPERTY_DELTA, between two measured compounds: the delta is computed
     # from a value of each, so it came from the documents of either.
     "get_compound_property_delta_edges": ("compounds", "compounds"),
+    "get_compound_property_delta_bounds": ("compounds", "compounds"),
     # Compound -> Fragment: the compound decides.
     "get_compound_fragment_edges": ("compounds", None),
     # Compound -> Constant: the compound decides, for the same reason. The
@@ -395,9 +398,10 @@ def attach(
     # DOCUMENT_KEYED_QUERIES gives. Its ``documents`` list is left as the union
     # of the two compounds', set above: that says which documents the two values
     # came from, where the key says which build's numbers they are.
-    deltas = frames.get("get_compound_property_delta_edges")
-    if deltas is not None and not deltas.empty:
-        deltas[DOCUMENT_KEY] = documents.key
+    for query in ("get_compound_property_delta_edges", "get_compound_property_delta_bounds"):
+        deltas = frames.get(query)
+        if deltas is not None and not deltas.empty:
+            deltas[DOCUMENT_KEY] = documents.key
 
     _logger.info(
         "Attached provenance for %d document(s) (%s): %d compounds, "

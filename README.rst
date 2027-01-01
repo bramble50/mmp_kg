@@ -1876,9 +1876,11 @@ What this release does not do
 
 It does not correct the bias. Everything above is a count of what was lost and
 a bound on its direction; no statistic is adjusted, recomputed or replaced, and
-nothing is imputed. Using the censored information properly means a Tobit or
-survival model over the per-pair deltas ``PROPERTY_DELTA`` carries, which is
-machine-learning work, separately planned, and deliberately not started here.
+nothing is imputed. The separate ``PROPERTY_DELTA_BOUND`` relationship
+retains one-sided evidence in the same public ID order as ``PROPERTY_DELTA``.
+For example, 7 to below 3 gives ``direction = 'upper'`` and ``bound = -4``.
+Two limits on the same side give no edge. See ``docs/index.rst``, “One-sided
+differences”, for scales and counts by assay.
 
 Nor does it reconcile the two halves into one relationship per transformation:
 the censored counts on a measured relationship and a ``count = 0``

@@ -50,9 +50,8 @@ Nothing here imputes anything
 
 No censored value is substituted, halved or estimated. The rows are *counted*,
 by property and by direction, and the pairs they cost are counted with them.
-Using the censored information itself would need a Tobit or survival model over
-the per-pair deltas ``PROPERTY_DELTA`` carries; that is machine-learning work,
-planned separately, and deliberately not started here.
+The parallel export in :func:`mmp_kg.utils.censored_edges.delta_bounds`
+retains the one-sided constraints those rows put on pair differences.
 
 Two readings of "the pair censoring cost us"
 ============================================

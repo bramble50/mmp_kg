@@ -158,6 +158,9 @@ CENSORED_SPEC: tuple[dict, ...] = (
     {"kind": "edges", "type": "MMP_RULE_ENVIRONMENT",
      "query": censored_edges.CENSORED_EDGE_QUERY,
      "start": "Fragment", "end": "Fragment"},
+    {"kind": "edges", "type": "PROPERTY_DELTA_BOUND",
+     "query": censored_edges.BOUND_QUERY, "start": "Compound", "end": "Compound",
+     "merge_keys": ("property_name", provenance.DOCUMENT_KEY)},
 )
 
 # Graph elements that record which ChEMBL document(s) an element came from.
@@ -556,6 +559,9 @@ def attach_censored_edges(
         for name, group in values.groupby("property_name"):
             measured_by_property[str(name)] = set(group["start_id"].astype(str))
 
+    frames[censored_edges.BOUND_QUERY] = censored_edges.delta_bounds(
+        record, pairs, values, list(properties.get("name", []))
+    )
     return censored_edges.attach(
         frames, record, pairs, contexts,
         [str(name) for name in properties.get("name", [])],
@@ -738,7 +744,7 @@ def report_censoring(
             "Censored measurements: %d of %d (%.1f%%) were excluded as "
             "thresholds rather than values (below: %d, above: %d), and a "
             "further %d as inexact for another reason. Nothing is imputed in "
-            "their place; the pairs below are absent from the graph.",
+            "their place; the pairs below lack exact deltas.",
             totals["censored"], totals["measurements_seen"],
             100.0 * totals["censored"] / totals["measurements_seen"]
             if totals["measurements_seen"] else 0.0,
@@ -1582,6 +1588,7 @@ def export_graph_elements(
         # earlier export's censored relationships sitting beside these CSVs
         # would be read as this export's.
         frames[censored_edges.CENSORED_EDGE_QUERY] = censored_edges.empty_edge_frame()
+        frames[censored_edges.BOUND_QUERY] = censored_edges.empty_bound_frame()
         # And its statistics carry the censoring columns as nulls, for the same
         # reason: this export counted nothing, so it asserts nothing, and an
         # earlier build's counts must not stay attached to statistics this one

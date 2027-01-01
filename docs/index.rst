@@ -1101,8 +1101,52 @@ substituted for a censored measurement, and the counts say nothing about
 magnitude. See :mod:`mmp_kg.utils.censored_edges`.
 
 None of this corrects the bias; it counts the loss and bounds its direction.
-Using a censored value properly means a Tobit or survival model over the
-per-pair deltas ``PROPERTY_DELTA`` carries, which is separate, planned work.
+
+One-sided differences
+---------------------
+
+For a pair in ascending public ID order, write the difference as B minus A.
+``mmp_kg.utils.censored_edges.delta_bounds`` subtracts A's ceiling from B's
+floor for a lower limit, or A's floor from B's ceiling for an upper limit.
+An exact measurement supplies both sides. Two ceilings or two floors alone
+supply neither difference, even if the limits differ.
+
+``PROPERTY_DELTA_BOUND`` is a separate Compound relationship so a query for
+``PROPERTY_DELTA`` still returns only points. Each edge has one finite
+``bound``, with ``direction`` equal to ``upper`` (at most) or ``lower`` (at
+least). The direction describes the inequality, not necessarily the sign.
+The property name and document key distinguish builds and scales. No edge
+means no usable bound, which can also reflect missing tests.
+
+``property_scaling.apply_transform`` acts on each operand before subtraction.
+Log10 drops non-positive limits. The percentage logit clips to 0.1–99.9%
+before taking log10 odds, so distinct limits can coincide. Inclusive
+bounds remain valid. No build-wide z score is exported for a bound.
+
+On CHEMBL3301361, joining the 21,481 distinct unordered mmpdb pairs to
+non-null activities gives the following raw counts. The last column counts
+only pairs blocked entirely by censoring that yield no finite limit.
+
+   =======  ======  ======  =============
+   Assay    Points  Bounds  Uninformative
+   =======  ======  ======  =============
+   3301370     693     595            325
+   3301371     422     210             77
+   3301372     138      75             35
+   3301376       4       1              0
+   3301362     250       0              0
+   3301375     179       0              0
+   Total     1,686     881            437
+   =======  ======  ======  =============
+
+An upper limit of −4 follows from activity 14759981 (7.0) and activity
+14758843 (below 3.0) in assay 3301370.
+
+.. code-block:: cypher
+
+   MATCH (a:Compound {public_id:'1689129'})-[r:PROPERTY_DELTA_BOUND {scale:'raw'}]->
+         (b:Compound {public_id:'1689130'})
+   RETURN a.public_id, r.property_name, r.direction, r.bound, b.public_id
 
 Element identity
 ----------------

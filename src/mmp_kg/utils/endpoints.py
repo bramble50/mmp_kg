@@ -184,6 +184,7 @@ UNKNOWN = "(unknown)"
 KEYED_FRAMES: tuple[str, ...] = (
     "get_compound_property_edges",
     "get_compound_property_delta_edges",
+    "get_compound_property_delta_bounds",
     "get_fragment_fragment_edges",
     "get_censored_rule_environment_edges",
 )
