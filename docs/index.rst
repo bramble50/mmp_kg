@@ -1939,47 +1939,66 @@ ppb|%|homo sapiens                    2433  0        0                          
 permeability|nm s-1|(unknown)         2133  0        2133               0.3099               0.4476                2133               0.3099               0.4476                1                         0.0677                      0.0677                       1                 0.0202              0.0202
 ===================================== ===== ======== ================== ==================== ===================== ================== ==================== ===================== ========================= =========================== ============================ ================= =================== ====================
 
-Three of the pooled endpoints pool different targets
------------------------------------------------------
+No pooled endpoint agrees on a curated target
+----------------------------------------------
 
 The pooled arms treat an endpoint as one task. On the build these runs used --
 ``CHEMBL3301361``, ``CHEMBL3431459``, ``CHEMBL5050861``, ``CHEMBL1151935`` and
 ``CHEMBL4364343``, assay types ``A``, ``P``, ``B`` and ``F`` -- nine endpoints
-are measured by more than one assay, and three of them pool assays against
-different targets:
+are measured by more than one assay, and **none of the nine pools assays that
+agree on a curated molecular target**:
 
-===================================== ====== ======= ==========================
-endpoint                              assays targets what it pools
-===================================== ====== ======= ==========================
-``ic50|nm|homo sapiens``              6      6       one protein per assay
-``ic50|nm|rattus norvegicus``         2      2       one protein per assay
-``inhibition|%|homo sapiens``         3      2       two proteins
-``solubility|nm|(unknown)``           3      1       one placeholder target
-``solubility|ug.ml-1|(unknown)``      2      1       one placeholder target
-``t1/2|hr|homo sapiens``              2      1       one placeholder target
-``t1/2|hr|rattus norvegicus``         2      1       one placeholder target
-``ec50|nm|mammarenavirus juninense``  2      1       one protein
-``ec50|nm|mammarenavirus lassaense``  2      1       one protein
-===================================== ====== ======= ==========================
+===================================== ====== ======= ================ =============================
+endpoint                              assays targets ``target_type``  what the agreement rests on
+===================================== ====== ======= ================ =============================
+``ic50|nm|homo sapiens``              6      6       mixed            nothing: six different values
+``inhibition|%|homo sapiens``         3      2       mixed            nothing: two different values
+``ic50|nm|rattus norvegicus``         2      2       SINGLE PROTEIN   nothing: two different values
+``solubility|nm|(unknown)``           3      1       NO TARGET        a placeholder
+``solubility|ug.ml-1|(unknown)``      2      1       NO TARGET        a placeholder
+``t1/2|hr|homo sapiens``              2      1       ADMET            a placeholder
+``t1/2|hr|rattus norvegicus``         2      1       ADMET            a placeholder
+``ec50|nm|mammarenavirus juninense``  2      1       UNCHECKED        an uncurated target
+``ec50|nm|mammarenavirus lassaense``  2      1       UNCHECKED        an uncurated target
+===================================== ====== ======= ================ =============================
 
-This matters for reading the document-split table above, where the pooled arms
-answered **two** endpoints. One of them, ``ic50|nm|homo sapiens``, is 9,210 of
-that split's 57,241 rows and pools six assays against six different proteins --
-so that task is six unrelated potency assays treated as one, and its figures are
-not evidence about whether assays *of one endpoint* may be pooled. The other,
-``solubility|nm|(unknown)``, pools three assays against one target and is clean.
+Three disagree outright. The other six share one value, but that value is
+``ADMET``, ``No relevant target`` or ``Unchecked`` -- ChEMBL recording that the
+assay has no molecular target or that none has been curated. For solubility and
+half-life that is correct and expected, and pooling them is defensible on other
+grounds; what it is not is evidence that two assays measure the same thing.
+A shared placeholder is not biological agreement.
 
-Those two read differently, in the direction the confounding predicts. On the
-confounded endpoint the assay covariate helps -- ``(f)`` 0.4199 MAE against
-``(g)`` 0.4297 -- which is what a covariate recovering the target identity that
-pooling discarded would look like. On the clean one it does nothing: 0.7075
-against 0.7066. Two endpoints is a pattern, not a result, but it is the
-comparison issue #19 asked for, and it says the (b)-against-(d) question should
-be put to the endpoints that pool one target.
+**So a comparison restricted to endpoints whose assays agree on a real target
+has no rows in this build.** Answering whether pooling helps needs documents
+chosen so that two assays under one endpoint name the same curated protein,
+which is a dataset-selection question rather than a modelling one.
 
-The set is in ``endpoint_pooling.json`` under ``endpoints_with_several_targets``
-for any build, so the selection needs no new machinery -- only the endpoints
-that field does not name.
+Why absence from ``endpoints_with_several_targets`` is not the filter
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+:func:`~mmp_kg.utils.endpoints.endpoint_targets` reports the targets an
+endpoint's assays *name*, and drops the unknown sentinel in doing so, which is
+right for that question and wrong as a test of agreement. Four cases are
+indistinguishable in its output:
+
+========================================= ========================== ==============================
+columns                                   ``endpoint_targets()``     what it means
+========================================= ========================== ==============================
+two assays, both missing a target         ``[]``                     nothing is known
+one target known, one missing             ``['CHEMBL203']``          one assay is uncurated
+two assays, same curated target           ``['CHEMBL203']``          genuine agreement
+two assays, same placeholder              ``['CHEMBL2362975']``      ChEMBL disclaims a target
+========================================= ========================== ==============================
+
+Only the third is agreement, and all four fall outside
+``endpoints_with_several_targets``, as does every endpoint measured by a single
+assay. A selection for the comparison therefore starts from the endpoints
+measured by more than one assay, requires every one of their columns to carry a
+target, requires one distinct value across them, and then asks what
+``target_type`` that value has. The last step needs the target's type, which the
+graph does not carry: the figures in the table above come from
+``target_dictionary`` in the build database, not from the graph.
 
 Lower is not the same as better
 -------------------------------

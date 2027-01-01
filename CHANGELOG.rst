@@ -5,19 +5,29 @@ Changelog
 Unreleased
 ==========
 
-Which pooled endpoints pool different targets
+No pooled endpoint agrees on a curated target
 ----------------------------------------------
 
 - Corrects two statements left stale by the target work -- the module docstring
   of ``mmp_kg.utils.endpoints`` and ``docs/index.rst`` both still said the
   ChEMBL query does not fetch the target, which it now does.
-- Records, for the five-document build the experiment arms were run on, which
-  of its nine multi-assay endpoints pool assays against different targets.
-  Three do. ``ic50|nm|homo sapiens`` is 9,210 of the document split's 57,241
-  rows and pools six assays against six different proteins, so the pooled arms'
-  figures for it are not evidence about pooling assays of one endpoint. The
-  other endpoint those arms answered, ``solubility|nm|(unknown)``, pools three
-  assays against one target and is clean.
+- Records, for the five-document build the experiment arms were run on, what
+  the agreement under each of its nine multi-assay endpoints actually rests on.
+  Three disagree outright. The other six share one value, but that value is
+  ``ADMET``, ``No relevant target`` or ``Unchecked`` -- ChEMBL recording that
+  the assay has no molecular target or that none has been curated. **None of
+  the nine pools assays agreeing on a curated molecular target**, so a
+  comparison restricted to endpoints that do has no rows in this build. That
+  makes it a dataset-selection question, not a modelling one.
+- **Absence from** ``endpoints_with_several_targets`` **is not that filter, and
+  this says why.** :func:`~mmp_kg.utils.endpoints.endpoint_targets` reports the
+  targets an endpoint's assays name and drops the unknown sentinel, so two
+  assays both missing a target, one known beside one missing, two sharing a
+  curated target and two sharing a placeholder are indistinguishable in its
+  output, and all four fall outside that field -- as does every endpoint
+  measured by a single assay. Only one of the four is agreement. Distinguishing
+  them needs the target's ``target_type``, which the graph does not carry; the
+  figures recorded here come from ``target_dictionary`` in the build database.
 
 A model over the graph, in three arms
 -------------------------------------
