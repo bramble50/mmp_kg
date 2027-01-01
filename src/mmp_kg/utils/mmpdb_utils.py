@@ -1496,6 +1496,57 @@ def require_unique_measurements(mmpdb) -> None:
     )
 
 
+#: Columns below this many distinct values, as a fraction of their length, are
+#: worth interning. An identifier column is nearly all distinct and interning
+#: it would cost a dictionary lookup per row for nothing.
+_SHARE_STRINGS_BELOW = 0.2
+
+
+def share_repeated_strings(frame: pd.DataFrame) -> pd.DataFrame:
+    """Make a frame's repeated strings share one object each.
+
+    A database driver builds a fresh :class:`str` for every cell, so a column
+    holding one of a few thousand environment SMARTS across millions of rows
+    holds millions of separate copies of the same few thousand strings. On a
+    rule-statistics export that is most of the process's memory: the SMARTS
+    average 203 characters and the pseudo-SMILES 77, and at ~49 bytes of
+    object overhead each the copies cost more than every other frame together.
+
+    Interning replaces them with one shared object per distinct value. The
+    values, the dtype and the column order are unchanged -- only object
+    identity is -- so nothing downstream can tell the difference except by
+    ``is``, and nothing does. It also makes the loader's row dicts cheap,
+    since those hold references rather than copies.
+
+    Columns whose values are mostly distinct are left alone; see
+    :data:`_SHARE_STRINGS_BELOW`.
+    """
+    if frame.empty:
+        return frame
+    for column in frame.columns:
+        if frame[column].dtype != object:
+            continue
+        values = frame[column]
+        # nunique on a long object column is itself expensive, so judge from a
+        # sample: a column of identifiers shows as nearly all distinct in any
+        # sample, and a column of a few thousand repeated SMARTS does not.
+        sample = values.iloc[: min(len(values), 20_000)]
+        if sample.nunique(dropna=False) > _SHARE_STRINGS_BELOW * len(sample):
+            continue
+        pool: dict[str, str] = {}
+
+        def intern(value, pool=pool):
+            if not isinstance(value, str):
+                return value
+            shared = pool.get(value)
+            if shared is None:
+                pool[value] = shared = sys.intern(value)
+            return shared
+
+        frame[column] = values.map(intern)
+    return frame
+
+
 def export_graph_elements(
     mmpdb_file: Path,
     settings: Settings | None = None,
@@ -1547,7 +1598,7 @@ def export_graph_elements(
         df = property_scaling.annotate_property_scale(
             df, item.get("scale_column", "property_name")
         )
-        frames[query] = df
+        frames[query] = share_repeated_strings(df)
 
     if PARENT_EDGE_QUERY in frames:
         report_environment_parent_gaps(mmpdb)

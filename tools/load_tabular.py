@@ -40,6 +40,11 @@ DATASETS = {
 @click.option("--document-id", default=None,
               help="Document id the measurements are attributed to. "
                    "Defaults to the dataset name upper-cased.")
+@click.option("--endpoint", "wanted", multiple=True,
+              help="Restrict to these CSV columns; repeatable. Default: all of them. "
+                   "The rule-statistics export holds one row per rule environment "
+                   "per property column, so the column count, not the compound "
+                   "count, is what decides whether a build fits in memory.")
 @click.option("--smiles-column", default="SMILES", show_default=True)
 @click.option("--id-column", default="Molecule Name", show_default=True,
               help="Column identifying the compound; '' to key on row position.")
@@ -50,7 +55,7 @@ DATASETS = {
 @click.option("--write-csv", is_flag=True)
 @click.option("--no-load", is_flag=True, help="Build and export, but do not write to Neo4j.")
 @click.option("-v", "--verbose", count=True)
-def cli(csv_path, dataset, document_id, smiles_column, id_column, mmpdb_file,
+def cli(csv_path, dataset, document_id, wanted, smiles_column, id_column, mmpdb_file,
         temp_dir, skip_mmpdb, force_reuse, write_csv, no_load, verbose):
     """Load a wide per-compound CSV into the matched molecular pair graph."""
     level = {0: logging.WARNING, 1: logging.INFO}.get(verbose, logging.DEBUG)
@@ -66,9 +71,20 @@ def cli(csv_path, dataset, document_id, smiles_column, id_column, mmpdb_file,
         set_settings(settings)
 
     document_id = document_id or dataset.upper()
+    specs = list(DATASETS[dataset])
+    if wanted:
+        known = {s.column for s in specs}
+        unknown = sorted(set(wanted) - known)
+        if unknown:
+            raise click.ClickException(
+                f"--endpoint {unknown} not in the {dataset} spec; it has "
+                f"{sorted(known)}."
+            )
+        specs = [s for s in specs if s.column in set(wanted)]
+
     assay_data = tabular_csv.read_wide_csv(
         csv_path,
-        list(DATASETS[dataset]),
+        specs,
         document_id=document_id,
         smiles_column=smiles_column,
         id_column=id_column or None,

@@ -267,11 +267,20 @@ def _is_missing(value) -> bool:
 
 
 def _batches(frame: pd.DataFrame, size: int) -> Iterator[list[dict]]:
-    records = frame.to_dict("records")
-    for start in range(0, len(records), size):
+    """Yield the frame as batches of row dicts, one batch at a time.
+
+    The slice is taken before ``to_dict`` rather than after. Converting the
+    whole frame first builds a dict per row for every row in it before the
+    first batch is sent, which on a rule-statistics frame of millions of rows
+    costs more than the frame itself and is still held while the last batch is
+    loading. Slicing first means only ``size`` dicts exist at once, so peak
+    memory stops depending on the frame's length.
+    """
+    for start in range(0, len(frame), size):
+        chunk = frame.iloc[start : start + size]
         yield [
             {k: (None if _is_missing(v) else v) for k, v in row.items()}
-            for row in records[start : start + size]
+            for row in chunk.to_dict("records")
         ]
 
 

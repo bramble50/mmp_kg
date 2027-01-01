@@ -823,6 +823,12 @@ QUERIES: dict[str, str] = {
 }
 
 
+#: Rows per chunk when reading a query. Large enough that the per-chunk
+#: overhead is negligible, small enough that one chunk's duplicated strings are
+#: a small fraction of memory.
+_READ_CHUNK_ROWS = 500_000
+
+
 class MmpSqlDb(ChemDb):
     """Read-only access to an mmpdb (SQLite) database."""
 
@@ -857,7 +863,36 @@ class MmpSqlDb(ChemDb):
             ) from None
 
         with self.get_connection(db_path).connect() as conn:
-            df = pd.read_sql_query(sa.text(sql), conn, params=kwargs or None)
+            # Read in chunks and share each chunk's repeated strings before the
+            # next is read. Read whole, a rule-statistics export holds a
+            # separate copy of the same few thousand environment SMARTS for
+            # every one of millions of rows, which on a large build exhausts
+            # memory inside this call -- before anything downstream gets the
+            # chance to deduplicate them. Interning per chunk keeps the peak to
+            # one chunk's worth of copies, and concatenating interned chunks
+            # keeps the sharing. The frame returned is identical in values,
+            # dtypes and order to the unchunked read.
+            from mmp_kg.utils.mmpdb_utils import share_repeated_strings
+
+            chunks = [
+                share_repeated_strings(chunk)
+                for chunk in pd.read_sql_query(
+                    sa.text(sql), conn, params=kwargs or None,
+                    chunksize=_READ_CHUNK_ROWS,
+                )
+            ]
+        if len(chunks) == 1:
+            df = chunks[0]
+        elif chunks:
+            df = pd.concat(chunks, ignore_index=True, copy=False)
+        else:
+            # chunksize yields nothing for an empty result, where an unchunked
+            # read still gives an empty frame with the right columns. Fall back
+            # rather than return something with no columns, which a caller that
+            # selects columns would fail on.
+            with self.get_connection(db_path).connect() as conn:
+                df = pd.read_sql_query(sa.text(sql), conn, params=kwargs or None)
+        del chunks
 
         df.attrs["query"] = {"template": template, **kwargs}
         df.attrs["source"] = self.name
