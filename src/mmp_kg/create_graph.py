@@ -162,19 +162,55 @@ def build_graph(
     load: bool = True,
     force_reuse: bool = False,
 ) -> dict:
-    """Run the pipeline end to end and return a summary."""
+    """Run the pipeline end to end from ChEMBL and return a summary."""
     # Validate every path we will write before writing anything, so a
-    # misconfiguration stops the run while the inputs are still intact. The
-    # validated mapping is then used for the paths themselves, so a build and a
+    # misconfiguration stops the run while the inputs are still intact --
+    # here as well as inside run_pipeline, so that a bad path stops the run
+    # before the ChEMBL read rather than after it.
+    mmpdb_utils.validate_paths(settings, mmpdb_file, write_csv)
+
+    chembl = get_dbase("chembl", db_path=settings.chembl_sqlite_db)
+    resolved = chembl.resolve_doc_ids(doc_ids)
+    documents = chembl.canonical_document_ids(resolved)
+    assay_data = fetch_assay_data(doc_ids, settings)
+
+    return run_pipeline(
+        documents, assay_data, settings, mmpdb_file=mmpdb_file,
+        skip_mmpdb=skip_mmpdb, write_csv=write_csv, load=load,
+        force_reuse=force_reuse,
+    )
+
+
+def run_pipeline(
+    documents: list[str],
+    assay_data: pd.DataFrame,
+    settings: Settings,
+    mmpdb_file: Path | None = None,
+    skip_mmpdb: bool = False,
+    write_csv: bool = False,
+    load: bool = True,
+    force_reuse: bool = False,
+) -> dict:
+    """Fragment, index, export and load an already-fetched assay frame.
+
+    Split out of :func:`build_graph` so that a source other than ChEMBL can
+    feed the same pipeline. Everything downstream of the fetch reads the frame
+    and nothing else, so a source only has to produce the columns
+    :mod:`mmp_kg.connectors.tabular_csv` documents -- it does not have to be a
+    SQL database, and it does not have to go through
+    :class:`~mmp_kg.connectors.base_con.ChemDb`.
+
+    ``documents`` are the canonical document ids the frame is attributed to;
+    for a non-ChEMBL source they are whatever that source calls its datasets,
+    and they reach the graph the same way, so a build stays separable by
+    document.
+    """
+    # The validated mapping is used for the paths themselves, so a build and a
     # later --skip-mmpdb reuse agree on what "~/out.mmpdb" means.
     validated = mmpdb_utils.validate_paths(settings, mmpdb_file, write_csv)
     mmpdb_file = validated["the mmpdb database"]
 
     temp_dir = settings.ensure_temp_dir()
-    chembl = get_dbase("chembl", db_path=settings.chembl_sqlite_db)
-    resolved = chembl.resolve_doc_ids(doc_ids)
-    documents = chembl.canonical_document_ids(resolved)
-    assay_data = fetch_assay_data(doc_ids, settings)
 
     provenance_verified = True
     if skip_mmpdb:
@@ -197,7 +233,7 @@ def build_graph(
         )
 
     _logger.info("Exporting graph elements from %s", mmpdb_path)
-    # The documents resolved above reach the export and, through it, Neo4j.
+    # The documents passed in reach the export and, through it, Neo4j.
     # Before this they stopped at the mmpdb title, so the graph could not be
     # split by document again once more than one had been loaded.
     #
