@@ -1979,21 +1979,25 @@ Why absence from ``endpoints_with_several_targets`` is not the filter
 
 :func:`~mmp_kg.utils.endpoints.endpoint_targets` reports the targets an
 endpoint's assays *name*, and drops the unknown sentinel in doing so, which is
-right for that question and wrong as a test of agreement. Four cases are
-indistinguishable in its output:
+right for that question and wrong as a test of agreement. Its output does not
+collapse the cases -- four of them give three different lists, and only the
+middle two coincide. What they share is **membership**: none is named by
+``endpoints_with_several_targets``, because none has more than one named
+target.
 
-========================================= ========================== ==============================
-columns                                   ``endpoint_targets()``     what it means
-========================================= ========================== ==============================
-two assays, both missing a target         ``[]``                     nothing is known
-one target known, one missing             ``['CHEMBL203']``          one assay is uncurated
-two assays, same curated target           ``['CHEMBL203']``          genuine agreement
-two assays, same placeholder              ``['CHEMBL2362975']``      ChEMBL disclaims a target
-========================================= ========================== ==============================
+========================================= ========================== ============================== ===============
+columns                                   ``endpoint_targets()``     what it means                  in the report?
+========================================= ========================== ============================== ===============
+two assays, both target unknown           ``[]``                     nothing is known               no
+one target known, one unknown             ``['CHEMBL203']``          one target is unknown          no
+two assays, same curated target           ``['CHEMBL203']``          genuine agreement              no
+two assays, same placeholder              ``['CHEMBL2362975']``      ChEMBL disclaims a target      no
+========================================= ========================== ============================== ===============
 
-Only the third is agreement, and all four fall outside
-``endpoints_with_several_targets``, as does every endpoint measured by a single
-assay. A selection for the comparison therefore starts from the endpoints
+Only the third is agreement, and the field names none of the four, as it names
+no endpoint measured by a single assay. A missing join says the target is
+unknown here and nothing about whether ChEMBL has curated it: that is what
+``target_type`` ``UNCHECKED`` records, and it is a value, not an absence. A selection for the comparison therefore starts from the endpoints
 measured by more than one assay, requires every one of their columns to carry a
 target, requires one distinct value across them, and then asks what
 ``target_type`` that value has. The last step needs the target's type, which the

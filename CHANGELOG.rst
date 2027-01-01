@@ -21,13 +21,17 @@ No pooled endpoint agrees on a curated target
   makes it a dataset-selection question, not a modelling one.
 - **Absence from** ``endpoints_with_several_targets`` **is not that filter, and
   this says why.** :func:`~mmp_kg.utils.endpoints.endpoint_targets` reports the
-  targets an endpoint's assays name and drops the unknown sentinel, so two
-  assays both missing a target, one known beside one missing, two sharing a
-  curated target and two sharing a placeholder are indistinguishable in its
-  output, and all four fall outside that field -- as does every endpoint
-  measured by a single assay. Only one of the four is agreement. Distinguishing
-  them needs the target's ``target_type``, which the graph does not carry; the
-  figures recorded here come from ``target_dictionary`` in the build database.
+  targets an endpoint's assays name and drops the unknown sentinel. Its output
+  does not collapse the cases: two assays both with an unknown target, one
+  known beside one unknown, two sharing a curated target and two sharing a
+  placeholder give three different lists, and only the middle two coincide.
+  What they share is that the report names none of them, because none has more
+  than one named target -- as it names no endpoint measured by a single assay.
+  Only one of the four is agreement. A missing join says the target is unknown
+  and nothing about curation status, which is what ``target_type``
+  ``UNCHECKED`` records. Distinguishing the cases needs ``target_type``, which
+  the graph does not carry; the figures recorded here come from
+  ``target_dictionary`` in the build database.
 
 A model over the graph, in three arms
 -------------------------------------
