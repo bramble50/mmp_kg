@@ -7,6 +7,7 @@ the labels, including any held-out pairs, and must stay out of ML exports.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from statistics import mean
 
 import numpy as np
 
@@ -67,7 +68,9 @@ def fit(points, upper, lower, *, test=False) -> Fit:
     # has slope proportional to mean(lower) - mean(upper). By convexity a
     # non-negative slope puts the optimum at infinite spread, even if the
     # optimiser stops just inside the boundary.
-    if not len(x) and np.mean(upper) <= np.mean(lower):
+    # statistics.mean accumulates float ratios exactly before rounding, so
+    # permuting CSV rows cannot change which side of the boundary we use.
+    if not len(x) and mean(upper) <= mean(lower):
         return Fit("unbounded spread")
     if not len(limits):
         return Fit("exact only", float(x.mean()), float(x.std()) or None)

@@ -116,3 +116,14 @@ def test_changing_units_preserves_the_likelihood_test():
     assert scaled.estimate / factor == pytest.approx(reference.estimate, rel=1e-9)
     assert scaled.sigma / factor == pytest.approx(reference.sigma, rel=1e-9)
     assert scaled.lr_p == pytest.approx(reference.lr_p, rel=1e-9)
+
+
+def test_equal_mean_limits_are_independent_of_row_order():
+    from itertools import permutations
+
+    limits = [0.1, 1.0, 1.3]
+    for upper in permutations(limits):
+        for lower in permutations(limits):
+            result = fit([], upper, lower)
+            assert result.status == "unbounded spread"
+            assert result.estimate is None and result.sigma is None
