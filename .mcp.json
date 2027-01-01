@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "repo-intel": {
+      "type": "stdio",
+      "command": "./repo-intel",
+      "args": ["serve"]
+    }
+  }
+}

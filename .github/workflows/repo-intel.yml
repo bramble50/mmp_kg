@@ -1,0 +1,55 @@
+name: Repository intelligence
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: repo-intel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  index:
+    if: github.repository == 'bramble50/mmp_kg' && github.ref == 'refs/heads/master' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Refresh snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            ./repo-intel rebuild
+          else
+            ./repo-intel sync
+          fi
+      - name: Test repository intelligence
+        run: |
+          python -m pip install --only-binary=:all: -r tools/repo_intel/requirements.txt
+          python -m unittest discover -s tools/repo_intel/tests
+      - name: Package clean checkout
+        run: ./repo-intel package
+      - name: Verify default branch tip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/master" --jq .sha)" = "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: repo-intel-v1-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            .repo-intel/publish/index.sqlite
+            .repo-intel/publish/manifest.json
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
