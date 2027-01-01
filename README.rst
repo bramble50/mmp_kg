@@ -1896,6 +1896,21 @@ remain after excluding censored values; nothing to index.`` rather than writing
 an empty properties file or producing an empty build. That is strict mode
 behaving as documented, not a broken dataset.
 
+Interval estimates for rule environments
+========================================
+
+Run ``python tools/interval_statistics.py EXPORT OUTPUT`` on a single
+attributed CSV export with ``PROPERTY_DELTA_BOUND``. Use a fresh output
+directory. The script writes ``rules.csv`` (stored and fitted effects),
+``movement.csv``, ``normality.csv`` and ``tests.csv``. These are full-build
+statistics and would leak held-out labels into a predictive model.
+
+On CHEMBL3301361, 352 raw rule environments with a stored mean gained
+a finite mixed estimate. Magnitudes fell in 179 of 277 human microsomal
+clearance fits. No interval test survived adjustment at 5%. See
+“Interval regression for rule statistics” in ``docs/index.rst`` for the
+assumptions, comparison of tests and worked example.
+
 Property scales
 ===============
 

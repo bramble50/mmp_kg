@@ -878,6 +878,164 @@ measurement, say -- is written as ``(unknown)`` rather than left absent, because
 a null cell in an export frame removes a stored property rather than leaving it
 alone.
 
+Interval regression for rule statistics
+----------------------------------------
+
+Run ``python tools/interval_statistics.py EXPORT OUTPUT`` with the directory
+from one attributed ``--write-csv`` build including
+``get_compound_property_delta_bounds.csv`` and a fresh output directory.
+``tools/interval_statistics.py`` (``analyse``) joins the pair frames to each
+rule context. Reversing an arrow negates the difference and exchanges upper
+and lower limits (``utils/interval_statistics.py``, ``oriented``). Each radius
+and constant contributes as in the stored statistics. No z columns are read
+into the fits. Use this for analysis only. The fitted location uses every
+pair in the build, including any held-out labels, so using it as a predictor
+would leak the answer. The graph and ML export are unchanged.
+
+For a Gaussian difference with location μ and spread σ, ``fit`` adds the log
+density for each point, log Φ((u − μ)/σ) for each upper limit u and
+log Φ((μ − l)/σ) for each lower limit l. Here Φ is the standard normal CDF.
+``_loss`` evaluates both tails with ``log_ndtr``. Same-side pairs contribute
+nothing. A finite maximum needs constraints on both location and spread.
+For example, a single point satisfying every bound permits σ to approach
+zero. Such rows retain their stored statistics and a status, with the fit
+left blank. Bounds alone gave no finite unique fits in this build.
+
+Verified on CHEMBL3301361
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``rules.csv`` holds all 428,776 raw and log rule environments by property,
+including the stored mean, estimate, signed change and change in magnitude.
+``movement.csv`` summarises the rows with both a stored mean and a finite
+mixed fit. Each row has equal weight. The last two columns count increases
+and decreases in magnitude. The raw units differ between assays.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Assay and scale
+     - Fits
+     - Mean avg
+     - Mean estimate
+     - Mean change
+     - Median absolute change
+     - Larger
+     - Smaller
+   * - 3301370 raw
+     - 277
+     - −1.542
+     - −1.224
+     - +0.318
+     - 5.786
+     - 98
+     - 179
+   * - 3301371 raw
+     - 60
+     - 5.548
+     - 15.149
+     - +9.601
+     - 38.478
+     - 38
+     - 22
+   * - 3301372 raw
+     - 15
+     - −4.506
+     - 7.510
+     - +12.015
+     - 22.151
+     - 13
+     - 2
+   * - 3301370 log
+     - 284
+     - −0.025
+     - −0.006
+     - +0.020
+     - 0.279
+     - 152
+     - 132
+   * - 3301371 log
+     - 62
+     - 0.024
+     - 0.278
+     - +0.255
+     - 0.540
+     - 41
+     - 21
+   * - 3301372 log
+     - 15
+     - −0.025
+     - 0.324
+     - +0.349
+     - 0.749
+     - 15
+     - 0
+
+Of the 352 raw mixed fits, 211 rest on just one point. Mean magnitude
+changed by −1.123 on 3301370, +0.897 on 3301371 and +30.077 on 3301372.
+Only the three clearance assays supplied mixed fits. The one pKa_A2 bound
+had no point in its rule environments. Other endpoints had no bounds.
+
+Does a Gaussian fit the points?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``normality.csv`` reports Shapiro–Wilk W and nominal p for 3–5,000
+non-constant exact pair differences per property (``normality``). This
+pooled screen mixes rules. The second screen tests each non-constant
+radius-zero rule with at least five exact differences in rule order.
+Counts below show rejections at 0.05 among eligible rules.
+
+- 3301370, 693 points. Raw W 0.928 (p 1.05e−17), log 0.995 (0.0137).
+  Both scales rejected in one of two rules.
+- 3301371, 422 points. Raw W 0.942 (p 9.02e−12), log 0.994 (0.112).
+  Both scales rejected in one of three rules.
+- 3301372, 138 points. Raw W 0.913 (p 2.14e−7), log 0.987 (0.207).
+  The only eligible rule rejected on raw and passed on log.
+- 3301362, 250 points. W 0.828 (p 6.25e−16), neither of two rules rejected.
+  3301375, 179 points, W 0.932 (p 1.87e−7). 3301376, four points,
+  W 0.917 (p 0.523). Neither latter assay had an eligible rule.
+
+Interpretation is limited. The raw clearance distributions depart strongly
+from Gaussian, log improves the pooled fit and few rules are testable.
+Exact observations are themselves selected by assay limits. Treating the
+bounds as non-informative censoring conditional on the rule is an assumption,
+since a limit on a difference depends on the other measurement. These checks
+cannot establish the shape of the missing tails.
+
+Which comparisons cross 0.05?
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``compare`` profiles σ under a zero mean and uses an asymptotic one-degree
+likelihood-ratio test. ``tests.csv`` compares that test with the stored paired
+t-test and with the same likelihood test on points alone. A missing stored
+p-value or paired t excludes the comparison, including zero spread and
+the suppressed placeholder. ``summarise`` adjusts each column separately
+using Benjamini–Hochberg within scale.
+
+- Of 139 comparable raw rows, nine entered nominal significance (six
+  distinct fragment transformations) and one left relative to the stored
+  test. By assay the gains/losses were 7/0, 0/1 and 2/0 for 3301370,
+  3301371 and 3301372 respectively. Holding the test fixed gives 4/2,
+  0/2 and 1/0, or five gains and four losses.
+- Of 142 comparable log rows, ten entered and three left relative to the
+  stored test. Holding the test fixed gives seven gains and eight losses.
+- On raw at radius zero, ``[*:1]C`` to ``[*:1][H]`` on 3301372 moved from
+  −13.014 to −13.957 (points-only likelihood p 0.0699 to 0.0404).
+  ``[*:1]C`` to ``[*:1]C(F)(F)F`` on 3301370 moved from 40.385 to 53.775
+  (0.234 to 0.0411). ``[*:1]c1ccccc1`` to ``[*:1]c1ccccc1Cl`` on 3301371
+  rose from 8.545 to 54.231 but lost significance (0.000613 to 0.223).
+
+For ``[*:1]Cl`` to ``[*:1][H]`` on 3301370 at radius zero, the points
+−17.50, −11.61 and −5.67 give −11.593 with stored p 0.0769. Of 11 blocked
+pairs, eight are same-side. The other three run from 7, 6 and 5 to below
+3, giving upper limits −4, −3 and −2. The estimate is −11.889, a change
+of −0.296, with fitted σ 4.568. The likelihood p goes from 0.0166 on
+points alone to 0.000972. The change of test already crossed 0.05.
+
+No interval test survived adjustment at 5% on either scale. Small samples
+make the asymptotic p-values uncertain, and shared compounds and repeated
+contexts make the comparisons dependent. These are exploratory movements.
+They do not establish a new reliable transformation.
+
 Censored measurements
 ---------------------
 

@@ -33,6 +33,13 @@ No pooled endpoint agrees on a curated target
   the graph does not carry; the figures recorded here come from
   ``target_dictionary`` in the build database.
 
+Interval regression for rule statistics
+----------------------------------------
+
+- Added ``tools/interval_statistics.py`` for analysis of exported pair
+  deltas and bounds. It reports changes in location and magnitude, checks
+  normality and compares significance with and without censored evidence.
+
 A model over the graph, in three arms
 -------------------------------------
 
