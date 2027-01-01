@@ -5,6 +5,20 @@ Changelog
 Unreleased
 ==========
 
+Which pooled endpoints pool different targets
+----------------------------------------------
+
+- Corrects two statements left stale by the target work -- the module docstring
+  of ``mmp_kg.utils.endpoints`` and ``docs/index.rst`` both still said the
+  ChEMBL query does not fetch the target, which it now does.
+- Records, for the five-document build the experiment arms were run on, which
+  of its nine multi-assay endpoints pool assays against different targets.
+  Three do. ``ic50|nm|homo sapiens`` is 9,210 of the document split's 57,241
+  rows and pools six assays against six different proteins, so the pooled arms'
+  figures for it are not evidence about pooling assays of one endpoint. The
+  other endpoint those arms answered, ``solubility|nm|(unknown)``, pools three
+  assays against one target and is clean.
+
 A model over the graph, in three arms
 -------------------------------------
 

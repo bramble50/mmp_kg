@@ -55,11 +55,13 @@ Measured on a five-document build of ChEMBL assay types ``A``, ``P``, ``B`` and
 the six disagreed (Pearson *r* from -0.49 to 0.28). That is the expected result
 for assays against different targets, not evidence about pooling.
 
-The target is therefore not in the key and is not claimed to be: the ChEMBL
-query this is derived from does not fetch it. What is carried instead is
-:data:`ASSAY_TYPE` on each ``Property``, so a query grouping columns by endpoint
-can leave ``B`` and ``F`` out of the grouping in one clause rather than parsing
-names.
+The target is therefore not in the key and is not claimed to be. It *is*
+carried beside it -- :data:`TARGET_CHEMBL_ID` on each ``Property`` and
+:data:`TARGET_CHEMBL_IDS` on each ``Endpoint`` -- so which endpoints pool assays
+against different targets is a question the graph answers rather than one a
+reader has to infer. :data:`ASSAY_TYPE` is carried too, and is the cheaper
+filter when the intent is simply to leave ``B`` and ``F`` out of a grouping
+rather than parsing names.
 
 Why the units are a problem
 ===========================
