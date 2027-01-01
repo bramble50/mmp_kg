@@ -5,6 +5,13 @@ Changelog
 Unreleased
 ==========
 
+One-sided differences
+---------------------
+
+- Added ``PROPERTY_DELTA_BOUND`` for raw and log differences constrained
+  by censoring. CHEMBL3301361 yields 881 raw bounds across six assays with
+  censoring. The exact-value policy and stored statistics are unchanged.
+
 No pooled endpoint agrees on a curated target
 ----------------------------------------------
 

@@ -248,8 +248,8 @@ def rule_key(
 
 def _bounds(
     record: censoring.CensoredMeasurements, base_property: str
-) -> tuple[dict[str, float], dict[str, float]]:
-    """The tightest bound each censored compound has, in each direction.
+) -> tuple[dict[str, Bound], dict[str, Bound]]:
+    """The mean bound each censored compound has, in each direction.
 
     Returns ``(upper, lower)`` -- the greatest value a compound can hold and
     the least -- for the compounds whose only result for this property was a
@@ -649,6 +649,57 @@ def censored_edges(counts: pd.DataFrame) -> pd.DataFrame:
         out[name] = out[name].astype("int64")
     out = out[list(EDGE_COLUMNS)].reset_index(drop=True)
     return property_scaling.annotate_property_scale(out, "property_name")
+
+
+BOUND_QUERY = "get_compound_property_delta_bounds"
+BOUND_COLUMNS = ["start_id", "end_id", "property_name", "direction", "bound"]
+
+
+def empty_bound_frame() -> pd.DataFrame:
+    """Keep the CSV header even on a build without censoring evidence."""
+    return property_scaling.annotate_property_scale(pd.DataFrame(columns=BOUND_COLUMNS))
+
+
+def delta_bounds(
+    record: censoring.CensoredMeasurements,
+    pairs: pd.DataFrame,
+    values: pd.DataFrame,
+    names: Sequence[str],
+) -> pd.DataFrame:
+    """One inclusive half-line per informative pair and written raw/log property.
+
+    The floor of B minus the ceiling of A bounds B - A below. Exchanging
+    floor and ceiling bounds it above. A missing operand makes that side
+    infinite. Use indexed points, including the build's replicate handling.
+    """
+    if pairs.empty or record.frame.empty:
+        return empty_bound_frame()
+    unique = pairs[["compound1", "compound2"]].astype(str).drop_duplicates()
+    canonical = sorted({tuple(sorted(pair)) for pair in unique.itertuples(index=False, name=None)})
+    rows = []
+    for name in names:
+        base, scale = property_scaling.split_scale(name)
+        lost = record.censored_only(base)
+        if scale == "z" or not lost:
+            continue
+        exact = {}
+        if not values.empty:
+            group = values.loc[values["property_name"] == name]
+            exact = dict(zip(group["start_id"].astype(str), group["value"], strict=True))
+        sides = []
+        for limits in _bounds(record, base):
+            raw = pd.Series({k: v.limit for k, v in limits.items() if k in lost}, dtype=float)
+            scaled = property_scaling.apply_transform(raw, transform_for(record, name))
+            sides.append({**scaled.dropna().to_dict(), **exact})
+        ceiling, floor = sides
+        for a, b in canonical:
+            if a in exact and b in exact:
+                continue
+            if a in ceiling and b in floor:
+                rows.append((a, b, name, "lower", floor[b] - ceiling[a]))
+            elif a in floor and b in ceiling:
+                rows.append((a, b, name, "upper", ceiling[b] - floor[a]))
+    return property_scaling.annotate_property_scale(pd.DataFrame(rows, columns=BOUND_COLUMNS))
 
 
 def attach(

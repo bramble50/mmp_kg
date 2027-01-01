@@ -2170,7 +2170,7 @@ def test_measurements_are_declared_document_keyed():
     assert "get_compound_property_edges" in provenance.DOCUMENT_KEYED_QUERIES
     assert "get_fragment_fragment_edges" in provenance.DOCUMENT_KEYED_QUERIES
     assert provenance.DOCUMENT_KEYED_TYPES == {
-        "HAS_PROPERTY", "MMP_RULE_ENVIRONMENT", "PROPERTY_DELTA",
+        "HAS_PROPERTY", "MMP_RULE_ENVIRONMENT", "PROPERTY_DELTA", "PROPERTY_DELTA_BOUND",
     }
 
 
@@ -2743,7 +2743,7 @@ def test_deltas_are_declared_document_keyed():
     assert mmpdb_utils.PAIR_DELTA_QUERY in provenance.DOCUMENT_KEYED_QUERIES
     assert "get_fragment_fragment_edges" in provenance.DOCUMENT_KEYED_QUERIES
     assert provenance.DOCUMENT_KEYED_TYPES == {
-        "HAS_PROPERTY", "MMP_RULE_ENVIRONMENT", "PROPERTY_DELTA",
+        "HAS_PROPERTY", "MMP_RULE_ENVIRONMENT", "PROPERTY_DELTA", "PROPERTY_DELTA_BOUND",
     }
 
 
@@ -2990,3 +2990,20 @@ def test_a_different_document_key_is_a_different_relationship(driver, tiny_frame
     # Untouched: a different document set is a different relationship.
     assert kept["count"] == 2 and kept["avg"] == 0.5
     assert added["count"] == 0 and added["avg"] is None
+
+
+def test_bound_round_trip(driver):
+    drv, settings = driver
+    frames = _delta_frames([DOC_A], [(DELTA_PROPERTY, -4.0)])
+    bounds = frames.pop(mmpdb_utils.PAIR_DELTA_QUERY).rename(columns={"delta": "bound"})
+    frames[censored_edges.BOUND_QUERY] = bounds.assign(direction="upper")
+    for _ in range(2):
+        neo4j_loader.load_frames(frames, settings, driver=drv)
+    with drv.session(database=settings.neo4j_database) as session:
+        rows = session.run(
+            "MATCH (:Compound {public_id:$a})-[r:PROPERTY_DELTA_BOUND]->"
+            "(:Compound {public_id:$b}) WHERE r.document_key = $doc "
+            "RETURN r.property_name, r.direction, r.bound, r.delta",
+            a=TEST_COMPOUNDS[0], b=TEST_COMPOUNDS[1], doc=DOC_A,
+        ).values()
+    assert rows == [[DELTA_PROPERTY, "upper", pytest.approx(-4), None]]

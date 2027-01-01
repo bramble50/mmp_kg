@@ -795,7 +795,8 @@ def test_the_spec_writes_both_frames_as_one_relationship_type():
     from mmp_kg.utils import neo4j_loader
 
     types = {item["type"] for item in mmpdb_utils.CENSORED_SPEC}
-    assert types == {"MMP_RULE_ENVIRONMENT"}
+    assert types == {"MMP_RULE_ENVIRONMENT", "PROPERTY_DELTA_BOUND"}
+    assert mmpdb_utils.CENSORED_SPEC[0]["type"] == "MMP_RULE_ENVIRONMENT"
     assert "MMP_RULE_ENVIRONMENT" in neo4j_loader.TYPE_MERGE_KEYS
     # Declared in the graph spec, so its CSV path is validated up front.
     assert mmpdb_utils.CENSORED_SPEC[0] in mmpdb_utils.GRAPH_SPEC
@@ -805,3 +806,42 @@ def test_the_spec_writes_both_frames_as_one_relationship_type():
 def test_the_censored_frame_is_attributed_like_the_statistics(name):
     assert name in provenance.RULE_FRAMES
     assert "get_fragment_fragment_edges" in provenance.RULE_FRAMES
+
+
+def test_bound_orientation_and_absence(tmp_path):
+    record = _record([
+        (1, FLOOR, 7, "="), (2, FLOOR, 3, "<"), (3, FLOOR, 150, ">"),
+        (4, FLOOR, 2, "<"), (5, FLOOR, 160, ">"), (6, FLOOR, 7, "="),
+    ], tmp_path)
+    pairs = pd.DataFrame([
+        ("2", "1"), ("1", "2"), ("3", "2"), ("2", "6"),
+        ("2", "4"), ("3", "5"), ("1", "6"), ("1", "7"),
+    ], columns=["compound1", "compound2"])
+    values = pd.DataFrame({"start_id": ["1", "6"], "value": 7, "property_name": FLOOR_PROPERTY})
+    result = censored_edges.delta_bounds(record, pairs, values, [FLOOR_PROPERTY])
+    assert list(zip(result.start_id, result.end_id, result.direction, strict=True)) == [
+        ("1", "2", "upper"), ("2", "3", "lower"), ("2", "6", "lower"),
+    ]
+    assert result.bound.tolist() == pytest.approx([-4, 147, 4], rel=1e-9)
+
+
+def test_bound_scales_and_domains(tmp_path):
+    from dataclasses import replace
+    from math import log10
+
+    record = _record([(1, FLOOR, 50, "="), (2, FLOOR, 10, "<"),
+                      (3, FLOOR, 0, ">"), (4, FLOOR, 0.01, ">")], tmp_path)
+    pairs = pd.DataFrame({"compound1": "1", "compound2": ["2", "3", "4"]})
+    name = FLOOR_PROPERTY + "__log"
+    z = FLOOR_PROPERTY + "__z"
+    for transform, exact, expected in [
+        (property_scaling.LOG10, log10(50), [log10(10 / 50), log10(0.01 / 50)]),
+        (property_scaling.LOGIT, 0, [log10(1 / 9), log10(1 / 999), log10(1 / 999)]),
+    ]:
+        values = pd.DataFrame({"start_id": "1", "value": exact, "property_name": [name, z]})
+        result = censored_edges.delta_bounds(
+            replace(record, transforms={FLOOR_PROPERTY: transform}), pairs, values, [name, z]
+        )
+        assert set(result.scale) == {"log"}
+        assert result.direction.tolist() == ["upper"] + ["lower"] * (len(expected) - 1)
+        assert result.bound.tolist() == pytest.approx(expected, rel=1e-9)
