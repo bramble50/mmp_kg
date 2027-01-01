@@ -171,6 +171,52 @@ class Checkout(unittest.TestCase):
         ):
             self.ask("source", "render")
 
+    def test_untracked_file_becomes_ignored_and_returns(self):
+        self.write("notes.py", "def draft_note(): return 'first'\n")
+        self.assertTrue(self.ask("source", "draft_note"))
+        self.write(".git/info/exclude", "notes.py\n")
+        self.assertEqual(query(self.idx, "status")["dirty"], 0)
+        with self.assertRaises(ValueError):
+            self.ask("source", "draft_note")
+        self.write("notes.py", "def revised_note(): pass\n")
+        self.assertFalse(self.ask("symbol", "draft_note"))
+        self.assertFalse(self.ask("symbol", "revised_note"))
+        self.assertNotIn("notes.py", encode(self.ask("search", "draft_note")))
+        self.write(".git/info/exclude", "")
+        self.assertTrue(self.ask("source", "revised_note"))
+
+    def test_checkout_excludes_apply_to_clean_files_and_imported_seed(self):
+        rules = ".git/custom-excludes"
+        self.git("config", "core.excludesFile", str(self.root / rules))
+        self.assertTrue(self.ask("symbol", "render"))
+        seed = self.idx.cache / "seed.sqlite"
+        seed.write_bytes(self.idx.path.read_bytes())
+        self.write(rules, "src/pkg/base.py\n")
+        self.assertFalse(self.ask("symbol", "render"))
+        with self.idx.snapshot(seed=seed) as (db, _):
+            self.assertIsNone(
+                db.execute("SELECT 1 FROM files WHERE path='src/pkg/base.py'").fetchone()
+            )
+        self.write(rules, "")
+        self.assertTrue(self.ask("source", "render"))
+        self.write(".git/info/exclude", "src/pkg/base.py\n")
+        self.assertFalse(self.ask("symbol", "render"))
+        self.write(".git/info/exclude", "")
+        self.assertTrue(self.ask("symbol", "render"))
+
+    def test_module_constant_references(self):
+        self.write(
+            "threshold.py",
+            "def enough(n): return n >= MIN_SHARED\n"
+            "MIN_SHARED = 5\n"
+            "def describe(): return f'need {MIN_SHARED}'\n",
+        )
+        refs = self.ask("refs", "MIN_SHARED")
+        self.assertEqual(
+            [row[:2] for row in refs],
+            [["threshold.py:1", "enough"], ["threshold.py:3", "describe"]],
+        )
+
     def test_source_budget_and_rollback(self):
         self.write("page.py", "def example():\n" + "    print('abc')\n" * 99)
         page = query(self.idx, "source", "example", limit=100, budget=128)

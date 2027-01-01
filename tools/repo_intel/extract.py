@@ -62,6 +62,13 @@ class PythonFacts(ast.NodeVisitor):
             if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)
         )
         for node in tree.body:
+            # Match visit_Assign, including uses in functions preceding the assignment.
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                self.locals.add(node.targets[0].id)
             if (
                 isinstance(node, ast.Assign)
                 and any(dotted(t) == "__all__" for t in node.targets)

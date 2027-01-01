@@ -119,15 +119,7 @@ def allowed(path, patterns=()):
 
 def read(root, path, stamp=None):
     # Walk via directory descriptors, refusing links even if swapped during traversal.
-    if (
-        not allowed(path)
-        and path != ".repo-intelignore"
-        and not (
-            Path(path).name == ".gitignore"
-            and not Path(path).is_absolute()
-            and ".." not in Path(path).parts
-        )
-    ):
+    if not allowed(path) and path != ".repo-intelignore":
         return None
     with contextlib.ExitStack() as stack:
 
@@ -183,7 +175,7 @@ def config(root):
         "schema": str(SCHEMA),
         "config": f"{CONFIG}-{digest(json.dumps(patterns).encode())[:16]}",
         "parser": f"ast-{sys.version_info.major}.{sys.version_info.minor}",
-        "extractor": "2",
+        "extractor": "3",
     }
 
 
@@ -285,10 +277,12 @@ class Index:
             fcntl.flock(f, fcntl.LOCK_EX)
             yield
 
-    def _plan(self, db, version, sha, work):
+    def _plan(self, db, version, sha, work, ignore):
         if not compatible(db, version):
             return None
         meta = metadata(db)
+        if meta.get("ignore") != ignore:
+            return None
         try:
             delta = changed(self.root, meta["sha"], sha)
             previous = set(json.loads(meta["dirty"]))
@@ -300,31 +294,12 @@ class Index:
             names.update(
                 r[0] for r in db.execute("SELECT path FROM files WHERE kind='syntax-error'")
             )
-        if any(Path(n).name == ".gitignore" for n in delta) or meta.get(
-            "ignore"
-        ) != self.ignore_signature(work):
-            return None
         return names
 
-    def ignore_signature(self, names):
-        return digest(
-            json.dumps(
-                [(x, read(self.root, x)) for x in sorted(names) if Path(x).name == ".gitignore"]
-            ).encode()
-        )
-
-    def _apply(self, db, names, work, sha, patterns, version, full):
+    def _apply(self, db, names, work, sha, patterns, version, full, ignore):
         candidates = {x for x in names if allowed(x, patterns)}
-        known = (
-            set()
-            if full
-            else {
-                p
-                for p in candidates
-                if db.execute("SELECT 1 FROM files WHERE path=?", (p,)).fetchone()
-            }
-        )
-        ignored = filter_ignored(self.root, candidates - known)
+        # Previously dirty paths can disappear from status when newly ignored.
+        ignored = filter_ignored(self.root, candidates)
         retry = not full and metadata(db)["parser"] != version["parser"]
         count = 0
         for path in sorted(candidates):
@@ -361,7 +336,7 @@ class Index:
             version,
             sha=sha,
             dirty=json.dumps(relevant),
-            ignore=self.ignore_signature(work),
+            ignore=ignore,
             sqlite=sqlite3.sqlite_version,
         )
         if full or meta != metadata(db):
@@ -379,12 +354,16 @@ class Index:
             patterns, version = config(self.root)
             for attempt in range(3):
                 sha, work = checkout(self.root)
+                # Git status omits clean tracked files even when exclude rules change.
+                # Fingerprint effective matches in the Git index, including global
+                # and per-worktree rules, without storing local paths or patterns.
+                ignore = digest(git(self.root, "ls-files", "-ci", "-z", "--exclude-standard"))
                 current = seed or self.path
                 plan = None
                 if not rebuild and current.is_file():
                     with contextlib.closing(connect(current)) as db:
                         if not validate or compatible(db, version, True):
-                            plan = self._plan(db, version, sha, work)
+                            plan = self._plan(db, version, sha, work, ignore)
                 with tempfile.TemporaryDirectory(dir=self.cache) as tmp:
                     full = plan is None
                     if full:
@@ -395,7 +374,9 @@ class Index:
                             if full:
                                 db.executescript(DDL)
                             db.execute("BEGIN IMMEDIATE")
-                            stats = self._apply(db, plan, work, sha, patterns, version, full)
+                            stats = self._apply(
+                                db, plan, work, sha, patterns, version, full, ignore
+                            )
                     except sqlite3.DatabaseError:
                         if full:
                             raise
