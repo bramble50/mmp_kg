@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""Repo-local launcher. The application environment never needs the MCP SDK."""
+
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+os.chdir(ROOT)
+if len(sys.argv) > 1 and sys.argv[1] in ("serve", "check", "benchmark"):
+    python = ROOT / ".venv-repo-intel/bin/python"
+    if python.is_file() and Path(sys.prefix) != python.parent.parent:
+        os.execv(python, [str(python), *sys.argv])
+
+from tools.repo_intel.cli import main
+
+if __name__ == "__main__":
+    main(ROOT)

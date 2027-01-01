@@ -1,0 +1,3 @@
+[mcp_servers.repo-intel]
+command = "./repo-intel"
+args = ["serve"]

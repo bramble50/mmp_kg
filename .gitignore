@@ -61,3 +61,6 @@ chembl/
 # Test fixture: regenerate with tools/build_test_fixture.py (ChEMBL-derived data,
 # not redistributed here; ChEMBL is CC BY-SA 3.0 and requires attribution)
 tests/data/*.db
+
+# Local repository intelligence (including unpublished changes)
+/.repo-intel/
