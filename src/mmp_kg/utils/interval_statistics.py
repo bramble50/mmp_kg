@@ -63,9 +63,17 @@ def fit(points, upper, lower, *, test=False) -> Fit:
         return Fit("no information")
     if not len(x) and floor <= ceiling:
         return Fit("bounds only, no unique maximum")
+    # With conflicting limits alone, the profiled loss at zero precision
+    # has slope proportional to mean(lower) - mean(upper). By convexity a
+    # non-negative slope puts the optimum at infinite spread, even if the
+    # optimiser stops just inside the boundary.
+    if not len(x) and np.mean(upper) <= np.mean(lower):
+        return Fit("unbounded spread")
     if not len(limits):
         return Fit("exact only", float(x.mean()), float(x.std()) or None)
-    if len(x) and np.allclose(x, x[0], atol=1e-12, rtol=1e-12) and floor <= x[0] <= ceiling:
+    # Only identical points permit collapse. An absolute tolerance would
+    # turn a change of units into a change in which rules are estimable.
+    if len(x) and np.all(x == x[0]) and floor <= x[0] <= ceiling:
         return Fit("no finite spread")
     # Centre and scale for conditioning. This is undone before reporting.
     centre = x.mean() if len(x) else (floor + ceiling) / 2

@@ -96,3 +96,23 @@ def test_export_join_and_multiple_testing(tmp_path):
     assert (rows.estimate < -2).all()
     assert rows.p_value_bh.tolist() == pytest.approx([0.2, 0.4])
     assert pd.read_csv(output / "movement.csv").larger.tolist() == [2]
+
+
+def test_conflicting_bounds_at_zero_precision():
+    boundary = fit([], [0, 2], [1])
+    assert boundary.status == "unbounded spread"
+    assert boundary.estimate is None and boundary.sigma is None
+    interior = fit([], [0, 4], [1])
+    assert interior.status == "fitted"
+    assert interior.estimate == pytest.approx(-0.236985, abs=1e-4)
+    assert interior.sigma == pytest.approx(3.862436, rel=1e-4)
+
+
+def test_changing_units_preserves_the_likelihood_test():
+    reference = fit([1, 1.5], [3], [], test=True)
+    factor = 1e-13
+    scaled = fit([factor, 1.5 * factor], [3 * factor], [], test=True)
+    assert scaled.status == reference.status == "fitted"
+    assert scaled.estimate / factor == pytest.approx(reference.estimate, rel=1e-9)
+    assert scaled.sigma / factor == pytest.approx(reference.sigma, rel=1e-9)
+    assert scaled.lr_p == pytest.approx(reference.lr_p, rel=1e-9)
