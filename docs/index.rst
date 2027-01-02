@@ -35,6 +35,27 @@ Everything is written into a single graph, and every write is a ``MERGE``, so
 loading more documents adds to the graph and re-running a document changes
 nothing.
 
+Exporting large builds
+----------------------
+
+:func:`mmp_kg.utils.mmpdb_utils.export_graph_elements` reads measured
+rule relationships in batches of 50,000 rows. Each batch receives the
+property scale, censoring columns, document provenance and endpoint key.
+Document and Endpoint nodes and their links are created once per export.
+
+A single batch remains a DataFrame. For larger exports, the entry for
+``get_fragment_fragment_edges`` has a ``batches()`` iterator and supports
+``len()``. It holds a compressed temporary file in ``--temp-dir`` until
+the export is released. Allow space for it even with ``--no-load``.
+This lets the CSV writer and the loader read the same rows and lets the
+loader check every merge key before writing. Other elements still use
+memory proportional to their size.
+
+The count and mean check reads SQLite results in batches. The distribution
+check groups complete rule environments so all deltas for each statistic
+stay together. Both retain the relative tolerance of 1e-9 with an absolute
+floor of 1e-9. The export writes the stored values, never a recomputed mean.
+
 The graph
 =========
 

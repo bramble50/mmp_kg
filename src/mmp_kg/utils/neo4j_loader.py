@@ -23,6 +23,7 @@ from neo4j import Driver, GraphDatabase
 from mmp_kg.settings import Settings, get_settings
 from mmp_kg.utils import endpoints, provenance
 from mmp_kg.utils.mmpdb_utils import GRAPH_SPEC
+from mmp_kg.utils.rule_batches import RuleBatches
 
 _logger = logging.getLogger(__name__)
 
@@ -267,7 +268,11 @@ def _is_missing(value) -> bool:
     return bool(pd.isna(value))
 
 
-def _batches(frame: pd.DataFrame, size: int) -> Iterator[list[dict]]:
+def _batches(frame: pd.DataFrame | RuleBatches, size: int) -> Iterator[list[dict]]:
+    if isinstance(frame, RuleBatches):
+        for chunk in frame.batches():
+            yield from _batches(chunk, size)
+        return
     records = frame.to_dict("records")
     for start in range(0, len(records), size):
         yield [
@@ -1112,7 +1117,9 @@ def fold_comparison_scales(tx, rows: list[dict]) -> int:
     return folded
 
 
-def _with_document_fallback(item: dict, frame: pd.DataFrame) -> pd.DataFrame:
+def _with_document_fallback(
+    item: dict, frame: pd.DataFrame | RuleBatches
+) -> pd.DataFrame | RuleBatches:
     """Give an unattributed edge frame the reserved document key.
 
     An export made without provenance still has to be keyed on a document, or
@@ -1227,7 +1234,7 @@ def _require_merge_keys(item: dict, frame: pd.DataFrame) -> None:
 
 
 def load_frames(
-    frames: dict[str, pd.DataFrame],
+    frames: dict[str, pd.DataFrame | RuleBatches],
     settings: Settings | None = None,
     driver: Driver | None = None,
     spec: tuple[dict, ...] = GRAPH_SPEC,
@@ -1263,13 +1270,17 @@ def load_frames(
         # before create_constraints and before the first batch: a load that is
         # going to be refused must not have changed the graph, and the keys a
         # frame is written under must be settled before any of it lands.
-        prepared: dict[str, pd.DataFrame] = {}
+        prepared: dict[str, pd.DataFrame | RuleBatches] = {}
         for item in spec:
             frame = pair_frames.get(item["query"], frames.get(item["query"]))
             if frame is None or frame.empty or item["kind"] != "edges":
                 continue
             frame = _with_document_fallback(item, frame)
-            _require_merge_keys(item, frame)
+            if isinstance(frame, RuleBatches):
+                for chunk in frame.batches():
+                    _require_merge_keys(item, chunk)
+            else:
+                _require_merge_keys(item, frame)
             prepared[item["query"]] = frame
 
         create_constraints(driver, settings)

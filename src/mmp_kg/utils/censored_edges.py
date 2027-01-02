@@ -122,7 +122,7 @@ whether an inequality can be proved.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 
 import pandas as pd
@@ -568,12 +568,19 @@ def annotate_measured(
     """
     if measured is None or measured.empty:
         return measured
-    columns = (CENSORED_PAIRS, *DIRECTION_COLUMNS)
-    lookup = (
-        counts.set_index("rule_key")[list(columns)]
-        if not counts.empty
-        else pd.DataFrame(columns=list(columns))
-    )
+    return apply_counts(measured, count_lookup(counts))
+
+
+def count_lookup(counts: pd.DataFrame) -> pd.DataFrame:
+    """Index just the four annotations once for all measured batches."""
+    return counts.set_index("rule_key")[[CENSORED_PAIRS, *DIRECTION_COLUMNS]]
+
+
+def apply_counts(measured: pd.DataFrame, lookup: pd.DataFrame) -> pd.DataFrame:
+    """Annotate one batch from the shared index."""
+    if measured.empty:
+        return measured
+    columns = lookup.columns
     keys = measured["rule_key"].astype(str)
     for name in columns:
         values = keys.map(lookup[name]) if not lookup.empty else None
@@ -585,25 +592,19 @@ def annotate_measured(
     return measured
 
 
-def _has_statistic(counts: pd.DataFrame, statistic_keys: pd.DataFrame) -> pd.Series:
-    """Which counted rows belong to a (rule environment, property) with a statistic."""
+def _has_statistic(
+    counts: pd.DataFrame, statistic_keys: Iterable[pd.DataFrame]
+) -> pd.Series:
+    """Retain membership only for censored keys, even for a partial spec."""
+    matched = pd.Series(False, index=counts.index)
     if counts.empty:
-        return pd.Series([], dtype="bool")
-    if statistic_keys is None or statistic_keys.empty:
-        return pd.Series(False, index=counts.index)
-    keyed = set(
-        zip(
-            statistic_keys["rule_environment_id"].astype("int64"),
-            statistic_keys["property_name"].astype(str),
-            strict=True,
-        )
-    )
-    pairs = zip(
-        counts["rule_environment_id"].astype("int64"),
-        counts["property_name"].astype(str),
-        strict=True,
-    )
-    return pd.Series([pair in keyed for pair in pairs], index=counts.index)
+        return matched
+    columns = ["rule_environment_id", "property_name"]
+    index = pd.MultiIndex.from_frame(counts[columns])
+    for keys in statistic_keys:
+        positions = index.get_indexer(pd.MultiIndex.from_frame(keys[columns]))
+        matched.iloc[positions[positions >= 0]] = True
+    return matched
 
 
 def clear_counts(measured: pd.DataFrame) -> pd.DataFrame:
@@ -709,9 +710,9 @@ def attach(
     contexts: pd.DataFrame,
     property_names: Sequence[str],
     measured_by_property: Mapping[str, frozenset[str] | set[str]],
-    statistic_keys: pd.DataFrame,
-) -> dict[str, pd.DataFrame]:
-    """Add the censored relationships to an export, in place, and return it.
+    statistic_keys: Iterable[pd.DataFrame],
+) -> pd.DataFrame:
+    """Add censored relationships in place and return the measured count lookup.
 
     ``statistic_keys`` names every (rule environment, property) mmpdb computed
     a statistic for, read from the database. It is **not** taken from the
@@ -724,29 +725,16 @@ def attach(
     counts = counts_by_rule_key(
         record, pairs, contexts, property_names, measured_by_property
     )
-    measured_frame = frames.get("get_fragment_fragment_edges")
-    if measured_frame is not None and not measured_frame.empty:
-        annotate_measured(measured_frame, counts)
-        carried = int(measured_frame[CENSORED_PAIRS].sum())
-        _logger.warning(
-            "Censored pairs: %d of the %d rule statistic relationship(s) carry "
-            "censored_pairs > 0, %d censored pair row(s) in all. Those pairs "
-            "are absent from count, avg and p_value; nothing is imputed for "
-            "them.",
-            int((measured_frame[CENSORED_PAIRS] > 0).sum()),
-            len(measured_frame), carried,
-        )
-    # Filtered only now: ``annotate_measured`` above wants exactly the rows
-    # removed here, since those are the transformations whose censored pairs
-    # belong beside a statistic rather than on a relationship of their own.
-    frame = censored_edges(counts.loc[~_has_statistic(counts, statistic_keys)])
+    measured = _has_statistic(counts, statistic_keys)
+    lookup = count_lookup(counts.loc[measured])
+    frame = censored_edges(counts.loc[~measured])
     frames[CENSORED_EDGE_QUERY] = frame
     if frame.empty:
         _logger.info(
             "Censored pairs: no transformation lost every pair of a property, "
             "so no censored rule relationship is written."
         )
-        return frames
+        return lookup
     _logger.warning(
         "Censored pairs: %d rule relationship(s) carry count=0 for a property "
         "whose every candidate pair censoring blocked -- %d censored pair row(s), "
@@ -757,4 +745,4 @@ def attach(
         int(frame[DECREASE].sum()), int(frame[INCREASE].sum()),
         int(frame[NO_DIRECTION].sum()),
     )
-    return frames
+    return lookup

@@ -523,6 +523,16 @@ def _statistics(left: pd.Series, right: pd.Series) -> dict[str, float]:
     return out
 
 
+def annotate_endpoint(frame: pd.DataFrame, endpoints: BuildEndpoints) -> None:
+    """Resolve endpoint keys for a frame or one batch of its rows."""
+    if endpoints.columns and not frame.empty and "base_property" in frame:
+        frame[ENDPOINT_KEY] = [
+            endpoints.columns[base].endpoint if base in endpoints.columns
+            else UNKNOWN
+            for base in frame["base_property"]
+        ]
+
+
 def attach(
     frames: dict[str, pd.DataFrame],
     endpoints: BuildEndpoints,
@@ -585,14 +595,8 @@ def attach(
         )
 
     for name in KEYED_FRAMES:
-        frame = frames.get(name)
-        if frame is None or frame.empty or "base_property" not in frame.columns:
-            continue
-        frame[ENDPOINT_KEY] = [
-            endpoints.columns[base].endpoint if base in endpoints.columns
-            else UNKNOWN
-            for base in frame["base_property"]
-        ]
+        if name in frames:
+            annotate_endpoint(frames[name], endpoints)
 
     if evidence is not None and not evidence.empty:
         frames["get_property_comparability_edges"] = _resolved_comparability(

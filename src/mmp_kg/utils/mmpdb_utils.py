@@ -19,7 +19,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 import pandas as pd
@@ -35,6 +35,7 @@ from mmp_kg.utils import (
     rule_statistics,
 )
 from mmp_kg.utils.other_utils import run_and_log_process
+from mmp_kg.utils.rule_batches import RuleBatches
 
 _logger = logging.getLogger(__name__)
 
@@ -83,6 +84,7 @@ PROPERTY_EDGE_QUERY = "get_compound_property_edges"
 #: the pairs that share no property and so can have none, and the agreement
 #: between mmpdb's rule statistics and the deltas they were computed over.
 PAIR_DELTA_QUERY = "get_compound_property_delta_edges"
+RULE_QUERY = "get_fragment_fragment_edges"
 DELTA_GAP_QUERY = "get_pairs_without_shared_properties"
 STATISTIC_AGREEMENT_QUERY = "get_statistic_delta_agreement"
 #: Compounds measured twice for one property. Refused before either export,
@@ -142,7 +144,7 @@ NODE_EDGE_SPEC: tuple[dict, ...] = (
     {"kind": "edges", "type": "HAS_PARENT_ENVIRONMENT",
      "query": PARENT_EDGE_QUERY,
      "start": "Environment", "end": "Environment"},
-    {"kind": "edges", "type": "MMP_RULE_ENVIRONMENT", "query": "get_fragment_fragment_edges",
+    {"kind": "edges", "type": "MMP_RULE_ENVIRONMENT", "query": RULE_QUERY,
      "start": "Fragment", "end": "Fragment"},
 )
 
@@ -539,7 +541,19 @@ def attach_censored_edges(
     frames: dict[str, pd.DataFrame],
     record: censoring.CensoredMeasurements,
 ) -> dict[str, pd.DataFrame]:
-    """Add the censored rule relationships to an export, in place.
+    """Attach counts to an existing in-memory export."""
+    lookup = _prepare_censored_edges(mmpdb, frames, record)
+    if RULE_QUERY in frames:
+        censored_edges.apply_counts(frames[RULE_QUERY], lookup)
+    return frames
+
+
+def _prepare_censored_edges(
+    mmpdb,
+    frames: dict[str, pd.DataFrame],
+    record: censoring.CensoredMeasurements,
+) -> pd.DataFrame:
+    """Add censored relationships and return the measured count lookup.
 
     Reads the same three things :func:`censoring_summary` does -- the property
     names, the compounds that ended with a value, and the ``pair`` rows -- plus
@@ -552,7 +566,7 @@ def attach_censored_edges(
     pairs = mmpdb.make_query(PAIR_COMPOUND_QUERY)
     pairs = pairs.astype({"compound1": "string", "compound2": "string"})
     contexts = mmpdb.make_query(censored_edges.CONTEXT_QUERY)
-    statistic_keys = mmpdb.make_query(censored_edges.STATISTIC_KEY_QUERY)
+    statistic_keys = mmpdb.query_chunks(censored_edges.STATISTIC_KEY_QUERY)
 
     measured_by_property: dict[str, set[str]] = {}
     if not values.empty:
@@ -1328,35 +1342,35 @@ def report_statistic_delta_agreement(mmpdb, rel_tol: float = 1e-9) -> dict:
 
     Returns the counts, and never raises: a mismatch is reported, not acted on.
     """
-    frame = mmpdb.make_query(STATISTIC_AGREEMENT_QUERY)
-    if frame.empty:
-        _logger.info("Pair deltas: no rule statistics to check against")
-        return {"statistics": 0, "disagreeing": 0, "count_mismatches": 0,
-                "mean_mismatches": 0, "missing": 0, "max_difference": 0.0}
-
-    missing = int(frame["delta_count"].isna().sum())
-    present = frame[frame["delta_count"].notna()]
-    count_mask = present["delta_count"] != present["stat_count"]
-    difference = (present["delta_mean"] - present["stat_avg"]).abs()
-    tolerance = present["stat_avg"].abs().clip(lower=1.0) * rel_tol
-    mean_mask = difference > tolerance
-    count_mismatches = int(count_mask.sum())
-    mean_mismatches = int(mean_mask.sum())
-    max_difference = float(difference.max()) if len(difference) else 0.0
-    # The union, not the sum: one statistic can differ in both count and mean,
-    # and adding the two categories counted it twice -- "2 of 1 rule statistics
-    # do not agree" for a single row. The categories are still reported, in the
-    # parenthetical, where overlapping is what they mean.
-    disagreeing = int((count_mask | mean_mask).sum()) + missing
+    statistics = disagreeing = count_mismatches = mean_mismatches = missing = 0
+    max_difference = 0.0
+    for frame in mmpdb.query_chunks(STATISTIC_AGREEMENT_QUERY):
+        statistics += len(frame)
+        absent = int(frame["delta_count"].isna().sum())
+        missing += absent
+        present = frame[frame["delta_count"].notna()]
+        count_mask = present["delta_count"] != present["stat_count"]
+        difference = (present["delta_mean"] - present["stat_avg"]).abs()
+        tolerance = present["stat_avg"].abs().clip(lower=1.0) * rel_tol
+        mean_mask = difference > tolerance
+        count_mismatches += int(count_mask.sum())
+        mean_mismatches += int(mean_mask.sum())
+        if len(difference):
+            max_difference = max(max_difference, float(difference.max()))
+        # Count a row differing in both categories only once.
+        disagreeing += int((count_mask | mean_mask).sum()) + absent
 
     result = {
-        "statistics": len(frame),
+        "statistics": statistics,
         "disagreeing": disagreeing,
         "count_mismatches": count_mismatches,
         "mean_mismatches": mean_mismatches,
         "missing": missing,
         "max_difference": max_difference,
     }
+    if not statistics:
+        _logger.info("Pair deltas: no rule statistics to check against")
+        return result
     if disagreeing:
         _logger.warning(
             "Pair deltas: %d of %d rule statistics do not agree with the deltas "
@@ -1364,7 +1378,7 @@ def report_statistic_delta_agreement(mmpdb, rel_tol: float = 1e-9) -> dict:
             "statistic can do both -- and %d have no deltas at all; largest "
             "difference %g). They come from the same measurements, so this is a "
             "finding and not a rounding artefact.",
-            disagreeing, len(frame),
+            disagreeing, statistics,
             count_mismatches, mean_mismatches, missing, max_difference,
         )
     else:
@@ -1372,7 +1386,7 @@ def report_statistic_delta_agreement(mmpdb, rel_tol: float = 1e-9) -> dict:
             "Pair deltas: all %d rule statistics agree with the deltas they were "
             "computed over -- same count, and the mean of the deltas equals avg "
             "to within %g relative (largest difference %g)",
-            len(frame), rel_tol, max_difference,
+            statistics, rel_tol, max_difference,
         )
     return result
 
@@ -1502,6 +1516,42 @@ def require_unique_measurements(mmpdb) -> None:
     )
 
 
+def _rule_batches(
+    mmpdb,
+    item: dict,
+    lookup: pd.DataFrame | None,
+    documents: provenance.BuildDocuments | None,
+    build_endpoints: endpoints.BuildEndpoints | None,
+) -> Iterator[pd.DataFrame]:
+    """Annotate measured rules after the build-wide elements are complete."""
+    rows = affected = carried = 0
+    for batch in mmpdb.query_chunks(RULE_QUERY):
+        batch = property_scaling.annotate_property_scale(
+            batch, item.get("scale_column", "property_name")
+        )
+        if lookup is None:
+            # No record means unknown, distinct from a measured zero.
+            censored_edges.clear_counts(batch)
+        elif not batch.empty:
+            censored_edges.apply_counts(batch, lookup)
+            counts = batch[censored_edges.CENSORED_PAIRS]
+            rows += len(batch)
+            affected += int((counts > 0).sum())
+            carried += int(counts.sum())
+        if documents is not None:
+            provenance.annotate_rules(batch, documents)
+        if build_endpoints is not None:
+            endpoints.annotate_endpoint(batch, build_endpoints)
+        yield batch
+    if rows:
+        _logger.warning(
+            "Censored pairs: %d of the %d rule statistic relationship(s) carry "
+            "censored_pairs > 0, %d censored pair row(s) in all. Those pairs "
+            "are absent from count, avg and p_value; nothing is imputed for "
+            "them.", affected, rows, carried,
+        )
+
+
 def export_graph_elements(
     mmpdb_file: Path,
     settings: Settings | None = None,
@@ -1511,11 +1561,11 @@ def export_graph_elements(
     censored: censoring.CensoredMeasurements | None = None,
     build_endpoints: endpoints.BuildEndpoints | None = None,
     endpoint_evidence: pd.DataFrame | None = None,
-) -> dict[str, pd.DataFrame]:
+) -> dict[str, pd.DataFrame | RuleBatches]:
     """Run every export query against the mmpdb database.
 
-    Returns a mapping of query name -> DataFrame. CSVs are written only when
-    ``write_csv`` is set; the Neo4j loader consumes the DataFrames directly.
+    Returns DataFrames by query name, with a replayable RuleBatches object
+    for multi-batch statistics. CSVs are optional.
 
     ``documents`` carries the run's ChEMBL document provenance. It is attached
     before the CSVs are written, so the CSVs and the Neo4j load hold the same
@@ -1541,8 +1591,13 @@ def export_graph_elements(
     mmpdb = get_dbase("mmpdb", db_path=mmpdb_file)
     frames: dict[str, pd.DataFrame] = {}
 
+    rule_item = None
+    lookup = None
     for item in spec:
         query = item["query"]
+        if query == RULE_QUERY:
+            rule_item = item
+            continue
         _logger.info("Exporting %s ...", query)
         df = mmpdb.make_query(query)
         # Statistics and measurements carry the written property name, which
@@ -1580,7 +1635,7 @@ def export_graph_elements(
     # input for the reason the CSV writer passes it.
     if censored is not None:
         report_censoring(mmpdb, censored, settings, protected=(mmpdb_file,))
-        attach_censored_edges(mmpdb, frames, censored)
+        lookup = _prepare_censored_edges(mmpdb, frames, censored)
     else:
         discard_censoring_report(settings, protected=(mmpdb_file,))
         # An export with no record writes the frame empty rather than leaving
@@ -1589,11 +1644,6 @@ def export_graph_elements(
         # would be read as this export's.
         frames[censored_edges.CENSORED_EDGE_QUERY] = censored_edges.empty_edge_frame()
         frames[censored_edges.BOUND_QUERY] = censored_edges.empty_bound_frame()
-        # And its statistics carry the censoring columns as nulls, for the same
-        # reason: this export counted nothing, so it asserts nothing, and an
-        # earlier build's counts must not stay attached to statistics this one
-        # recomputed.
-        censored_edges.clear_counts(frames.get("get_fragment_fragment_edges"))
 
     if documents is not None:
         provenance.attach(frames, documents)
@@ -1614,6 +1664,12 @@ def export_graph_elements(
         # empty CSVs are written below, where a stale file on disk is the
         # hazard.
         discard_endpoint_report(settings, protected=(mmpdb_file,))
+
+    if rule_item is not None:
+        frames[RULE_QUERY] = RuleBatches.collect(
+            _rule_batches(mmpdb, rule_item, lookup, documents, build_endpoints),
+            settings.ensure_temp_dir(),
+        )
 
     if write_csv:
         # Any provenance frame this export did not produce is written empty

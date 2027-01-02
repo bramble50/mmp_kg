@@ -325,6 +325,13 @@ def environment_documents(
     return {k: tuple(sorted(v)) for k, v in out.items()}
 
 
+def annotate_rules(rules: pd.DataFrame, documents: BuildDocuments) -> None:
+    """Attribute a batch of rules to the complete build."""
+    if documents.ids and not rules.empty:
+        rules[DOCUMENTS] = [list(documents.ids)] * len(rules)
+        rules[DOCUMENT_KEY] = documents.key
+
+
 def attach(
     frames: dict[str, pd.DataFrame], documents: BuildDocuments
 ) -> dict[str, pd.DataFrame]:
@@ -380,9 +387,8 @@ def attach(
     # build's measurements, not about either document alone.
     for name in RULE_FRAMES:
         rules = frames.get(name)
-        if rules is not None and not rules.empty:
-            rules[DOCUMENTS] = [list(documents.ids)] * len(rules)
-            rules[DOCUMENT_KEY] = documents.key
+        if rules is not None:
+            annotate_rules(rules, documents)
 
     # A measurement's *identity* is the build's document set too, for the
     # reason given on DOCUMENT_KEYED_QUERIES, so it takes the same key. Its

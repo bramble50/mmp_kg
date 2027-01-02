@@ -5,6 +5,13 @@ Changelog
 Unreleased
 ==========
 
+Streaming rule statistics
+-------------------------
+
+- Export measured rule relationships in batches and bound both agreement
+  checks. Multi-batch exports use compressed temporary storage so CSV and
+  Neo4j consume the same annotated rows.
+
 One-sided differences
 ---------------------
 

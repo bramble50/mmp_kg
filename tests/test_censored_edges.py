@@ -845,3 +845,43 @@ def test_bound_scales_and_domains(tmp_path):
         assert set(result.scale) == {"log"}
         assert result.direction.tolist() == ["upper"] + ["lower"] * (len(expected) - 1)
         assert result.bound.tolist() == pytest.approx(expected, rel=1e-9)
+
+
+def test_rule_batches_preserve_annotations_and_csv(delta_mmpdb, tmp_path, monkeypatch):
+    from mmp_kg.connectors import mmpdb_sql
+    from mmp_kg.utils import endpoints
+    from mmp_kg.utils.rule_batches import RuleBatches
+
+    rows = [("A", FLOOR, 7.0, None), ("B", FLOOR, 4.0, None), ("C", FLOOR, 3.0, "<")]
+    database = delta_mmpdb(
+        ["A", "B", "C"],
+        [(1, 1, 2, 1), (2, 1, 2, 1), (2, 1, 3, 1), (3, 1, 3, 1)],
+        [FLOOR_PROPERTY], [(1, 1, 7.0), (2, 1, 4.0)],
+        statistics=[(1, 1, 1, -3.0), (2, 1, 1, -3.0)],
+    )
+    settings = Settings(temp_dir=tmp_path)
+    build = endpoints.BuildEndpoints.from_assay_data(_assay_data(rows))
+    options = {
+        "settings": settings, "documents": provenance.BuildDocuments(("A", "B")),
+        "build_endpoints": build, "censored": _record(rows, tmp_path), "write_csv": True,
+    }
+    mmpdb_utils.export_graph_elements(database, **options)
+    expected = {p.name: p.read_bytes() for p in tmp_path.glob("*.csv")}
+    monkeypatch.setattr(mmpdb_sql, "QUERY_ROWS", 1)
+    frames = mmpdb_utils.export_graph_elements(database, **options)
+    rules = frames[mmpdb_utils.RULE_QUERY]
+    assert isinstance(rules, RuleBatches)
+    assert len(rules) == 2
+    assert {p.name: p.read_bytes() for p in tmp_path.glob("*.csv")} == expected
+    assert len(frames[censored_edges.CENSORED_EDGE_QUERY]) == 1
+    assert len(frames["get_endpoint_nodes"]) == len(frames["get_property_endpoint_edges"]) == 1
+    assert len(frames["get_document_nodes"]) == 2
+    measured = pd.concat(rules.batches()).sort_values("radius")
+    assert measured["censored_pairs"].tolist() == [0, 1]
+    assert measured[censored_edges.DECREASE].tolist() == [0, 1]
+    assert measured["documents"].tolist() == [["A", "B"]] * 2
+    assert measured[endpoints.ENDPOINT_KEY].tolist() == [build.columns[FLOOR_PROPERTY].endpoint] * 2
+
+    plain = mmpdb_utils.export_graph_elements(database, settings)[mmpdb_utils.RULE_QUERY]
+    for batch in plain.batches():
+        assert batch[["censored_pairs", *censored_edges.DIRECTION_COLUMNS]].isna().all().all()

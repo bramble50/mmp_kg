@@ -3007,3 +3007,33 @@ def test_bound_round_trip(driver):
             a=TEST_COMPOUNDS[0], b=TEST_COMPOUNDS[1], doc=DOC_A,
         ).values()
     assert rows == [[DELTA_PROPERTY, "upper", pytest.approx(-4), None]]
+
+
+def test_rule_batches_preflight_then_load_every_key(driver, tiny_frames, tmp_path):
+    from mmp_kg.utils.rule_batches import RuleBatches
+
+    drv, settings = driver
+    query = mmpdb_utils.RULE_QUERY
+    first = tiny_frames[query]
+    last = first.assign(rule_key=None)
+    tiny_frames[query] = RuleBatches(iter([first, last]), tmp_path)
+    with pytest.raises(neo4j_loader.MissingMergeKey):
+        neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
+    with drv.session(database=settings.neo4j_database) as session:
+        assert session.run(
+            "MATCH (f:Fragment {smiles: $s}) RETURN count(f) AS n",
+            s=TEST_FRAGMENTS[0],
+        ).single()["n"] == 0
+
+    last = first.assign(rule_key=f"{PREFIX}rule-b")
+    tiny_frames[query] = RuleBatches(iter([first, last]), tmp_path)
+    neo4j_loader.load_frames(tiny_frames, settings, driver=drv)
+    with drv.session(database=settings.neo4j_database) as session:
+        result = session.run(
+            "MATCH (:Fragment {smiles: $s})-[r:MMP_RULE_ENVIRONMENT]->() "
+            "RETURN r.rule_key AS key, r.document_key AS doc ORDER BY key",
+            s=TEST_FRAGMENTS[0],
+        )
+        assert [(row["key"], row["doc"]) for row in result] == [
+            (f"{PREFIX}rule-{key}", provenance.UNATTRIBUTED) for key in ("a", "b")
+        ]

@@ -513,13 +513,19 @@ def report_statistic_distribution_agreement(mmpdb, rel_tol: float = 1e-9) -> dic
     Returns :func:`compare`'s counts, and never raises: a disagreement is
     reported, not acted on. Nothing recomputed here is written to the graph.
     """
-    stored = mmpdb.make_query(STATISTICS_QUERY)
-    if stored.empty:
+    result = compare(pd.DataFrame(), _empty_recomputation(), rel_tol)
+    for stored, deltas in mmpdb.statistic_groups(STATISTICS_QUERY, DELTA_QUERY):
+        part = compare(stored, recompute(deltas), rel_tol)
+        for key in ("statistics", "disagreeing", "missing", "duplicated", "unverifiable"):
+            result[key] += part[key]
+        for name, count in part["by_statistic"].items():
+            result["by_statistic"][name] += count
+        if part["max_difference"] > result["max_difference"]:
+            result["max_difference"] = part["max_difference"]
+            result["worst"] = part["worst"]
+    if not result["statistics"]:
         _logger.info("Rule statistics: no statistics to check against the deltas")
-        return compare(stored, _empty_recomputation(), rel_tol)
-
-    expected = recompute(mmpdb.make_query(DELTA_QUERY))
-    result = compare(stored, expected, rel_tol)
+        return result
 
     if result["disagreeing"] or result["duplicated"]:
         detail = ", ".join(

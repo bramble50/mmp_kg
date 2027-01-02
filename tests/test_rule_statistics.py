@@ -1529,3 +1529,26 @@ def test_the_graph_holds_no_property_where_the_export_has_none(statistics_driver
     # And why ``count(r)`` is not the number of values an aggregate used.
     assert counted["rows"] == 2
     assert counted["values"] == 1
+
+
+def test_later_batches_report_disagreement(delta_mmpdb, monkeypatch, caplog):
+    from mmp_kg.connectors import mmpdb_sql
+
+    monkeypatch.setattr(mmpdb_sql, "QUERY_ROWS", 1)
+    monkeypatch.setattr(mmpdb_sql, "ENVIRONMENTS_PER_CHECK", 1)
+    database = delta_mmpdb(
+        ["A", "B", "C"],
+        [(env, 1, other, 1) for env in (1, 5) for other in (2, 3)],
+        ["1_logD_none_none"], [(1, 1, 2.0), (2, 1, 3.0), (3, 1, 5.0)],
+        statistics=[_statistic_row(), _statistic_row(rule_environment_id=5, avg=9.0, q3=8.0)],
+    )
+    db = get_dbase("mmpdb", db_path=database)
+    means = mmpdb_utils.report_statistic_delta_agreement(db)
+    spread = rule_statistics.report_statistic_distribution_agreement(db)
+    assert means["statistics"] == spread["statistics"] == 2
+    assert means["disagreeing"] == spread["disagreeing"] == 1
+    assert means["mean_mismatches"] == spread["by_statistic"]["q3"] == 1
+    assert means["max_difference"] == pytest.approx(7.0, rel=1e-9)
+    assert spread["worst"]["rule_environment_id"] == 5
+    assert "1 of 2 rule statistics do not agree" in caplog.text
+    assert "1 of 2 do not match" in caplog.text
