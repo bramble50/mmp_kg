@@ -31,9 +31,8 @@ The pipeline
 5. Load them into Neo4j in batches through the official driver
    (:mod:`mmp_kg.utils.neo4j_loader`).
 
-Everything is written into a single graph, and every write is a ``MERGE``, so
-loading more documents adds to the graph and re-running a document changes
-nothing.
+Loading more documents adds to a single graph. Re-running the same build
+leaves the relationship counts unchanged. Run one loader at a time.
 
 Exporting large builds
 ----------------------
@@ -242,6 +241,21 @@ One index is created, on ``MEASURED_PAIR(rule_environment_key)``: measured on
 this build, a lookup by rule environment takes 203 ms and 528,865 dbHits
 unindexed against 1.8 ms and 20 indexed. The anchored "what changed between a
 and b" query needs none, being served by the ``Compound.public_id`` constraint.
+
+For a frame with distinct combinations of directed endpoints, rule environment
+and constant, ``neo4j_loader.load_frames`` uses the rule index. ``edge_query``
+looks up candidates by rule environment, checks the constant and both endpoints,
+then creates only missing relationships. This avoids searching a compound's
+growing list of neighbours for every row. A common rule environment can still
+return many candidates.
+
+A repeated or partial load updates existing matches. A second document
+adds to ``documents`` on the same measured pair. Property deltas and rule
+statistics retain separate relationships per document set. No data is
+cleared. Serialise loads into the same database because concurrent writers
+could both observe a missing pair before either creates it. Frames with
+repeated identities, missing key values or different keys keep the ordinary
+``MERGE`` path.
 
 The per-pair property **deltas** are not carried here; see `Property deltas`_
 for where they are and why.
