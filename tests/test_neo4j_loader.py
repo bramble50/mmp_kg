@@ -1834,6 +1834,58 @@ def _load_measured_pairs(drv, settings, nodes, pairs):
     )
 
 
+def test_measured_pair_index_lookup_preserves_document_sets_and_replay(driver):
+    """Structural facts accumulate documents, deltas remain per document set."""
+    drv, settings = driver
+    a, b = TEST_COMPOUNDS
+    _, _, _, pairs = _measured_pair_frames(PREFIX)
+    for doc, delta in [(DOC_A, -1.0), (DOC_B, 0.5), (DOC_A, -1.0)]:
+        frames = _delta_frames([doc], [(DELTA_PROPERTY, delta)])
+        frames[mmpdb_utils.MEASURED_PAIR_QUERY] = pairs.iloc[:1].assign(
+            start_id=a, end_id=b, documents=[[doc]]
+        )
+        neo4j_loader.load_frames(frames, settings, driver=drv)
+
+    with drv.session(database=settings.neo4j_database) as session:
+        rows = session.run(
+            "MATCH (:Compound {public_id: $a})-[r:MEASURED_PAIR]->"
+            "(:Compound {public_id: $b}) RETURN r.documents AS docs", a=a, b=b,
+        )
+        assert [row["docs"] for row in rows] == [[DOC_A, DOC_B]]
+    assert _delta_rows(drv, settings) == [
+        (DOC_A, DELTA_PROPERTY, -1.0), (DOC_B, DELTA_PROPERTY, 0.5),
+    ]
+
+
+def test_measured_pair_seeks_the_index_only_for_unique_rows(driver, monkeypatch):
+    """Check the actual loader choice and the Neo4j plan for that query."""
+    drv, settings = driver
+    _, _, nodes, pairs = _measured_pair_frames(PREFIX)
+    queries = []
+    original = neo4j_loader.edge_query
+
+    def capture(*args, **kwargs):
+        query = original(*args, **kwargs)
+        queries.append(query)
+        return query
+
+    monkeypatch.setattr(neo4j_loader, "edge_query", capture)
+    _load_measured_pairs(drv, settings, nodes, pairs)
+    # The cost planner can pick the index even for a bare MERGE on a tiny
+    # store. Check that the loader requests it as the store grows too.
+    assert "USING INDEX old:MEASURED_PAIR(rule_environment_key)" in queries[-1]
+    with drv.session(database=settings.neo4j_database) as session:
+        plan = session.run(
+            "EXPLAIN " + neo4j_loader._counting_query(queries[-1], "r"),
+            rows=pairs.to_dict("records"),
+        ).consume().plan
+    assert "DirectedRelationshipIndexSeek" in str(plan)
+    assert "Expand(Into)" not in str(plan)
+
+    _load_measured_pairs(drv, settings, nodes, pd.concat([pairs, pairs]))
+    assert "MERGE (a)-[r:MEASURED_PAIR" in queries[-1]
+
+
 def test_measured_pair_keeps_both_constants_of_one_rule_environment(driver):
     """The merge key includes the constant, so neither row is lost.
 

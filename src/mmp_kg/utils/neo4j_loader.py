@@ -7,7 +7,7 @@ single permitted standard database).
 
 Writing through the driver instead means:
   * the server stays online, so the pipeline can be re-run incrementally;
-  * everything is MERGEd, so re-running a document is idempotent;
+  * re-running a document is idempotent;
   * one graph accumulates data from however many ChEMBL documents are loaded.
 """
 
@@ -273,11 +273,10 @@ def _batches(frame: pd.DataFrame | RuleBatches, size: int) -> Iterator[list[dict
         for chunk in frame.batches():
             yield from _batches(chunk, size)
         return
-    records = frame.to_dict("records")
-    for start in range(0, len(records), size):
+    for start in range(0, len(frame), size):
         yield [
             {k: (None if _is_missing(v) else v) for k, v in row.items()}
-            for row in records[start : start + size]
+            for row in frame.iloc[start : start + size].to_dict("records")
         ]
 
 
@@ -323,7 +322,8 @@ def _accumulate(prop: str, var: str = "r") -> str:
 
 
 def edge_query(rel_type: str, start_label: str, end_label: str,
-               properties: list[str], merge_keys: Sequence[str] = ()) -> str:
+               properties: list[str], merge_keys: Sequence[str] = (), *,
+               indexed_pair: bool = False) -> str:
     """Cypher to upsert a batch of relationships of one type.
 
     When ``merge_keys`` are given the relationship is keyed on all of them, so
@@ -335,6 +335,9 @@ def edge_query(rel_type: str, start_label: str, end_label: str,
     A property in :data:`ACCUMULATING_PROPERTIES` is appended to rather than
     replaced, because the same element is reached again by every document it
     appears in.
+
+    ``indexed_pair`` requires distinct measured-pair identities, checked by
+    :func:`load_frames`, and the rule index from :func:`create_constraints`.
     """
     start_key = _KEY_PROPERTY[start_label]
     end_key = _KEY_PROPERTY[end_label]
@@ -344,6 +347,24 @@ def edge_query(rel_type: str, start_label: str, end_label: str,
         rel_pattern = f"[r:{rel_type} {{{pattern_keys}}}]"
     else:
         rel_pattern = f"[r:{rel_type}]"
+    write = f"MERGE (a)-{rel_pattern}->(b)"
+    if indexed_pair:
+        if rel_type != "MEASURED_PAIR" or set(keys) != {"rule_environment_key", "constant"}:
+            raise ValueError("Indexed lookup requires the standard MEASURED_PAIR key")
+        # With both endpoints bound, MERGE plans Expand(Into) even with the
+        # rule index. Seek on an unbound relationship and check both ends.
+        # Return the existing or new binding to the very same SET clauses.
+        write = f"""OPTIONAL MATCH (x)-[old:{rel_type} {{{pattern_keys}}}]->(y)
+USING INDEX old:{rel_type}(rule_environment_key)
+WHERE x = a AND y = b
+CALL (a, b, row, old) {{
+    WITH old WHERE old IS NOT NULL
+    RETURN old AS r
+    UNION ALL
+    WITH a, b, row, old WHERE old IS NULL
+    CREATE (a)-{rel_pattern}->(b)
+    RETURN r
+}}"""
     sets = "\n".join(
         _accumulate(p) if p in ACCUMULATING_PROPERTIES else f"    SET r.{p} = row.{p}"
         for p in properties
@@ -353,7 +374,7 @@ def edge_query(rel_type: str, start_label: str, end_label: str,
         "UNWIND $rows AS row\n"
         f"MATCH (a:{start_label} {{{start_key}: row.start_id}})\n"
         f"MATCH (b:{end_label} {{{end_key}: row.end_id}})\n"
-        f"MERGE (a)-{rel_pattern}->(b)\n"
+        f"{write}\n"
         f"{sets}"
     ).rstrip()
 
@@ -401,9 +422,7 @@ def create_constraints(driver: Driver, settings: Settings | None = None) -> None
         # - The headline query, "what changed between A and B", is anchored on
         #   both compounds and served by the Compound.public_id constraint
         #   already: 1.3 ms and 1,235 dbHits, unchanged by any relationship
-        #   index. The loader's MERGE is the same shape and likewise unaffected.
-        # - A composite with ``constant`` would only serve the MERGE, which is
-        #   anchored and does not need it.
+        #   index. The loader now seeks by rule first in edge_query.
         # - ``radius`` holds 6 values over the whole set -- 44,072 relationships
         #   each in this build -- so an index on it returns a sixth of the graph
         #   and saves little; a radius filter scans, by choice.
@@ -1321,8 +1340,19 @@ def load_frames(
                 # A declaration adds to the identity rather than replacing it,
                 # for the reason given in _merge_keys_for.
                 merge_keys = _merge_keys_for(item, properties)
+                # An optional lookup can see several misses before any CREATE.
+                # Use it only for distinct, complete exported identities. Keep
+                # MERGE semantics for repeated rows, nulls and custom keys.
+                indexed_pair = (
+                    item["type"] == "MEASURED_PAIR"
+                    and set(merge_keys) == {"rule_environment_key", "constant"}
+                    and isinstance(frame, pd.DataFrame)
+                    and not frame[merge_keys].isna().any().any()
+                    and not frame.duplicated(["start_id", "end_id", *merge_keys]).any()
+                )
                 query = edge_query(
-                    item["type"], item["start"], item["end"], properties, merge_keys
+                    item["type"], item["start"], item["end"], properties, merge_keys,
+                    indexed_pair=indexed_pair,
                 )
                 name = item["type"]
 

@@ -5,6 +5,12 @@ Changelog
 Unreleased
 ==========
 
+Measured pair loading
+---------------------
+
+- Look up measured pairs through the rule environment index and create only
+  missing pairs. Serial re-runs preserve provenance and relationship counts.
+
 Streaming rule statistics
 -------------------------
 
