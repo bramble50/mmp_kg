@@ -52,6 +52,7 @@ Rankings need ``WHERE r.paired_t IS NOT NULL``; see ``docs/index.rst``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 
 import pandas as pd
@@ -823,6 +824,10 @@ QUERIES: dict[str, str] = {
 }
 
 
+QUERY_ROWS = 50_000
+ENVIRONMENTS_PER_CHECK = 4096
+
+
 class MmpSqlDb(ChemDb):
     """Read-only access to an mmpdb (SQLite) database."""
 
@@ -847,6 +852,35 @@ class MmpSqlDb(ChemDb):
                 f"sqlite+pysqlite:///file:{path}?mode=ro&uri=true"
             )
         return self._engine
+
+    def query_chunks(self, template: str) -> Iterator[pd.DataFrame]:
+        """Keep the cursor open only while the consumer reads batches."""
+        with self.get_connection().connect() as conn:
+            yield from pd.read_sql_query(
+                sa.text(QUERIES[template]), conn, chunksize=QUERY_ROWS
+            )
+
+    def statistic_groups(
+        self, stored: str, deltas: str
+    ) -> Iterator[tuple[pd.DataFrame, pd.DataFrame]]:
+        """Keep every delta and duplicate for a given environment together.
+
+        Use actual ids to handle gaps. Both range queries use mmpdb's
+        rule_environment_id indices, including on the pair table.
+        """
+        ids = sa.text(
+            "SELECT DISTINCT rule_environment_id FROM rule_environment_statistics "
+            "ORDER BY rule_environment_id"
+        )
+        stored_sql = sa.text(QUERIES[stored] + " WHERE res.rule_environment_id BETWEEN :lo AND :hi")
+        delta_sql = sa.text(QUERIES[deltas] + " WHERE p.rule_environment_id BETWEEN :lo AND :hi")
+        with self.get_connection().connect() as conn:
+            for group in conn.execute(ids).partitions(ENVIRONMENTS_PER_CHECK):
+                bounds = {"lo": group[0][0], "hi": group[-1][0]}
+                yield (
+                    pd.read_sql_query(stored_sql, conn, params=bounds),
+                    pd.read_sql_query(delta_sql, conn, params=bounds),
+                )
 
     def make_query(self, template: str, db_path: Path | str | None = None, **kwargs) -> pd.DataFrame:
         try:
