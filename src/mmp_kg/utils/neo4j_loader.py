@@ -353,14 +353,17 @@ def edge_query(rel_type: str, start_label: str, end_label: str,
             raise ValueError("Indexed lookup requires the standard MEASURED_PAIR key")
         # With both endpoints bound, MERGE plans Expand(Into) even with the
         # rule index. Seek on an unbound relationship and check both ends.
-        # Return the existing or new binding to the very same SET clauses.
+        # Both branches import with WITH for Neo4j before 5.23. The importing
+        # WITH cannot filter, so the second WITH handles the null check.
         write = f"""OPTIONAL MATCH (x)-[old:{rel_type} {{{pattern_keys}}}]->(y)
 USING INDEX old:{rel_type}(rule_environment_key)
 WHERE x = a AND y = b
-CALL (a, b, row, old) {{
+CALL {{
+    WITH old
     WITH old WHERE old IS NOT NULL
     RETURN old AS r
     UNION ALL
+    WITH a, b, row, old
     WITH a, b, row, old WHERE old IS NULL
     CREATE (a)-{rel_pattern}->(b)
     RETURN r

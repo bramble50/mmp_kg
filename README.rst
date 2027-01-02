@@ -84,9 +84,10 @@ Usage
     create_graph --doc-id CHEMBL3301361 -v
 
 ``--doc-id`` accepts either a ChEMBL document id (``CHEMBL3301361``) or the
-dump's internal integer ``doc_id``, and may be repeated. Everything is written
-into a single graph and every write is a ``MERGE``, so loading more documents
-adds to the graph and re-running a document changes nothing.
+dump's internal integer ``doc_id``, and may be repeated. Loading more documents
+adds to the same graph. **Run one loader at a time per database.** Re-running
+a build preserves the relationship counts, but concurrent loads can both
+find the same measured pair missing and create it twice.
 
 Useful options:
 
